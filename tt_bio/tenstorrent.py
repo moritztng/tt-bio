@@ -13171,11 +13171,11 @@ class TriangleMultiplication(Module):
                                     budget=live_free, depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
                                     abl=getattr(_bmm_res, "FORCE_ABL", 0),
                                     tail_split=2, tail_n_split=8, l1_rot=True,
-                                    res_a=True, a_chunk_rows=4,
-                                    a_pace=0 if defer_a else 4,
+                                    res_a=True, a_chunk_rows=(2 if (ll_b8 and not defer_a) else 4),
+                                    a_pace=(0 if defer_a else (6 if ll_b8 else 4)),
                                     ag_raw=(4 if use_ta_b8 else (int(os.environ.get("BR_TA1_AG", "2")) if defer_a else None)),
                                     out_depth=(2 if use_ta_b8 else (1 if (ll_b8 and defer_a) else (int(os.environ["BR_TA1_OD"]) if defer_a and "BR_TA1_OD" in os.environ else None))),
-                                    a_raw_tiles=(4 if use_ta_b8 else (1 if (ll_b8 and defer_a) else None)),
+                                    a_raw_tiles=(16 if use_ta_b8 else (1 if (ll_b8 and defer_a) else None)),
                                     b_pace=0 if use_ta_b8 else (8 if defer_a else 0),
                                     ta_b8=use_ta_b8,
                                     rot=lambda out: cm_rot(out) or pk_rot(out),
@@ -17224,7 +17224,7 @@ class Transition(Module):
             return None
         use_w8 = bool(getattr(_pair_trans_pb, "W8", False))
         pb_kw = {}
-        if pb is not None and (use_w8 or int(getattr(_pair_trans_pb, "ACT8", 0)) != 0):
+        if pb is not None and not getattr(_pair_trans_pb, "HM_B8", False) and (use_w8 or int(getattr(_pair_trans_pb, "ACT8", 0)) != 0):
             ck = "ptpb_bf16"
             dt = ttnn.bfloat16
             pb_kw = {"act8": 0, "inter_bf16": 0}

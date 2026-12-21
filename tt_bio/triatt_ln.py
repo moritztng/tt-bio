@@ -484,7 +484,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     STATS[4] += bool(hm)
     b_l1 = "b" in l1_set
     hb8 = False
-    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1 and not b_l1:
+    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1:
         _m = (shp[0] * shp[1]) // TILE
         _fine = FINE_SPLIT[arch]
         _split = unit_split(_m, (grid[0] * grid[1]) // plan[0], _fine, False)
