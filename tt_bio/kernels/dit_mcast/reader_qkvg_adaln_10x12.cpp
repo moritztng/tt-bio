@@ -79,17 +79,11 @@ void kernel_main() {
     const uint32_t tb_sb = get_tile_size(cb_sb);
     const uint32_t tb_fp = get_tile_size(cb_ln_p);
 
-    volatile tt_l1_ptr uint32_t* const_one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
-    const uint32_t const_one_addr = get_semaphore(4);
-    *const_one = 1;
-    volatile tt_l1_ptr uint32_t* ring_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-    const uint32_t ring_ready_addr = get_semaphore(0);
-    *ring_ready = 0;
-    uint32_t ring_gen = 0;
-
-    const uint32_t flags_base = get_write_ptr(cb_flags);
-    volatile tt_l1_ptr uint32_t* flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flags_base);
-    for (uint32_t i = 0; i < 128; ++i) flags[i * 4] = 0;
+    volatile tt_l1_ptr uint32_t* b_cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    volatile tt_l1_ptr uint32_t* b_go  = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    const uint32_t b_cnt_addr = get_semaphore(0);
+    const uint32_t b_go_addr  = get_semaphore(1);
+    uint32_t b_gen = 0;
 
     // Generate scaler (1/768), eps, ones (for qkv bias matmul), and load 8 bias tiles for c_idx.
     generate_reduce_scaler(cb_scaler, SCALER_BITS);
@@ -127,69 +121,56 @@ void kernel_main() {
 
     const uint32_t ry = phys_y[r_idx];
     const uint64_t self_noc = get_noc_addr(mx, my, 0);
-    const uint32_t left_c = (c_idx == 0) ? 11u : (c_idx - 1u);
-    const uint32_t right_c = (c_idx == 11) ? 0u : (c_idx + 1u);
-    const uint64_t left_noc = get_noc_addr(phys_x[left_c], ry, 0);
-    const uint64_t right_ready_noc = get_noc_addr(phys_x[right_c], ry, ring_ready_addr);
+    uint64_t row_noc[12];
+    for (uint32_t d = 0; d < 12; ++d) row_noc[d] = get_noc_addr(phys_x[d], ry, 0);
+    const uint64_t leader_cnt_noc = row_noc[0] | b_cnt_addr;
 
     const uint32_t my_a_off0 = ((c_idx / 4) * 16 + (c_idx % 4) * 2) * tb_a;
     const uint32_t my_a_off1 = my_a_off0 + 8 * tb_a;
 
-    auto ring_sync = [&]() {
-        ++ring_gen;
-        noc_semaphore_inc(right_ready_noc, 1);
-        noc_semaphore_wait_min(ring_ready, ring_gen);
+    auto all_sync = [&]() {
+        ++b_gen;
+        if (c_idx == 0) {
+            noc_semaphore_wait_min(b_cnt, b_gen * 11u);
+            for (uint32_t d = 1; d < 12; ++d) {
+                noc_semaphore_inc(row_noc[d] | b_go_addr, 1);
+            }
+        } else {
+            noc_semaphore_inc(leader_cnt_noc, 1);
+            noc_semaphore_wait_min(b_go, b_gen);
+        }
     };
 
-    auto ring_parts = [&](uint32_t flag_base_idx) {
+    auto xchg_parts = [&]() {
         cb_reserve_back(cb_ln_parts, 24);
-        ring_sync();
-        const uint32_t parts_base = get_write_ptr(cb_ln_parts);
         cb_wait_front(cb_ln_p, 2);
+        all_sync();
+        const uint32_t parts_base = get_write_ptr(cb_ln_parts);
         const uint32_t src = get_read_ptr(cb_ln_p);
         const uint32_t dst_off0 = c_idx * tb_fp;
         const uint32_t dst_off1 = (12 + c_idx) * tb_fp;
-        const uint32_t f_off = flag_base_idx * 16;
 
         noc_async_read(self_noc | src, parts_base + dst_off0, 1024);
         noc_async_read(self_noc | (src + 2048), parts_base + dst_off0 + 2048, 1024);
         noc_async_read(self_noc | (src + tb_fp), parts_base + dst_off1, 1024);
         noc_async_read(self_noc | (src + tb_fp + 2048), parts_base + dst_off1 + 2048, 1024);
-        noc_async_write(src, left_noc | (parts_base + dst_off0), 1024);
-        noc_async_write(src + 2048, left_noc | (parts_base + dst_off0 + 2048), 1024);
-        noc_async_write(src + tb_fp, left_noc | (parts_base + dst_off1), 1024);
-        noc_async_write(src + tb_fp + 2048, left_noc | (parts_base + dst_off1 + 2048), 1024);
-        noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_off + c_idx * 16));
-        noc_async_read_barrier();
-        noc_async_writes_flushed();
-        cb_pop_front(cb_ln_p, 2);
-        flags[(flag_base_idx + c_idx) * 4] = 1;
-
-        uint32_t slot = c_idx;
-        for (uint32_t s = 1; s <= 11; ++s) {
-            slot = (slot == 11) ? 0 : (slot + 1);
-            while (flags[(flag_base_idx + slot) * 4] == 0) {}
-            if (s < 11) {
-                const uint32_t o0 = slot * tb_fp;
-                const uint32_t o1 = (12 + slot) * tb_fp;
-                noc_async_write(parts_base + o0, left_noc | (parts_base + o0), 1024);
-                noc_async_write(parts_base + o0 + 2048, left_noc | (parts_base + o0 + 2048), 1024);
-                noc_async_write(parts_base + o1, left_noc | (parts_base + o1), 1024);
-                noc_async_write(parts_base + o1 + 2048, left_noc | (parts_base + o1 + 2048), 1024);
-                noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + f_off + slot * 16));
-            }
+        for (uint32_t d = 0; d < 12; ++d) {
+            if (d == c_idx) continue;
+            const uint64_t dn = row_noc[d];
+            noc_async_write(src, dn | (parts_base + dst_off0), 1024);
+            noc_async_write(src + 2048, dn | (parts_base + dst_off0 + 2048), 1024);
+            noc_async_write(src + tb_fp, dn | (parts_base + dst_off1), 1024);
+            noc_async_write(src + tb_fp + 2048, dn | (parts_base + dst_off1 + 2048), 1024);
         }
+        noc_async_read_barrier();
         noc_async_write_barrier();
-        for (uint32_t i = 0; i < 12; ++i) flags[(flag_base_idx + i) * 4] = 0;
+        cb_pop_front(cb_ln_p, 2);
+        all_sync();
         cb_push_back(cb_ln_parts, 24);
     };
 
     for (uint32_t mc = 0; mc < my_pairs; ++mc) {
         const uint32_t row0 = m_start + mc * 2, row1 = row0 + 1;
-        const uint32_t bank = (mc & 1) * 64;
-        const uint32_t f_p1 = bank + 0;
-        const uint32_t f_p2 = bank + 12;
-        const uint32_t f_ag = bank + 24;
 
         cb_reserve_back(cb_a_loc, 4);
         cb_reserve_back(cb_sc, 4);
@@ -220,40 +201,28 @@ void kernel_main() {
         cb_push_back(cb_sc, 4);
         cb_push_back(cb_sb, 4);
 
-        ring_parts(f_p1);
-        ring_parts(f_p2);
+        xchg_parts();
+        xchg_parts();
 
         cb_reserve_back(cb_a, 48);
-        ring_sync();
-        const uint32_t a_base = get_write_ptr(cb_a);
         cb_wait_front(cb_at_loc, 4);
+        all_sync();
         {
+            const uint32_t a_base = get_write_ptr(cb_a);
             const uint32_t at_src = get_read_ptr(cb_at_loc);
             const uint32_t two_t = 2 * tb_a;
             noc_async_read(self_noc | at_src, a_base + my_a_off0, two_t);
             noc_async_read(self_noc | (at_src + two_t), a_base + my_a_off1, two_t);
-            noc_async_write(at_src, left_noc | (a_base + my_a_off0), two_t);
-            noc_async_write(at_src + two_t, left_noc | (a_base + my_a_off1), two_t);
-            noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_ag + c_idx) * 16));
-            noc_async_read_barrier();
-            noc_async_writes_flushed();
-            cb_pop_front(cb_at_loc, 4);
-            flags[(f_ag + c_idx) * 4] = 1;
-
-            uint32_t slot = c_idx;
-            for (uint32_t s = 1; s <= 11; ++s) {
-                slot = (slot == 11) ? 0 : (slot + 1);
-                while (flags[(f_ag + slot) * 4] == 0) {}
-                if (s < 11) {
-                    const uint32_t o0 = ((slot / 4) * 16 + (slot % 4) * 2) * tb_a;
-                    const uint32_t o1 = o0 + 8 * tb_a;
-                    noc_async_write(a_base + o0, left_noc | (a_base + o0), two_t);
-                    noc_async_write(a_base + o1, left_noc | (a_base + o1), two_t);
-                    noc_semaphore_set_remote(const_one_addr, left_noc | (flags_base + (f_ag + slot) * 16));
-                }
+            for (uint32_t d = 0; d < 12; ++d) {
+                if (d == c_idx) continue;
+                const uint64_t dn = row_noc[d];
+                noc_async_write(at_src, dn | (a_base + my_a_off0), two_t);
+                noc_async_write(at_src + two_t, dn | (a_base + my_a_off1), two_t);
             }
+            noc_async_read_barrier();
             noc_async_write_barrier();
-            for (uint32_t i = 0; i < 12; ++i) flags[(f_ag + i) * 4] = 0;
+            cb_pop_front(cb_at_loc, 4);
+            all_sync();
         }
         cb_push_back(cb_a, 48);
     }
