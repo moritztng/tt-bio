@@ -12707,16 +12707,27 @@ class TriangleMultiplication(Module):
                     and _reblock.eligible_back(xc, back_mc, into=True))
             return back_mc, one_pass, into
 
+        t2pk_first = (
+            batch == 1 and not af2 and not ops.taping() and lever("trimul_t2pk")
+            and g_out_fused is not None and not host_acc and not keep_chunks
+            and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+            and self._t2_serves(g_out_fused, x_norm_in, H, add_to_input)
+            and _trimul_tail.t2pk_would_serve(
+                batch, H, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
+                tuple(COMPUTE_GRID_MAIN), ttnn.bfloat8_b if (lever("trimul_x8") and self._x8t_out(add_to_input, stream32)) else ttnn.bfloat16,
+                g_out_fused, x_in,
+                no_gb=bool(self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in))))
+
         def x8(out_mc):
             # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, or one fold under `trimul_x8`
-            # where the one-pass move back takes x into a bf16 pair (never T2CM, which reads bf16 only).
+            # where the one-pass move back or T2PK takes x (never T2CM, which reads bf16 only).
             return _reblock.back_x8_ok(out_mc, batch) and (batch > 1 or (
-                not cm_on and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES and not host_acc
-                and not keep_chunks))
+                (t2pk_first or not cm_on) and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+                and not host_acc and not keep_chunks))
 
         def keeps_whole(xc, into):
             # Whether T2CM keeps xc, the whole hidden as one chunk, where it is (the move back never runs).
-            return ((into or af2) and cm_on and x_cm is None and x_out is None and c_done == 0
+            return ((into or af2) and cm_on and not t2pk_first and x_cm is None and x_out is None and c_done == 0
                     and (g_out_fused is not None or af2) and int(xc.shape[1]) == self._hidden
                     and _trimul_tail.t2cm_eligible(
                         xc, self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
@@ -13158,7 +13169,8 @@ class TriangleMultiplication(Module):
                                 a_depth=ad, ta_ag=ag,
                                 out_dtype=out_dt, out_memory_config=bres_out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
-                        bres_kw = (_bmm_res.dram_kwargs(a_chunk, b_chunk, defer_a, defer_b)
+                        bres_out_dt = ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16
+                        bres_kw = (_bmm_res.dram_kwargs(a_chunk, b_chunk, defer_a, defer_b, out_dtype=bres_out_dt)
                                    if (lever("trimul_bres_bh_dram") and not is_wormhole())
                                    or (lever("trimul_bres_wh_dram") and is_wormhole()) else
                                    {"tail_split": getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
@@ -13168,7 +13180,7 @@ class TriangleMultiplication(Module):
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
                             abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                            rot=cm_rot, out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
+                            rot=cm_rot, out_dtype=bres_out_dt,
                             **bres_kw)
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
                     if x_chunk is None:
