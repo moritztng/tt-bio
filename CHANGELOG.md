@@ -5,7 +5,23 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Added
+- **Opt-in Blackhole `trimul_t2pk` v2 levers** (`t2_pk_all`, `t2_pk_in2`, `t2_z8_fpu`; all in `LEVERS`,
+  `UNGRADED_LEVERS`, and `TRAIN_DROPS`, zero changes to any default lever set). On `qb2:0` (`p300c-dev`,
+  `AICLK 1218..1287 MHz`, alternating ABBA `design_s`): `256 b32` (`t2_pk_all`, `n=3v3`) `+2.39%` raw /
+  `+2.72% @1350`, `512 b4` (`t2_pk_in2 + t2_z8_fpu`, `n=3v2`) `+1.40%` raw / `+2.63% @1350`, and `128 b128`
+  (`t2_pk_all`, `n=2v2`) `+1.11%` raw / `+3.05% @1350`, with `1,727/1,727` CIFs finite and official
+  `grade128` `n=64`/arm binder grade PASS (`whole` Rg `p=0.945053`, `chainB` Rg `p=0.989501`).
+
 ### Changed
+- **Promote Blackhole token-track W8/bfp8/LoFi levers into RFD4 Blackhole defaults** (`BH_TOK_W8_LEVERS`:
+  `tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, `tok_adaln_b8` in `BH_NORMAL_LEVERS` /
+  `BH_FAST_LEVERS`, `62 -> 66`; includes Stage 3 `M=8192` block specs; stays in `UNGRADED_LEVERS` and
+  `TRAIN_DROPS`, off `WH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`). Verified on `qb2:2` (`897f9569ed`):
+  `256 b32` matches `a12ca2307a16` (`89.229 s @1350`), `352 b4` normal vs `--fast` bit-identical
+  (`e3c685419507`), `512 b4` default vs `-tok_*` `+0.66% @1350`, all CIFs finite (`0` bond outliers),
+  and Stage 3 `grade128` `n=64` binder grade PASS (whole and chain B; paired chain B CA RMSD median
+  `0.0398 A`, max `0.5361 A` vs `0.3291 A` floor).
 - **ESMFold2 (6B) Blackhole `--fast` 3.0x stack** (`2ebdaa3007`, `1d31d0f72e`, zero env vars, 160 W Blackhole
   Galaxy, `cfcb_512`): promotes `T2PK_ROT` / `t2pk` / `pair_trans_pb h2` / `lnf3` / `10x12` / `edm_step` / `aqr`
   on top of the 2.5x promotion (`38bc44f755`, `2.7363 s/fold/chip` at `B=6`, `2.54x` vs 8x A100 ColabFold-CUDA;

@@ -79,6 +79,9 @@ def test_each_site_assigns_its_score_from_the_shared_rule():
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and any(
                     isinstance(t, ast.Name) and t.id == target for t in node.targets):
+                # Skip deferred None placeholder (computed once disorder_fut resolves).
+                if isinstance(node.value, ast.Constant) and node.value.value is None:
+                    continue
                 produced.append(node.value)
             elif isinstance(node, ast.FunctionDef) and node.name == target:
                 produced += [n.value for n in ast.walk(node)
