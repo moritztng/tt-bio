@@ -16593,10 +16593,11 @@ class AttentionPairBias(Module):
             ttnn.deallocate(o)
             return x
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
-        l1_o = ((lever("dit_act_l1") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
-                and not _FAST_MODE and o.dtype == self.dtype)
         _apb_out_ok = (not self.atom_level and not self.token_dit and not self.sdpa32 and not self._raw_fp32()
                        and lever("apb_qkvf_bf16") and s.dtype == ttnn.bfloat16)
+        _apb_l1o = _apb_out_ok and os.environ.get("TT_BIO_OF3_APB_L1O") == "1" and o.dtype == ttnn.bfloat16
+        l1_o = ((lever("dit_act_l1") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
+                and (not _FAST_MODE or _apb_l1o) and o.dtype == self.dtype)
         _go_ckc = self._apb_lin_ckc() if _apb_out_ok else self.compute_kernel_config
         if not gated:
             if g is None:
@@ -16606,7 +16607,7 @@ class AttentionPairBias(Module):
                                       **({"memory_config": ttnn.L1_MEMORY_CONFIG} if l1_o else {}))
                 else:
                     g = self._gate_proj(s, g_weight, memory_config=ttnn.L1_MEMORY_CONFIG if l1_o else None)
-            if _FAST_MODE:
+            if _FAST_MODE and (not _apb_l1o or o.dtype != ttnn.bfloat16):
                 o = ttnn.typecast(o, ttnn.bfloat16)
             if l1_o:
                 o_ew = (_dit_ew_f32.mul_sigmoid_inplace(o, g)
