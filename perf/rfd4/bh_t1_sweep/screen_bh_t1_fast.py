@@ -137,7 +137,7 @@ def run_post_abl(dev, leg, shapes, base_cfg, rounds, burst, ckc_lo, grid):
     return out
 
 
-def screen_leg_fast(dev, leg, arms, shapes, rounds, burst, ckc_lo, grid, last_build):
+def screen_leg_fast(dev, leg, arms, shapes, rounds, burst, ckc_lo, grid, last_build, on_update=None):
     use_or = (leg == "out")
     keys = ("a", "b", "g_out", "z_out") if use_or else ("a", "b", "g_out")
     b_name = "or_base" if use_or else "base"
@@ -260,6 +260,8 @@ def screen_leg_fast(dev, leg, arms, shapes, rounds, burst, ckc_lo, grid, last_bu
                 print(f"  {name:24s} {v['med_ms']:7.4f} ms (@1350 {v['ms_1350']:7.4f})  d1350={v['delta_1350_ms']:+7.4f} ms  "
                       f"leg={v['pct_leg_1350']:+5.2f}%  both={v['pct_if_both_1350']:+5.2f}%  clk={v['aiclk_med']}/{v['aiclk_min']}",
                       flush=True)
+            if on_update is not None:
+                on_update(rep)
     finally:
         TT.t1_eligible = orig_elig
     return rep
@@ -291,15 +293,23 @@ def main():
     shapes = [s.strip() for s in A.shapes.split(",") if s.strip()]
     legs = [l.strip() for l in A.legs.split(",") if l.strip()]
     report = {"grid": list(grid), "bank_bytes": T._l1_bank_bytes(), "legs": {}, "post_abl": {}}
+    out_p = Path(A.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    def flush_report():
+        out_p.write_text(json.dumps(report, indent=2) + "\n")
     with T.levers(BASE_LEVERS):
         for leg in legs:
             arms = IN_ARMS if leg == "in" else OUT_ARMS
-            report["legs"][leg] = screen_leg_fast(dev, leg, arms, shapes, A.rounds, A.burst, ckc_lo, grid, last_build)
+            def _upd(leg_rep, _leg=leg):
+                report["legs"][_leg] = leg_rep
+                flush_report()
+            report["legs"][leg] = screen_leg_fast(dev, leg, arms, shapes, A.rounds, A.burst, ckc_lo, grid, last_build, on_update=_upd)
+            flush_report()
             report["post_abl"][leg] = run_post_abl(dev, leg, ["512x4"], dict(sigpoly=4, nostall=True), rounds=3, burst=A.burst, ckc_lo=ckc_lo, grid=grid)
+            flush_report()
 
     reset_knobs()
-    Path(A.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(A.out).write_text(json.dumps(report, indent=2) + "\n")
+    flush_report()
     print(f"WROTE {A.out}", flush=True)
 
 
