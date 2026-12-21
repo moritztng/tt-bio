@@ -46,14 +46,15 @@ def _fake_tensor(shape, dtype, *, sharded=False, grid=(11, 10)):
     )
 
 
-def test_bh_tok_w8_levers_are_opt_in_only():
+def test_bh_tok_w8_levers_are_bh_default_only():
     for name in NEW_LEVERS:
         assert name in T.LEVERS
         assert name in T.UNGRADED_LEVERS
         assert name in R.TRAIN_DROPS
+        assert name in R.BH_TOK_W8_LEVERS
+        assert name in R.BH_NORMAL_LEVERS
+        assert name in R.BH_FAST_LEVERS
         for s in (
-            R.BH_NORMAL_LEVERS,
-            R.BH_FAST_LEVERS,
             R.WH_NORMAL_LEVERS,
             R.WH_FAST_LEVERS,
             R.NORMAL_LEVERS,
@@ -108,7 +109,7 @@ def test_swiglu_fc_mm_gate_plan_switches_lofi_on_bh(monkeypatch):
     assert plan is not None
     cfg, grid, ckc, rfd4_sfpu, gate_group = plan
     assert grid == (11, 10)
-    assert cfg == (2, 8, 6, 2, 2)
+    assert cfg == (4, 12, 6, 4, 1)
     assert ckc.math_fidelity == ttnn.MathFidelity.LoFi
     assert ckc.fp32_dest_acc_en is True
     assert rfd4_sfpu is True

@@ -2281,8 +2281,12 @@ _WH_FAST_EXTRA = (
     # w43-whfast-clean + w48-whfast-1280 (1000 MHz on .103): +ef2_atom_qknorm_rope+ef2_atom_out_res
     # +ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane (5 of 6 already normal-bar PASS on WH
     # in w42+w43; ef2_atom_l1 is placement-only). ef2f 512 8.998->8.888 s (-1.22%), esmf 512 14.985->14.856 s (-0.86%).
+    # w51/w52 dit5 (fast-bar PASS on ef2f_full 44/44 and esmf_full 44/44, 0 non-finite):
+    # +dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8 (990-1000 MHz on .103: ef2f 512 8.846->8.684 s -1.82%,
+    # esmf 512 14.667->14.570 s -0.66%, ef2f 1280 54.008->53.748 s -0.48%).
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
     "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
+    "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
@@ -2870,7 +2874,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         prepped = [_prep(i) for i in range(B)]
 
     buckets = {_bucket_len(int(f["token_attention_mask"].shape[1])) for f, _c in prepped}
-    if len(buckets) > 1 or is_wormhole():
+    if len(buckets) > 1 or (is_wormhole() and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", True)):
         out = []
         for i, spec in enumerate(items_spec):
             chains, bonds = spec if isinstance(spec, tuple) else (spec, None)

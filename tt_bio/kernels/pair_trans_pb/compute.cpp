@@ -251,105 +251,143 @@ ALWI void rstd_1p_sfpu_vec_c(uint32_t idst) {
 template <bool HALF_W1>
 ALWI void _silu_lut2_4tiles_pack_nostall_() {
     ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#ifndef ARCH_BLACKHOLE
+    ckernel::math::set_addr_mod_base();
+#endif
+    TTI_STALLWAIT(p_stall::STALL_SFPU, ckernel::sfpu::SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (int face = 0; face < 16; ++face) {
         if constexpr (HALF_W1) {
             // DST holds u = 0.5 * (x @ W1); silu(2u) = u * tanh(u) + u.
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 0);
+            // On WH B0, SFPU has no RAW scoreboard: keep >=1 instruction between SFPLOAD/SFPLUTFP32/SFPMAD/SFPSTORE.
+#ifdef ARCH_BLACKHOLE
+#define _PTPB_WH_NOP() ((void)0)
+#else
+#define _PTPB_WH_NOP() TTI_SFPNOP
+#endif
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 0);
+            _PTPB_WH_NOP();
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 0);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 2);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 0);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 4);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 4);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 2);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 6);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 4);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 6);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 4);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 8);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 6);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 8);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 6);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 10);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 8);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 10);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 8);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 12);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 10);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 12);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 10);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 14);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 12);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 14);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 12);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 14);
+            _PTPB_WH_NOP();
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 14);
         } else {
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 0);
+#ifdef ARCH_BLACKHOLE
+#define _PTPB_WH_NOP() ((void)0)
+#else
+#define _PTPB_WH_NOP() TTI_SFPNOP
+#endif
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 0);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+            _PTPB_WH_NOP();
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 2);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 0);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 0);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 4);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 4);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 2);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 6);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 6);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 4);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 4);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 8);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 8);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 6);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 6);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 10);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 10);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 8);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 8);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 12);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 12);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 10);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 10);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 14);
+            TTI_SFPLOAD(p_sfpu::LREG3, 0, ckernel::sfpu::SILU_LUT2_AMOD, 14);
             TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 12);
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 12);
             TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+            _PTPB_WH_NOP();
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG7, 0);
 
-            TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 14);
+            _PTPB_WH_NOP();
+            TTI_SFPSTORE(p_sfpu::LREG7, 0, ckernel::sfpu::SILU_LUT2_AMOD, 14);
         }
+#undef _PTPB_WH_NOP
         ckernel::math::inc_dst_addr<8>();
         ckernel::math::inc_dst_addr<8>();
     }
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+#ifndef ARCH_BLACKHOLE
+    ckernel::math::clear_addr_mod_base();
+#endif
     ckernel::math::clear_dst_reg_addr();
 }
 #endif
