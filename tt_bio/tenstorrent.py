@@ -19166,6 +19166,27 @@ class ConditionedTransitionBlock(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
         return self._w3_12
 
+    def _w123_8(self):
+        """gates | swish | a_to_b interleaved across 8 N-cols for 64-core Wormhole `fc12g_b2a_8x8`."""
+        if not (lever("dit_fc123g") and lever("silu_f32")):
+            return None
+        from tt_bio import dit_mcast
+        if self._dit_w8_on():
+            if "w3_8" not in self._w8:
+                if CAPTURING[0]:
+                    return getattr(self, "_w3_8", None)
+                swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+                self._w8["w3_8"] = ttnn.from_torch(
+                    dit_mcast.interleave_w3_8x8(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                    layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat8_b)
+            return self._w8["w3_8"]
+        if getattr(self, "_w3_8", None) is None:
+            swish, gates = torch.chunk(self.weights["swish_gate.0.weight"], chunks=2, dim=0)
+            self._w3_8 = ttnn.from_torch(
+                dit_mcast.interleave_w3_8x8(gates.t(), swish.t(), self.weights["a_to_b.weight"].t()),
+                layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.a_to_b_weight.dtype)
+        return self._w3_8
+
     def __call__(
         self, a: ttnn.Tensor, s: ttnn.Tensor, large_seq_len: bool = False, cond=None, residual=None,
         free_after_adaln=None, out_mc=None,
@@ -19182,27 +19203,35 @@ class ConditionedTransitionBlock(Module):
             s_out = s_out()
         b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
         if (lever("dit_fc12g_b2a_96") and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
-                and lever("dit_gres") and not is_wormhole() and not self.atom_level and self.a_to_b_gate
+                and lever("dit_gres") and not self.atom_level and self.a_to_b_gate
                 and residual is not None and isinstance(s_out, _ColWin)
-                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
                 and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
                 and prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512
                 and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
                 and int(b_to_a_w.shape[-1]) == 768):
-            w3_12 = self._w123_12()
-            if w3_12 is not None:
-                from tt_bio import dit_mcast
-                fused_out = dit_mcast.fc12g_b2a_8x12(
+            from tt_bio import dit_mcast
+            if not is_wormhole() and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9:
+                w3_12 = self._w123_12()
+                fused_out = (dit_mcast.fc12g_b2a_8x12(
                     a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     exact_partials=not lever("dit_fc12g_f32"),
                     sig_gate=isinstance(s_out, _SigColWin),
                     sig_bf16=isinstance(s_out, _SigBf16ColWin),
                     mul_fpu=lever("dit_fc12g_fpu"),
-                )
-                if fused_out is not None:
-                    ttnn.deallocate(a)
-                    return fused_out
+                ) if w3_12 is not None else None)
+            else:
+                w3_8 = self._w123_8()
+                fused_out = (dit_mcast.fc12g_b2a_8x8(
+                    a, w3_8, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
+                    memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                    sig_gate=isinstance(s_out, _SigColWin),
+                    sig_bf16=isinstance(s_out, _SigBf16ColWin),
+                ) if w3_8 is not None else None)
+            if fused_out is not None:
+                ttnn.deallocate(a)
+                return fused_out
         gres = self._gres_fn(s_out, residual, b_to_a_w, out_mc=out_mc)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
                                        b_to_a_w, self.compute_kernel_config, self._w123(), out_fn=gres)
