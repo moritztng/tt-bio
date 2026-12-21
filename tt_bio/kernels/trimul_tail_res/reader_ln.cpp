@@ -30,9 +30,13 @@ void kernel_main() {
     constexpr uint32_t SCALER = get_compile_time_arg_val(3);   // packed bf16 pair
     constexpr uint32_t EPS = get_compile_time_arg_val(4);      // fp32 bits
     constexpr uint32_t GATE = get_compile_time_arg_val(5);
-    // T2_ABL bit 64 (bench only): the per-block reads are skipped and the CBs pushed as they are. It was bit 16, which
-    // compute_ln.cpp also reads as "no sigmoid", so one mask dropped both and neither could be priced alone.
-    constexpr bool NOREAD = get_compile_time_arg_val(6) & 64;
+    // T2_ABL bench bits: 64 skips x/g/z (legacy), 256 skips x/g/z (NOREAD_ALL, no compute double-pm),
+    // 512 skips x only, 1024 skips g only, 2048 skips z only.
+    constexpr uint32_t ABL_R = get_compile_time_arg_val(6);
+    constexpr bool NOREAD_ALL = (ABL_R & 64) || (ABL_R & 256);
+    constexpr bool NO_X_RD = NOREAD_ALL || (ABL_R & 512);
+    constexpr bool NO_G_RD = NOREAD_ALL || (ABL_R & 1024);
+    constexpr bool NO_Z_RD = NOREAD_ALL || (ABL_R & 2048);
     constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -194,12 +198,12 @@ void kernel_main() {
 #ifdef T2_ROT
                 uint32_t base_p = (bb * Kt * 32 + ct * 32) * StSt;
                 uint32_t slot = (blk + bb * Kt * 32 + ct * 32) % StSt;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, base_p += StSt) {
+                for (uint32_t c = 0; c < (NO_X_RD ? 0 : 32); ++c, wx += txi, base_p += StSt) {
                     noc_async_read_page(base_p + slot, x, wx);
                     if (++slot == StSt) slot = 0;
 #else
                 uint32_t page = (bb * Kt * 32 + ct * 32) * StSt + blk;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, page += StSt) {
+                for (uint32_t c = 0; c < (NO_X_RD ? 0 : 32); ++c, wx += txi, page += StSt) {
                     noc_async_read_page(page, x, wx);
 #endif
 #if defined(T2_XPACE) && T2_XPACE > 0
@@ -211,40 +215,104 @@ void kernel_main() {
             cb_push_back(xin_cb, 32 * PK_PIPE);
         }
     };
+#ifndef T2_G_SPLIT
+#define T2_G_SPLIT 0
+#endif
     auto read_retile_block = [&](uint32_t u, uint32_t r_in_u, bool load_x, uint32_t ct_start,
                                  uint32_t prefetch_u, bool do_prefetch) {
         const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
         if (load_x) {
             read_x_blocks(u, ct_start, Kt);
         }
-        cb_reserve_back(g_cb, Mb * gt);
-        w = get_write_ptr(g_cb);
         constexpr uint32_t MG = Mb * gt;
-        for (uint32_t t = 0; t < (NOREAD ? 0 : MG); ++t, w += tg) {
-            noc_async_read_page((m + t / gt * RS) * gt + t % gt, g, w);
-#if defined(T2_GPACE) && T2_GPACE > 0
-            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
-#endif
-        }
-#ifndef T2_ZW
-#if defined(T2_GPACE) && T2_GPACE > 0
-        if constexpr (!NOREAD) noc_async_read_barrier();
-#endif
-        cb_reserve_back(z_cb, Mb * Nt);
-        uint32_t wz = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
-        for (uint32_t t = 0; t < (NOREAD ? 0 : MN); ++t, wz += tz) {
-            noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, z, wz);
+        auto issue_g = [&]() {
+#ifndef T2_GW
+            cb_reserve_back(g_cb, MG);
+            w = get_write_ptr(g_cb);
+            for (uint32_t t = 0; t < (NO_G_RD ? 0 : MG); ++t, w += tg) {
+                noc_async_read_page((m + t / gt * RS) * gt + t % gt, g, w);
 #if defined(T2_GPACE) && T2_GPACE > 0
-            if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+                if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
+#endif
+            }
+#endif
+        };
+        auto issue_z = [&]() {
+#ifndef T2_ZW
+            cb_reserve_back(z_cb, MN);
+            uint32_t wz = get_write_ptr(z_cb);
+            for (uint32_t t = 0; t < (NO_Z_RD ? 0 : MN); ++t, wz += tz) {
+                noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, z, wz);
+#if defined(T2_GPACE) && T2_GPACE > 0
+                if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+#endif
+            }
+#endif
+        };
+        if constexpr (T2_G_SPLIT == 2) {
+            issue_z();
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if constexpr (!NO_Z_RD) noc_async_read_barrier();
+#endif
+            issue_g();
+            noc_async_read_barrier();
+#ifndef T2_GW
+            cb_push_back(g_cb, MG);
+#endif
+#ifndef T2_ZW
+            cb_push_back(z_cb, MN);
+#endif
+        } else if constexpr (T2_G_SPLIT == 1) {
+            issue_g();
+            noc_async_read_barrier();
+#ifndef T2_GW
+            cb_push_back(g_cb, MG);
+#endif
+            issue_z();
+            noc_async_read_barrier();
+#ifndef T2_ZW
+            cb_push_back(z_cb, MN);
+#endif
+        } else if constexpr (T2_G_SPLIT == 3) {
+            issue_g();
+            if (load_x) {
+                noc_async_read_barrier();
+#ifndef T2_GW
+                cb_push_back(g_cb, MG);
+#endif
+                issue_z();
+                noc_async_read_barrier();
+#ifndef T2_ZW
+                cb_push_back(z_cb, MN);
+#endif
+            } else {
+#if defined(T2_GPACE) && T2_GPACE > 0
+                if constexpr (!NO_G_RD) noc_async_read_barrier();
+#endif
+                issue_z();
+                noc_async_read_barrier();
+#ifndef T2_GW
+                cb_push_back(g_cb, MG);
+#endif
+#ifndef T2_ZW
+                cb_push_back(z_cb, MN);
+#endif
+            }
+        } else {
+            issue_g();
+#if defined(T2_GPACE) && T2_GPACE > 0
+            if constexpr (!NO_G_RD) noc_async_read_barrier();
+#endif
+            issue_z();
+            noc_async_read_barrier();
+#ifndef T2_GW
+            cb_push_back(g_cb, MG);
+#endif
+#ifndef T2_ZW
+            cb_push_back(z_cb, MN);
 #endif
         }
-#endif
-        noc_async_read_barrier();
-        cb_push_back(g_cb, Mb * gt);
-#ifndef T2_ZW
-        cb_push_back(z_cb, Mb * Nt);
-#endif
         if constexpr (PK_PREFETCH > 0) {
             if (do_prefetch) read_x_blocks(prefetch_u, 0, PK_PREFETCH);
         }
@@ -270,7 +338,7 @@ void kernel_main() {
         cb_reserve_back(in0_cb, Mb * Kt);
         w = get_write_ptr(in0_cb);
         constexpr uint32_t MK = Mb * Kt;
-        for (uint32_t t = 0; t < (NOREAD ? 0 : MK); ++t, w += tb) {
+        for (uint32_t t = 0; t < (NO_X_RD ? 0 : MK); ++t, w += tb) {
             noc_async_read_page(m * Kt + t, x, w);
 #if defined(T2_XPACE) && T2_XPACE > 0
             if (((t + 1) % T2_XPACE) == 0 && (t + 1) < MK) noc_async_read_barrier();
@@ -282,7 +350,7 @@ void kernel_main() {
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
         constexpr uint32_t MG = Mb * gt;
-        for (uint32_t t = 0; t < (NOREAD ? 0 : MG); ++t, w += tg) {
+        for (uint32_t t = 0; t < (NO_G_RD ? 0 : MG); ++t, w += tg) {
             noc_async_read_page((m + t / gt * RS) * gt + t % gt, g, w);
 #if defined(T2_GPACE) && T2_GPACE > 0
             if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
@@ -290,12 +358,12 @@ void kernel_main() {
         }
 #ifndef T2_ZW
 #if defined(T2_GPACE) && T2_GPACE > 0
-        if constexpr (!NOREAD) noc_async_read_barrier();
+        if constexpr (!NO_G_RD) noc_async_read_barrier();
 #endif
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t wz = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
-        for (uint32_t t = 0; t < (NOREAD ? 0 : MN); ++t, wz += tz) {
+        for (uint32_t t = 0; t < (NO_Z_RD ? 0 : MN); ++t, wz += tz) {
             noc_async_read_page((m + t / Nt * RS) * Nt + t % Nt, z, wz);
 #if defined(T2_GPACE) && T2_GPACE > 0
             if (((t + 1) % T2_GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();

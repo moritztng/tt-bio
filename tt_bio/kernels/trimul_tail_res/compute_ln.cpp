@@ -947,6 +947,14 @@ void kernel_main() {
         mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
         reconfig_data_format(cb_w, cb_a);
         pack_reconfig_data_format(cb_p);
+#ifdef T2_PSIG
+        if constexpr ((ABL & 2) && (ABL & 16)) {
+#if !(defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS)
+            cb_reserve_back(cb_sg, blk);
+            cb_push_back(cb_sg, blk);
+#endif
+        } else
+#endif
         for (uint32_t pm = 0, mi = 0; pm < ((ABL & 2) && !PSIG ? 0 : (ABL & 64) ? 2 * Mb : Mb); ++pm, mi = pm % Mb) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
 #if defined(T2_PSIG) && defined(T2_PSIG_FIRST)
