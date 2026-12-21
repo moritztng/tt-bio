@@ -2650,7 +2650,7 @@ class DiffusionModule(_KeyedWeights):
         fits = _T.dram_free() >= reserve + len(self._dit) * one
         place = (lambda b, reserve: b) if fits else _T.place_by_reserve
         fused_pack = None
-        if (fits and not self._dit_bpad and len(self._dit) >= 2
+        if (fits and len(self._dit) >= 2
                 and _T.dram_free() >= reserve + 3 * len(self._dit) * one):
             fused_pack = self._dit_bias_fused_pack()
         if fused_pack is not None:
@@ -2683,6 +2683,11 @@ class DiffusionModule(_KeyedWeights):
                     b_m = ttnn.multiply(b_p, head_dim0 ** -0.5)
                     ttnn.deallocate(b_p)
                     b_p = b_m
+            if to != NT:
+                b_pad = _T.pad_dit_bias(b_p, NT, to)
+                if b_pad is not b_p:
+                    ttnn.deallocate(b_p)
+                    b_p = b_pad
             biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
             ttnn.deallocate(b_p)
         else:
