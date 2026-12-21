@@ -204,13 +204,17 @@ def main():
         og_win = (hoist[2], 0, of3dt.C_A, None)
         a2 = _time_fn("o_proj_gres", lambda: dit_mcast.matmul_gate_add_8x12v3(o2, dit_blk.w_o, og_win, a, lin_ckc, memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons))
         ttnn.deallocate(o2)
+        if a2 is None:
+            dit_sub["o_proj_gres_none"] += 1
+            a2 = ttnn.clone(a)
         a_t = _time_fn("adaln_1", lambda: dit_blk._fuse_adaln(a2, s_hat, 1, hoist))
         w2 = dit_blk._w_ab_fc12()
         lg_win = (hoist[2], of3dt.C_A, of3dt.C_A, None)
         a3 = _time_fn("fc12g_b2a", lambda: dit_mcast.fc12g_b2a_8x12(a_t, w2, dit_blk.w_lout, lg_win, a2, lin_ckc, memory_config=out_mc, exact_partials=not T.lever("dit_fc12g_f32"), mul_fpu=T.lever("dit_fc12g_fpu"), sig_gate=sig_cons, sig_bf16=sig_cons, two_prod=True))
         ttnn.deallocate(a_t)
         ttnn.deallocate(a2)
-        ttnn.deallocate(a3)
+        if a3 is not None:
+            ttnn.deallocate(a3)
 
     from tt_bio import ln_split as _lns
     for _ in range(REPS):
