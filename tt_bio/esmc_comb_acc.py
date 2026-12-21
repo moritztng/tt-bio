@@ -105,7 +105,7 @@ def _get_prog(x, acc, first: bool, eps: float):
 def combine_acc_(x, acc, wk: float, first: bool = False, eps: float = 1e-5) -> bool:
     """In-place: acc = (0 if first else acc) + wk * LayerNorm(x, eps). Returns True if served."""
     if (x.dtype != ttnn.bfloat16 or x.layout != ttnn.TILE_LAYOUT
-            or acc.layout != ttnn.TILE_LAYOUT or acc.dtype not in (ttnn.bfloat16, ttnn.float32)
+            or acc.layout != ttnn.TILE_LAYOUT or acc.dtype != ttnn.float32
             or x.is_sharded() or acc.is_sharded()
             or tuple(x.padded_shape) != tuple(acc.padded_shape)):
         return False
