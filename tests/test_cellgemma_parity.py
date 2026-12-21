@@ -91,43 +91,53 @@ def test_reference_fp32_matches_upstream():
     assert (hf_logits - ref_logits).abs().max().item() < 1e-4
 
 
-def test_non_multiple_of_32_prompt_length_parity():
+@pytest.fixture(scope="module")
+def tt_device():
     from tt_bio.main import ensure_p300_mesh_descriptor
-    from tt_bio.cellgemma.model import CellGemmaTTNN
 
     ensure_p300_mesh_descriptor()
-    import ttnn
+    ttnn = pytest.importorskip("ttnn")
+    device = ttnn.open_device(device_id=0)
+    try:
+        yield device
+    finally:
+        from tt_bio import tenstorrent
+
+        tenstorrent._close_device_locked(device)
+
+
+def _check_non_multiple_of_32_prompt_length_parity(device):
+    from tt_bio.cellgemma.model import CellGemmaTTNN
 
     assert PAD_MULTIPLE == 32
     torch.manual_seed(42)
     cfg = _tiny_cfg()
     ref = CellGemmaReference(cfg).eval()
-    device = ttnn.open_device(device_id=0)
-    try:
-        tt_model = CellGemmaTTNN(cfg, ref.state_dict(), device)
-        ids = torch.randint(3, 250, (1, 19))  # non-multiple of 32
-        with torch.no_grad():
-            ref_logits, ref_inter = ref(ids, return_intermediates=True)
-            tt_logits, tt_inter = tt_model.forward(ids, return_intermediates=True)
-        for k in ref_inter:
-            assert _pcc(ref_inter[k], tt_inter[k]) > 0.99, f"Component {k} PCC < 0.99"
-        assert _pcc(ref_logits, tt_logits) > 0.999
+    tt_model = CellGemmaTTNN(cfg, ref.state_dict(), device)
+    ids = torch.randint(3, 250, (1, 19))  # non-multiple of 32
+    with torch.no_grad():
+        ref_logits, ref_inter = ref(ids, return_intermediates=True)
+        tt_logits, tt_inter = tt_model.forward(ids, return_intermediates=True)
+    for k in ref_inter:
+        assert _pcc(ref_inter[k], tt_inter[k]) > 0.99, f"Component {k} PCC < 0.99"
+    assert _pcc(ref_logits, tt_logits) > 0.999
 
-        # KV-cached decode step
-        ref_kv, tt_kv = {}, {}
-        with torch.no_grad():
-            ref(ids[:, :-1], kv_cache=ref_kv)
-            ref_dec = ref(ids[:, -1:], kv_cache=ref_kv)
-            tt_model.forward(ids[:, :-1], kv_cache=tt_kv, last_token_only=True)
-            tt_dec = tt_model.forward(ids[:, -1:], kv_cache=tt_kv, last_token_only=True)
-        assert _pcc(ref_dec, tt_dec) > 0.999
-    finally:
-        from tt_bio import tenstorrent
-        tenstorrent._close_device_locked(device)
+    # KV-cached decode step
+    ref_kv, tt_kv = {}, {}
+    with torch.no_grad():
+        ref(ids[:, :-1], kv_cache=ref_kv)
+        ref_dec = ref(ids[:, -1:], kv_cache=ref_kv)
+        tt_model.forward(ids[:, :-1], kv_cache=tt_kv, last_token_only=True)
+        tt_dec = tt_model.forward(ids[:, -1:], kv_cache=tt_kv, last_token_only=True)
+    assert _pcc(ref_dec, tt_dec) > 0.999
 
 
-def test_ttnn_component_and_end_to_end_parity():
-    test_non_multiple_of_32_prompt_length_parity()
+def test_non_multiple_of_32_prompt_length_parity(tt_device):
+    _check_non_multiple_of_32_prompt_length_parity(tt_device)
+
+
+def test_ttnn_component_and_end_to_end_parity(tt_device):
+    _check_non_multiple_of_32_prompt_length_parity(tt_device)
 
 
 def test_ranked_residual_deg_generation():
@@ -139,7 +149,7 @@ def test_ranked_residual_deg_generation():
     assert down == ["MYC", "CDK2"]
 
 
-def test_wormhole_smoke_if_available():
+def test_wormhole_smoke_if_available(tt_device):
     ttnn = pytest.importorskip("ttnn")
     arch = str(ttnn.get_arch_name()).lower()
     if "wormhole" not in arch:
@@ -150,15 +160,10 @@ def test_wormhole_smoke_if_available():
     torch.manual_seed(42)
     cfg = _tiny_cfg()
     ref = CellGemmaReference(cfg).eval()
-    device = ttnn.open_device(device_id=0)
-    try:
-        tt_model = CellGemmaTTNN(cfg, ref.state_dict(), device)
-        ids = torch.randint(3, 250, (1, 16))
-        with torch.no_grad():
-            ref_logits = ref(ids)
-            tt_logits = tt_model.forward(ids)
-        assert torch.isfinite(tt_logits).all()
-        assert _pcc(ref_logits, tt_logits) > 0.99
-    finally:
-        from tt_bio import tenstorrent
-        tenstorrent._close_device_locked(device)
+    tt_model = CellGemmaTTNN(cfg, ref.state_dict(), tt_device)
+    ids = torch.randint(3, 250, (1, 16))
+    with torch.no_grad():
+        ref_logits = ref(ids)
+        tt_logits = tt_model.forward(ids)
+    assert torch.isfinite(tt_logits).all()
+    assert _pcc(ref_logits, tt_logits) > 0.99
