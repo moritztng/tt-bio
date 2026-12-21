@@ -4,7 +4,6 @@
 // then writes compact RM xn/xnm (384 B/page) and TILE rl (2048 B/page directly).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_api_addrgen.h"
 
 static inline void gather_xyz_f32(const uint32_t* src, uint32_t* dst) {
     for (uint32_t a = 0; a < 16; ++a) {

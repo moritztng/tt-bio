@@ -205,19 +205,7 @@ class AtomPairUpdate(Module):
         self.w_pm5 = up("pair_mlp.5.weight")
 
     def _dm_lin_ckc(self):
-        import os as _os
-        if self._act_dtype == ttnn.bfloat16 and _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1":
-            ckc = self.__dict__.get("_ckc_dm_hifi2")
-            if ckc is None:
-                c = self.compute_kernel_config
-                ckc = ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.HiFi2,
-                    math_approx_mode=getattr(c, "math_approx_mode", False),
-                    fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True),
-                    packer_l1_acc=getattr(c, "packer_l1_acc", True))
-                self._ckc_dm_hifi2 = ckc
-            return ckc
-        return self.compute_kernel_config
+        return _dm_lin_ckc(self)
 
     def _lin(self, x, w, activation=None):
         import os as _os
@@ -274,6 +262,22 @@ class AtomPairUpdate(Module):
         ttnn.deallocate(pm)
         plm = ttnn.multiply(plm, pair_mask)
         return plm
+
+
+def _dm_lin_ckc(mod):
+    import os as _os
+    if mod._act_dtype == ttnn.bfloat16 and _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1":
+        ckc = mod.__dict__.get("_ckc_dm_hifi2")
+        if ckc is None:
+            c = mod.compute_kernel_config
+            ckc = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi2,
+                math_approx_mode=getattr(c, "math_approx_mode", False),
+                fp32_dest_acc_en=getattr(c, "fp32_dest_acc_en", True),
+                packer_l1_acc=getattr(c, "packer_l1_acc", True))
+            mod._ckc_dm_hifi2 = ckc
+        return ckc
+    return mod.compute_kernel_config
 
 
 class OF3DiffusionModule(Module):
@@ -614,7 +618,7 @@ class OF3DiffusionModule(Module):
         ttnn.deallocate(ql_pad)
         qproj = self._lin(ql, self.w_lq, activation="relu")            # [B, NP, 768]
         ai = None
-        _dm_ckc = self._dm_lin_ckc()
+        _dm_ckc = _dm_lin_ckc(self)
         if sp_meta is not None:
             from . import sparse_bmm as _sbmm
             ai = _sbmm.sparse_bmm(mean_B, qproj, sp_meta[0], sp_meta[1],

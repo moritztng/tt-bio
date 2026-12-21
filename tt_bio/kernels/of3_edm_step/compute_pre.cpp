@@ -10,6 +10,7 @@
 #define REDUCE_DIM ReduceDim::REDUCE_COL
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/reduce.h"
 #include "api/compute/matmul.h"
