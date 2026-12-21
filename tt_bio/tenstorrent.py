@@ -1214,7 +1214,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_64", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
@@ -1267,7 +1267,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_64", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame",
                              "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
@@ -3678,6 +3678,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             return out
     if in_gate is not None:
         return None
+    # 64-core (8x8) Wormhole zero-RTA multicast gated-residual linear (same K_block=4, fp32 DST).
     _gres64_ok = (
         is_wormhole() and k1 and lever("dit_gres_64")
         and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
@@ -12010,7 +12011,7 @@ class TriangleMultiplication(Module):
         if T1_MASK01_AUDIT and fold and self.mask01:
             TT1.t1_mask01_audit(mask)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
-        if lever("trimul_t1_lofi"):
+        if lever("trimul_t1_lofi") and lofi_allowed():
             ckc = (ttnn.MathFidelity.LoFi,) + ckc[1:]
         elif lever("trimul_gin_hifi2") and ckc[0] != ttnn.MathFidelity.LoFi:
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
@@ -15976,15 +15977,29 @@ class AttentionPairBias(Module):
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
             g_pre = None
+<<<<<<< HEAD
             if (tok_qkv_l1 and lever("dit_qkvg_104") and not self.recentre
                     and lp is None
                     and (not _FAST_MODE or os.environ.get("TT_BIO_WH_QKVG_FAST", "0") == "1")
                     and self.dtype == ttnn.bfloat16
+=======
+            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64")
+            if (tok_qkv_l1 and (lever("dit_qkvg_104") or _qkvg_wh) and not self.recentre
+                    and lp is None and (not _FAST_MODE or _qkvg_wh) and self.dtype == ttnn.bfloat16
+>>>>>>> origin/main
                     and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                                  1.5, _DIT_L1_RESERVE)):
                 from tt_bio import dit_mcast
+                _qg_ckc = self.compute_kernel_config
+                if _qkvg_wh and not bool(getattr(_qg_ckc, "fp32_dest_acc_en", False)):
+                    _qg_ckc = ttnn.init_device_compute_kernel_config(
+                        self.device.arch(),
+                        math_fidelity=getattr(_qg_ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                        math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
+                        fp32_dest_acc_en=True, packer_l1_acc=True,
+                    )
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
-                    s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config
+                    s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc
                 )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
@@ -16546,8 +16561,20 @@ class AttentionPairBias(Module):
                 o = o_mul
         if g is not None:
             ttnn.deallocate(g)
-        x = self._gres(o, o_weight, gres, self.compute_kernel_config,
-                       bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
+        _gres_ckc = self.compute_kernel_config
+        _gres_k1 = bool(getattr(_gres_ckc, "fp32_dest_acc_en", False))
+        # dit_gres_64 on WH requires fp32 DST accumulation; restore it under acc_off (matches fc12g_b2a_8x8).
+        if (not _gres_k1 and is_wormhole() and lever("dit_gres_64")
+                and gres is not None and not self.atom_level
+                and o.dtype == ttnn.bfloat16 and self.dtype == ttnn.bfloat16):
+            _gres_ckc = ttnn.init_device_compute_kernel_config(
+                self.device.arch(),
+                math_fidelity=getattr(_gres_ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                math_approx_mode=bool(getattr(_gres_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True,
+            )
+            _gres_k1 = True
+        x = self._gres(o, o_weight, gres, _gres_ckc, _gres_k1)
         if x is None:
             out_mc = ttnn.L1_MEMORY_CONFIG if (l1_o and self.atom_level) else None
             x = _linear_l1out(
@@ -21342,7 +21369,7 @@ class OuterProductMean(Module):
         C_in = int(self.a_weight.shape[-1]) if self.a_weight is not None else 0
         D_in = int(self.b_weight.shape[-1]) if self.b_weight is not None else 0
         use_prologue = (
-            lever("opm_prologue") and not is_wormhole() and not ops.taping()
+            lever("opm_prologue") and not ops.taping()
             and not legacy and not small_depth(depth) and jd_order(I_in, C_in, D_in)
             and C_in == 32 and D_in == 32 and I_in % 32 == 0 and cm_in % 32 == 0 and cm_in <= 256
             and (x_chunks is None or all(int(c.shape[1]) % 32 == 0 for c in x_chunks[:-1]))
@@ -21471,7 +21498,7 @@ class OuterProductMean(Module):
             else:
                 depth_parts = [(ttnn.multiply_(acp, scale), bcp, Sc)
                                for acp, bcp, Sc in depth_parts]
-        if ((lever("opm_fused") or lever("opm_fused_chunked")) and not ops.taping()
+        if (((lever("opm_fused") and not is_wormhole()) or lever("opm_fused_chunked")) and not ops.taping()
                 and depth_parts is None and not legacy and self.o_bias is not None
                 and jd_order(J, C, D)):
             from . import opm_fused as _opm_f
