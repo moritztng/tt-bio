@@ -369,9 +369,15 @@ class _DiTBlock(Module):
         if use_gres96:
             og_win = (hoist[2], 2 * idx_rel * C_A, C_A, None) if hoist else None
             og_tmp = None if og_win is not None else lin(s, self.w_ada_out, bias=self.b_ada_out, activation="sigmoid")
-            a2 = dit_mcast.matmul_gate_add_8x12v3(
+            _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
+            _mga_fn = dit_mcast.matmul_gate_add_10x12 if _use_10x12 else dit_mcast.matmul_gate_add_8x12v3
+            a2 = _mga_fn(
                 o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
                 memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
+            if a2 is None and _use_10x12:
+                a2 = dit_mcast.matmul_gate_add_8x12v3(
+                    o2, self.w_o, og_win if og_win is not None else og_tmp, a, lin_ckc,
+                    memory_config=out_mc, sig_gate=sig_cons, sig_bf16=sig_cons)
             if og_tmp is not None:
                 ttnn.deallocate(og_tmp)
         if a2 is not None:
@@ -394,13 +400,23 @@ class _DiTBlock(Module):
             if w2 is not None:
                 lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
                 lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
-                a2 = dit_mcast.fc12g_b2a_8x12(
+                _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
+                _f12_fn = dit_mcast.fc12g_b2a_10x12 if _use_10x12 else dit_mcast.fc12g_b2a_8x12
+                a2 = _f12_fn(
                     a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
                     memory_config=out_mc,
                     exact_partials=not _T.lever("dit_fc12g_f32"),
                     mul_fpu=_T.lever("dit_fc12g_fpu"),
                     sig_gate=sig_cons, sig_bf16=sig_cons,
                     two_prod=True)
+                if a2 is None and _use_10x12:
+                    a2 = dit_mcast.fc12g_b2a_8x12(
+                        a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, lin_ckc,
+                        memory_config=out_mc,
+                        exact_partials=not _T.lever("dit_fc12g_f32"),
+                        mul_fpu=_T.lever("dit_fc12g_fpu"),
+                        sig_gate=sig_cons, sig_bf16=sig_cons,
+                        two_prod=True)
                 if lg_tmp is not None:
                     ttnn.deallocate(lg_tmp)
                 if a2 is not None:

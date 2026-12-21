@@ -151,12 +151,13 @@ void kernel_main() {
 
         cb_wait_front(cb_bin, KT);
         cb_reserve_back(cb_qkv, 3 * KT);
-        reconfig_data_format(cb_w, cb_bin);
+        reconfig_data_format_srca(cb_qb);
         pack_reconfig_data_format(cb_qkv);
 
         tile_regs_acquire();
         copy_tile_to_dst_init_short(cb_qb);
         for (uint32_t c = 0; c < KT; ++c) copy_tile(cb_qb, c, c);
+        reconfig_data_format(cb_w, cb_bin);
         mm_init_short(cb_bin, cb_w, 0);
         for (uint32_t m = 0; m < KT; ++m) {
             for (uint32_t c = 0; c < KT; ++c) matmul_tiles(cb_bin, cb_w, m, m * NT_ALL + c, c);
