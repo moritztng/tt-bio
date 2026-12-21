@@ -1262,11 +1262,11 @@ def apb_qkvg_384(
     ovlp_out: bool = True,
     memory_config=None,
 ):
-    """Zero-RTA fused Pairformer APB `qkv + gate_proj` on 8x16=128 Blackhole cores (13x10).
+    """Zero-RTA fused Pairformer APB `qkv + gate_proj` on pure 11x8=88 Blackhole cores.
 
     Serves `[1, 512, 384] @ [384, 1536] + bq` and `[1, 512, 384] @ [384, 512]` in one dispatch,
     emitting `(qkv, gate)` in L1 interleaved (or `memory_config`). Continuous fp32 DST accumulation.
-    Declines cleanly with `None` for any other shape, dtype, layout, or grid.
+    Works on any 11x8+ Blackhole grid (11x10, 12x10, 13x10). Declines cleanly with `None` otherwise.
     """
     dev = x.device()
     gs = dev.compute_with_storage_grid_size()
@@ -1277,7 +1277,7 @@ def apb_qkvg_384(
     for d in x_pad[:-1]:
         m_tot *= d
     if (
-        gx < 13 or gy < 10
+        gx < 11 or gy < 8
         or m_tot != 512
         or x_pad[-1] != 384
         or tuple(int(d) for d in wq.shape) != (384, 1536)
@@ -1319,21 +1319,15 @@ def apb_qkvg_384(
     prog = _APB_QKVG_384_CACHE.get(key)
     if prog is None:
         _evict_stale(_APB_QKVG_384_CACHE, gen)
-        w_band, c_grid, n_stride = 13, 16, 4
-        all_crs = ttnn.CoreRangeSet([
-            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(12, 8)),
-            ttnn.CoreRange(ttnn.CoreCoord(0, 9), ttnn.CoreCoord(10, 9)),
-        ])
+        w_band, n_stride = 11, 6
+        all_crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 7))])
         c_groups = [
-            (ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 7))]), 0, 2, 4),
-            (ttnn.CoreRangeSet([
-                ttnn.CoreRange(ttnn.CoreCoord(12, 0), ttnn.CoreCoord(12, 7)),
-                ttnn.CoreRange(ttnn.CoreCoord(0, 8), ttnn.CoreCoord(12, 8)),
-                ttnn.CoreRange(ttnn.CoreCoord(0, 9), ttnn.CoreCoord(10, 9)),
-            ]), 48, 2, 0),
+            (ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))]), 0, 3, 6),
+            (ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(8, 0), ttnn.CoreCoord(9, 7))]), 48, 3, 0),
+            (ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(10, 0), ttnn.CoreCoord(10, 7))]), 60, 2, 0),
         ]
         phys_x = [int(dev.worker_core_from_logical_core(ttnn.CoreCoord(ix, 0)).x) for ix in range(w_band)]
-        phys_y = [int(dev.worker_core_from_logical_core(ttnn.CoreCoord(0, iy)).y) for iy in range(10)]
+        phys_y = [int(dev.worker_core_from_logical_core(ttnn.CoreCoord(0, iy)).y) for iy in range(8)]
 
         a_ts = tile_bytes(x.dtype)
         w_ts = tile_bytes(wq.dtype)
@@ -1344,7 +1338,7 @@ def apb_qkvg_384(
             _cb(1, all_crs, wq.dtype, w_ts, 24 * w_ts),
             _cb(2, all_crs, bq.dtype, b_ts, n_stride * b_ts),
             _cb(3, all_crs, wq.dtype, w_ts, 24 * w_ts),
-            _cb(4, all_crs, oq.dtype, o_ts, 8 * o_ts),
+            _cb(4, all_crs, oq.dtype, o_ts, 12 * o_ts),
             _cb(5, all_crs, ttnn.bfloat16, a_ts, 2 * a_ts),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(7)]
@@ -1356,8 +1350,8 @@ def apb_qkvg_384(
         ta_oq = list(ttnn.TensorAccessorArgs(oq).get_compile_time_args())
         ta_og = list(ttnn.TensorAccessorArgs(og).get_compile_time_args())
 
-        r_ct = [12, 6, 2, 48, n_stride, w_band, c_grid, 64] + phys_x + phys_y + ta_a + ta_b
-        w_ct = [12, 6, 2, 48, 16, n_stride, w_band, c_grid, 64, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
+        r_ct = [12, 6, 2, 48, n_stride, w_band, 64] + phys_x + phys_y + ta_a + ta_b
+        w_ct = [12, 6, 2, 48, 16, n_stride, w_band, 64, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
 
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_APB_QKVG_384_R, core_ranges=all_crs, compile_time_args=r_ct,
