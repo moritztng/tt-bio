@@ -98,9 +98,11 @@ def test_plan_whole_ch_fits_small_shapes_and_declines_512():
     assert bmm_res._plan_whole_ch(16, 16, 16, b8, b8, b8, False) is None
 
 
-def test_bh_dram_lever_is_opt_in_and_plans_fit():
+def test_bh_dram_lever_is_opt_in_and_plans_fit(monkeypatch):
     from types import SimpleNamespace
     from tt_bio.rfd4 import trunk as R
+
+    monkeypatch.setattr(tenstorrent, "arch_name", lambda: "blackhole")
 
     assert "trimul_bres_bh_dram" in tenstorrent.LEVERS
     assert "trimul_bres_bh_dram" in tenstorrent.UNGRADED_LEVERS
@@ -232,4 +234,55 @@ def test_auto_ta_rb_picks_verified_wh_bfp8_configs():
     assert bmm_res._auto_ta_rb(40, 40, 20, 2, 1, b8, b8, b8, bmm_res.L1_BUDGET, 40) == (2, True, 1)
     # Tight budget declines cleanly
     assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, 650 * 1024, 0) == (1, False, None)
+
+
+def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances(monkeypatch):
+    from types import SimpleNamespace
+    from tt_bio.rfd4 import trunk as R
+
+    monkeypatch.setattr(tenstorrent, "arch_name", lambda: "wormhole_b0")
+
+    assert "trimul_bres_wh_dram" in tenstorrent.LEVERS
+    assert "trimul_bres_wh_dram" in tenstorrent.UNGRADED_LEVERS
+    assert "trimul_bres_wh_dram" in R.TRAIN_DROPS
+    for s in (tenstorrent.NORMAL_LEVERS, tenstorrent.FAST_LEVERS,
+              R.NORMAL_LEVERS, R.FAST_LEVERS,
+              R.BH_NORMAL_LEVERS, R.BH_FAST_LEVERS,
+              R.WH_NORMAL_LEVERS, R.WH_FAST_LEVERS):
+        assert "trimul_bres_wh_dram" not in s
+
+    # Odd mt=11 (352 tokens) tail splits stay balanced under both m2n2=False and m2n2=True.
+    assert [bmm_res._tail_slice(11, 4, p, m2n2=True) for p in range(4)] == [(0, 3), (3, 3), (6, 3), (9, 2)]
+    assert [bmm_res._tail_slice(11, 3, p, m2n2=True) for p in range(3)] == [(0, 4), (4, 4), (8, 3)]
+    assert [bmm_res._tail_slice(11, 2, p, m2n2=True) for p in range(2)] == [(0, 6), (6, 5)]
+
+    mc = SimpleNamespace(memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type=ttnn.BufferType.DRAM)
+    mk_t = lambda: SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 352, 352),
+        padded_shape=(4, 256, 352, 352), memory_config=lambda: mc,
+    )
+    a, b = mk_t(), mk_t()
+    # Odd nb0 with m2n2 splits a 2-column subblock across cb_b0/cb_b1: must decline cleanly.
+    assert bmm_res.matmul(a, b, b_split_cols=5, a_depth=2, m2n2=True, out_dtype=ttnn.bfloat8_b) is None
+    # CB footprint check for largest WH 336 b4 candidate fits both 1200 KiB and WH bank.
+    b8, b16 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b), bmm_res.MG.tile_bytes(ttnn.bfloat16)
+    need = 3 * 11 * 11 * b8 + 11 * 11 * b8 + 11 * 11 * b16 + 4 * 11 * b8
+    assert need <= bmm_res.L1_BUDGET and need <= WH_BANK
+    # On wormhole_b0, dram_kwargs reads WH_DRAM_CFG for 352 b4 and leaves BH 512 b4 untouched.
+    kw_out = bmm_res.dram_kwargs(mk_t(), mk_t(), False, True)
+    kw_in = bmm_res.dram_kwargs(mk_t(), mk_t(), True, False)
+    assert kw_out["b_split_cols"] == 9 and kw_out["tail_split"] == 4 and kw_out["a_depth"] == 11
+    assert kw_out["a_bulk"] is True and kw_out["b_ovlp"] is True and kw_out["b0_ovlp"] is True
+    assert kw_out["b_pace"] == 10 and kw_out["a_pace"] == 16
+    assert kw_in["b_split_cols"] == 7 and kw_in["tail_split"] == 4 and kw_in["a_depth"] == 2
+    assert kw_in["b_ovlp"] is True and kw_in["b0_ovlp"] is True and kw_in["b_pace"] == 4
+    for ta, kw in ((False, kw_out), (True, kw_in)):
+        need_cfg = 2 * 11 * 11 * b8 + kw["a_depth"] * 11 * b8 + (1 * 11 * b16 if ta else 0) + 2 * 11 * b8
+        assert need_cfg <= bmm_res.L1_BUDGET and need_cfg <= WH_BANK
+    mk_512 = SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 512, 512),
+        padded_shape=(4, 256, 512, 512), memory_config=lambda: mc,
+    )
+    assert bmm_res.dram_kwargs(mk_512, mk_512, False, True) == {"tail_split": 1, "res_a": False}
+
 

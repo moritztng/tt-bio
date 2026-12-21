@@ -236,6 +236,16 @@ void kernel_main() {
             cb_push_back(cb_a, KT);
         }
 #endif
+#if defined(BRES_BS_TR_PAD) && defined(BRES_BS_TR_ROWS)
+        if constexpr (!TA && BRES_BS_TR_ROWS > 1) {
+            const uint32_t rem_r = rc % BRES_BS_TR_ROWS;
+            if (rem_r != 0) {
+                const uint32_t pad = (BRES_BS_TR_ROWS - rem_r) * KT;
+                cb_reserve_back(cb_a, pad);
+                cb_push_back(cb_a, pad);
+            }
+        }
+#endif
 #endif
     };
 
