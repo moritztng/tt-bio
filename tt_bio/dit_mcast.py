@@ -530,7 +530,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     Nt1_tot = int(w3_12.padded_shape[-1]) // TILE_HW
     Nt2 = int(w_ba.padded_shape[-1]) // TILE_HW
     nt1_expect = 96 if two_prod else 144
-    m_ok = (Mt >= 16 and Mt % 16 == 0) if two_prod else (Mt == 16)
+    m_ok = (Mt >= 16 and Mt % 16 == 0)
     if (not m_ok or Kt1 != 24 or Nt1_tot != nt1_expect or Nt2 != 24
             or a.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
             or a.dtype != ttnn.bfloat16 or resid.dtype != ttnn.bfloat16
@@ -581,7 +581,7 @@ def fc12g_b2a_8x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
 
         cbs = [
             _cb(0, all_crs, a.dtype, a_ts, 48 * a_ts),          # cb_a (96 KB)
-            _cb(1, all_crs, w3_12.dtype, w1_ts, (192 if m_chunks > 1 else 96) * w1_ts),  # cb_w1 (resident 192t for m_chunks>1)
+            _cb(1, all_crs, w3_12.dtype, w1_ts, ((192 if two_prod else 288) if m_chunks > 1 else 96) * w1_ts),  # cb_w1 (resident 192t/288t for m_chunks>1)
             _cb(2, all_crs, a.dtype, a_ts, 8 * a_ts),           # cb_gate1 (16 KB)
             _cb(3, all_crs, a.dtype, a_ts, 8 * a_ts),           # cb_b_local (16 KB)
             _cb(4, all_crs, a.dtype, a_ts, 96 * a_ts),          # cb_b_mcast (12 x 8t = 192 KB)
