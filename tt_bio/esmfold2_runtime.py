@@ -2047,6 +2047,10 @@ _WH_FAST_EXTRA = (
     "+ef2_dev_pair_state+ef2_dev_lm_dropout+trimul_t2_psig+ef2_keep_mul+ef2_conf_rm+ef2_conf_flat"
     "+trimul_t1b8+trimul_t1b8_il16+trimul_t1_fgate+dit_qsplit+pair_x8+trimul_sig_lut2"
     "+ef2_diff_fuse+ef2_fast_edm+ef2_atom_rms_adaln+adaln_at+dit_gres+dit_gres_96"
+    # spd-m-esmfold-8 w13-fast-grade (4/4 fast-bar PASS, 0 errors): +ws_ln_resid+ws_ln_t1l1 + WS_LN_FAST=True.
+    # w15-fast-t2sbw4: +t2_sbw4+trimul_t2_wmc are bit-exact on top (ef2f 9.491->9.136 s, esmf 15.806->15.136 s,
+    # 1280 58.667->56.281 s, identical CIF SHA256 to wlr_wsf at all three sizes).
+    "+ws_ln_resid+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
@@ -2207,6 +2211,7 @@ _WH_FAST_KNOBS = (
     ("trimul_tail", "T1_ZPRE", 3),
     ("trimul_tail", "T1_LN_FUSED", 1),
     ("trimul_tail", "T2_LN_FUSED", 3),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
 )
 
 
