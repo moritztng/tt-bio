@@ -3100,6 +3100,9 @@ def _t1_ln_fused(B, stats, ln1=0):
         return 0
     if T1_LN_FUSED is not None and T1_LN_FUSED is not False:
         return int(T1_LN_FUSED)
+    _env_lnf = os.environ.get("TT_BIO_T1_LN_FUSED")
+    if _env_lnf not in (None, ""):
+        return int(_env_lnf)
     if T1_LN_FUSED is False or not _lever("trimul_ln_fused"):
         return 0
     if stats is not None:
@@ -3146,7 +3149,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     groups = 1 if wstream else t1_plan((kt, ct2, ntg), w8)[0]   # a wstream launch is the whole plan
     q0, qn, n0, ng = launch or t1_group(ct2, ntg, groups, group)
     if opts is None:
-        opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
+        opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(os.environ["TT_BIO_T1_Q_ORDER"]) if "TT_BIO_T1_Q_ORDER" in os.environ else int(T1_Q_ORDER),
                 bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
                 bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     elif len(opts) == 8:
@@ -3395,7 +3398,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                and stats is None and not (b8 or T1_B8) and not w8
                and not T1_ABL and not T1_GMASK and not bh_fg and not t1_fgate(pkey, mask, fg, mask01))
     l1_out = ""
-    t1_opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(T1_Q_ORDER),
+    t1_opts = (T1_LN_BATCH, bool(T1_RR), bool(T1_DIRECT_L1_A), int(os.environ["TT_BIO_T1_Q_ORDER"]) if "TT_BIO_T1_Q_ORDER" in os.environ else int(T1_Q_ORDER),
                bool(T1_DBL_OUT), int(T1_WFL), _t1_psig_nostall(), int(T1_ZIL),
                bool(T1_H_OUTER), int(T1_GATH_WR), int(T1_FGD), int(T1_ZPRE))
     planned = False
