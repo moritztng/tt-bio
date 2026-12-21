@@ -86,6 +86,13 @@ def _tt():
     return _TT
 
 
+# Opt-in Wormhole dataflow switches (bit-exact, no BH-only instructions; lever `triatt_tail_wh_noc` turns all on).
+WH_ZT_SPLIT = False
+WH_ZIN_PREFETCH = False
+WH_ZIN_EARLY = False
+WH_READ_PACE = 0
+
+
 def max_s() -> int:
     return MAX_S_WH if _tt().is_wormhole() else MAX_S
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
@@ -245,7 +252,7 @@ def _acc(t) -> list[int]:
 
 
 def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
-           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int]):
+           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int], wh_noc: bool = False):
     from .tenstorrent import is_wormhole
     B = int(q.shape[0])
     H = int(q.shape[1])
@@ -296,12 +303,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     wh = is_wormhole()
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh)
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT)
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t)
-    zin_early = bool(ZIN_EARLY) and (not wh)
+    zin_early = bool(ZIN_EARLY) and (not wh or wh_noc or WH_ZIN_EARLY)
     kv_trid = bool(KV_TRID) and (not wh)
-    read_pace = 0 if wh else int(READ_PACE)
-    zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
+    read_pace = (int(WH_READ_PACE) if WH_READ_PACE else (int(READ_PACE) if wh_noc else 0)) if wh else int(READ_PACE)
+    zin_prefetch = bool(ZIN_PREFETCH) and (not wh or wh_noc or WH_ZIN_PREFETCH)
     use_reader_tail = use_zt_split or (read_pace > 0) or kv_trid
     zt_split_m = Sq_chunk_t - min(int(ZT_NCRISC_TILES), Sq_chunk_t // 2) if use_zt_split else Sq_chunk_t
     keep_cbs = {29} if use_v4 else set()  # cb_sum_A for ping-pong deferred GATE(nb-1)
@@ -629,6 +636,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ckc = (ttnn.MathFidelity.LoFi if tt.triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
+    wh_noc = bool(tt.lever("triatt_tail_wh_noc"))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
@@ -637,9 +645,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE),
+           wh_noc, bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
+           struct.pack("f", float(scale)))
     if key not in _CACHE:
-        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
+        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
+                             wh_noc=wh_noc)
     e = _CACHE[key]
     if e is None:
         STATS[1] += 1
