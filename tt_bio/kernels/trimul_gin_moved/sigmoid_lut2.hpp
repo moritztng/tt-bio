@@ -85,16 +85,19 @@ template <uint32_t GAP, int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _gate_lut2z_rows_() {
     static_assert(ITERATIONS == 8);
     constexpr uint32_t GBASE = 2 * GAP * 32;
+    // Software-pipelined across 8 rows (8 SFPU instrs/row vs 9 unpipelined): SFPSTORE(out[d]) fills
+    // the SFPMUL(u[d+1]) -> SFPLUTFP32(h[d+1]) delay slot at 0 extra cycle cost. Same ops, bit-exact.
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE);
+    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+    TTI_SFPNOP;
 #define _GATE_LUT2Z_STEP_(D)                                                                      \
-    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);                            \
-    TTI_SFPNOP;                                                                                   \
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);                                                             \
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2 * (D));                                           \
     TTI_SFPMAD(p_sfpu::LREG7, 13, 12, p_sfpu::LREG7, 0);                                          \
     TTI_SFPNOP;                                                                                   \
     TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);                 \
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE + 2 * ((D) + 1));                             \
+    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);                            \
     TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2 * (D))
     _GATE_LUT2Z_STEP_(0);
     _GATE_LUT2Z_STEP_(1);
@@ -104,8 +107,6 @@ __attribute__((always_inline)) inline void _gate_lut2z_rows_() {
     _GATE_LUT2Z_STEP_(5);
     _GATE_LUT2Z_STEP_(6);
 #undef _GATE_LUT2Z_STEP_
-    TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-    TTI_SFPNOP;
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
     TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 14);
     TTI_SFPMAD(p_sfpu::LREG7, 13, 12, p_sfpu::LREG7, 0);

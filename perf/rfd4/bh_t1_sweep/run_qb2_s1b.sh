@@ -43,7 +43,7 @@ fi
 
 cd "$TREE"
 set +e
-TT_VISIBLE_DEVICES="$CARD" timeout 480 "$PY" perf/rfd4/bh_t1_sweep/screen_bh_t1_fast.py \
+TT_VISIBLE_DEVICES="$CARD" timeout 900 "$PY" perf/rfd4/bh_t1_sweep/screen_bh_t1_fast.py \
     --shapes 512x4,256x32,128x128 --rounds 3 --burst 4 --legs in,out --out "$OUT"
 RC=$?
 set -e

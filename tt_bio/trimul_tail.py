@@ -2481,6 +2481,9 @@ T1_DIRECT_L1_A = False            # A/B knob: bypass local gather for L1-residen
 T1_LN_BATCH = False               # A/B knob: stage-major batched LayerNorm in T1 (False/0, True, or 2/4 rows)
 T1_LN_FUSED = None                # tri-state: None = auto under lever trimul_ln_fused, int/False = force
 T1_LN_HIFI4 = False               # bench knob: keep LN at HiFi4 even under non-LoFi fidelity (LoFi forces HiFi4)
+T1_LN_RFID = None                 # optional per-stage LN fidelity override (0=LoFi, 2=HiFi2, 4=HiFi4) for reduce
+T1_LN_QFID = None                 # optional per-stage LN fidelity override (0=LoFi, 2=HiFi2, 4=HiFi4) for xc^2
+T1_LN_CFID = None                 # optional per-stage LN fidelity override (0=LoFi, 2=HiFi2, 4=HiFi4) for xc*rstd
 T1_LN_NO_GB = 0                   # bench knob (lever t1_ln_nogb): 1 = fold LN gamma into the projection weights
 T1_XN8 = False                    # bench knob (lever trimul_t1_xn8): pack single-group xn_cb (c_1) as bfp8
 T1_H_OUTER = False                # A/B knob: decode unit h outer (u -> b, h, xt, yt) for collision-free rr
@@ -3157,7 +3160,10 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         defines=abl + xout + pre + sp + st + cp_or_def + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(t1_lnb))] if t1_lnb != 1 else [])
         + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if (T1_LN_FAST and not t1_lnf) else [])
-        + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2 or fid == ttnn.MathFidelity.LoFi) else []), runtime_args=cp,
+        + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2 or fid == ttnn.MathFidelity.LoFi) else [])
+        + [(k, {0: "MathFidelity::LoFi", 2: "MathFidelity::HiFi2", 4: "MathFidelity::HiFi4"}[int(v)])
+           for k, v in (("LN_RFID", T1_LN_RFID), ("LN_QFID", T1_LN_QFID), ("LN_CFID", T1_LN_CFID))
+           if v is not None], runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
         config=ttnn.ComputeConfigDescriptor(
@@ -3458,6 +3464,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
+           (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID),
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            int(T1_WPAIR_TRID), T1_PROF is not None, use_or,

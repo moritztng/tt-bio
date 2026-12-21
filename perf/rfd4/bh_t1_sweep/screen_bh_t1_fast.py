@@ -31,10 +31,11 @@ from screen_bh_t1 import (
     run_call, sample_clk, time_burst,
 )
 
-# Current origin/main@43d7952ded BH baseline estimates (slightly faster than BH-PAIR-WS after t2+t1or+bmmres).
+# Clean BH_61 reference s/d @1350 from state/rfn/BH-FLOOR2.md.
+BH_REF_SD = {"512x4": 10.6547, "256x32": 2.6330, "128x128": 0.6866}
+
 IN_ARMS = [
     ("base", {}),
-    ("p4_0", dict(pair4=0)),
     ("lut2z_ns", dict(sigpoly=4, nostall=True)),
     ("lut2z_ns_p4_0", dict(sigpoly=4, nostall=True, pair4=0)),
     ("lut2z_ns_zil1", dict(sigpoly=4, nostall=True, zil=1)),
@@ -42,36 +43,37 @@ IN_ARMS = [
     ("lut2z_ns_wfl1", dict(sigpoly=4, nostall=True, wfl=1)),
     ("lut2z_ns_wtrid", dict(sigpoly=4, nostall=True, wpair_trid=1)),
     ("lut2z_ns_gfl4", dict(sigpoly=4, nostall=True, gout_fl=4)),
-    ("lut2z_ns_qo2", dict(sigpoly=4, nostall=True, q_order=2)),
-    ("lut2z_ns_c1", dict(sigpoly=4, nostall=True, zil=1, wfl=1, wpair_trid=1, gout_fl=4)),
-    ("lut2z_ns_c2", dict(sigpoly=4, nostall=True, pair4=0, zil=1, wfl=1, wpair_trid=1, gout_fl=4)),
-    ("lut2z_ns_c3", dict(sigpoly=4, nostall=True, pair4=0, zil=1, zpre=3, fgd=4, wfl=1, wpair_trid=1, gout_fl=4)),
-    ("lut2z_ns_c4", dict(sigpoly=4, nostall=True, pair4=0, zil=1, zpre=3, fgd=4, wfl=1, wpair_trid=1, gout_fl=4, q_order=2)),
-    ("lut2z_ns_c5", dict(sigpoly=4, nostall=True, pair4=0, zpre=3, fgd=4, wfl=1, wpair_trid=1, gout_fl=4, q_order=2)),
+    ("lut2z_ns_ln_r0", dict(sigpoly=4, nostall=True, ln_rfid=0)),
+    ("lut2z_ns_ln_q0c0", dict(sigpoly=4, nostall=True, ln_rfid=0, ln_qfid=0, ln_cfid=0)),
+    ("lut2z_ns_ln_q2c2", dict(sigpoly=4, nostall=True, ln_rfid=0, ln_qfid=2, ln_cfid=2)),
     ("lut2z_ns_lnb2", dict(sigpoly=4, nostall=True, ln_batch=2)),
     ("lut2z_ns_p4_0_lnb2", dict(sigpoly=4, nostall=True, pair4=0, ln_batch=2)),
+    ("lut2z_ns_c1", dict(sigpoly=4, nostall=True, zil=1, wfl=1, wpair_trid=1, gout_fl=4)),
+    ("lut2z_ns_c2", dict(sigpoly=4, nostall=True, pair4=0, zil=1, wfl=1, wpair_trid=1, gout_fl=4)),
+    ("lut2z_ns_c3", dict(sigpoly=4, nostall=True, pair4=0, zil=1, wfl=1, wpair_trid=1, gout_fl=4, ln_rfid=0, ln_qfid=0, ln_cfid=0)),
+    ("lut2z_ns_c4", dict(sigpoly=4, nostall=True, pair4=0, zpre=3, fgd=4, wfl=1, wpair_trid=1, gout_fl=4, q_order=2)),
+    ("lut2z_ns_c5", dict(sigpoly=4, nostall=True, zil=1, wfl=1, wpair_trid=1, gout_fl=4, ln_rfid=0, ln_qfid=0, ln_cfid=0)),
 ]
 
 OUT_ARMS = [
     ("or_base", {}),
-    ("or_nostall", dict(nostall=True)),
-    ("or_p4_0", dict(pair4=0)),
     ("or_lut2z_ns", dict(sigpoly=4, nostall=True)),
     ("or_lut2z_ns_p4_0", dict(sigpoly=4, nostall=True, pair4=0)),
+    ("or_lut2z_ns_zil1", dict(sigpoly=4, nostall=True, zil=1)),
+    ("or_lut2z_ns_zp3", dict(sigpoly=4, nostall=True, zpre=3)),
     ("or_lut2z_ns_xcb8", dict(sigpoly=4, nostall=True, or_xc_bfp8=1)),
     ("or_lut2z_ns_p4_0_xcb8", dict(sigpoly=4, nostall=True, pair4=0, or_xc_bfp8=1)),
-    ("or_lut2z_ns_wrm1", dict(sigpoly=4, nostall=True, or_wr_mode=1)),
     ("or_lut2z_ns_wrm2", dict(sigpoly=4, nostall=True, or_wr_mode=2)),
     ("or_lut2z_ns_wrm2_op", dict(sigpoly=4, nostall=True, or_wr_mode=2, or_zo_op=1)),
-    ("or_lut2z_ns_p4_0_fgd4", dict(sigpoly=4, nostall=True, pair4=0, fgd=4)),
-    ("or_lut2z_ns_wtrid", dict(sigpoly=4, nostall=True, wpair_trid=1)),
-    ("or_lut2z_ns_qo4", dict(sigpoly=4, nostall=True, q_order=4)),
     ("or_lut2z_ns_wfl1", dict(sigpoly=4, nostall=True, wfl=1)),
-    ("or_lut2z_ns_c1", dict(sigpoly=4, nostall=True, wfl=1, wpair_trid=1, q_order=4)),
-    ("or_lut2z_ns_c2", dict(sigpoly=4, nostall=True, pair4=0, wfl=1, wpair_trid=1, q_order=4)),
-    ("or_lut2z_ns_c3", dict(sigpoly=4, nostall=True, pair4=0, or_xc_bfp8=1, fgd=4, wfl=1, wpair_trid=1, q_order=4)),
-    ("or_lut2z_ns_c4", dict(sigpoly=4, nostall=True, pair4=0, or_xc_bfp8=1, or_wr_mode=2, or_zo_op=1, wfl=1, wpair_trid=1)),
-    ("or_lut2z_ns_c5", dict(sigpoly=4, nostall=True, or_xc_bfp8=1, or_wr_mode=2, or_zo_op=1, wfl=1, wpair_trid=1)),
+    ("or_lut2z_ns_wtrid", dict(sigpoly=4, nostall=True, wpair_trid=1)),
+    ("or_lut2z_ns_ln_r0", dict(sigpoly=4, nostall=True, ln_rfid=0)),
+    ("or_lut2z_ns_ln_r0c0", dict(sigpoly=4, nostall=True, ln_rfid=0, ln_cfid=0)),
+    ("or_lut2z_ns_c1", dict(sigpoly=4, nostall=True, zil=1, wfl=1, wpair_trid=1)),
+    ("or_lut2z_ns_c2", dict(sigpoly=4, nostall=True, zil=1, wfl=1, wpair_trid=1, or_wr_mode=2, or_zo_op=1)),
+    ("or_lut2z_ns_c3", dict(sigpoly=4, nostall=True, zil=1, wfl=1, wpair_trid=1, or_wr_mode=2, or_zo_op=1, ln_rfid=0, ln_cfid=0)),
+    ("or_lut2z_ns_c4", dict(sigpoly=4, nostall=True, pair4=0, or_xc_bfp8=1, zil=1, wfl=1, wpair_trid=1, or_wr_mode=2, or_zo_op=1, ln_rfid=0, ln_cfid=0)),
+    ("or_lut2z_ns_c5", dict(sigpoly=4, nostall=True, or_xc_bfp8=1, zil=1, wfl=1, wpair_trid=1, or_wr_mode=2, or_zo_op=1, ln_rfid=0, ln_cfid=0)),
 ]
 
 ABL_BITS = [
@@ -235,7 +237,7 @@ def screen_leg_fast(dev, leg, arms, shapes, rounds, burst, ckc_lo, grid, last_bu
             base_1350 = base_med * base_clk / 1350.0
             cpd = CALLS_PER_DESIGN[stag]
             cpd_b = CALLS_BOTH[stag]
-            ref_sd = BH_PAIR_WS_SD[stag]
+            ref_sd = BH_REF_SD[stag]
             srep = {}
             for name, _ in live_arms:
                 med = statistics.median(times[name])

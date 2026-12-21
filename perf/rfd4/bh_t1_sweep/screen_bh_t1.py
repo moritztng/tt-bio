@@ -152,6 +152,9 @@ def reset_knobs():
     TT.T1_OR_PFID = 0
     TT.T1_OR_QFID = 0
     TT.T1_OR_NO_PRE = 0
+    TT.T1_LN_RFID = None
+    TT.T1_LN_QFID = None
+    TT.T1_LN_CFID = None
 
 
 def apply_cfg(cfg):
@@ -162,6 +165,12 @@ def apply_cfg(cfg):
         TT.T1_PSIG_NOSTALL = bool(cfg["nostall"])
     if "ln_batch" in cfg:
         TT.T1_LN_BATCH = cfg["ln_batch"]
+    if "ln_rfid" in cfg:
+        TT.T1_LN_RFID = int(cfg["ln_rfid"])
+    if "ln_qfid" in cfg:
+        TT.T1_LN_QFID = int(cfg["ln_qfid"])
+    if "ln_cfid" in cfg:
+        TT.T1_LN_CFID = int(cfg["ln_cfid"])
     if "fgd" in cfg:
         TT.T1_FGD = int(cfg["fgd"])
     if "zpre" in cfg:
