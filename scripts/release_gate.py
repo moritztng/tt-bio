@@ -2850,6 +2850,67 @@ def run_cellgemma_parity(keep: bool) -> dict:
     return row
 
 
+# BioEmu-2's parity leg: reuses scripts/bioemu2_wh_parity.py on the pinned public
+# bioemu2-preview checkpoint (Chignolin 10 aa, 20-step EDM rollout vs CPU fp32 reference).
+# Reference readings on WH 1000 MHz: pair cos 0.99987, denoise_step cos 0.99952,
+# denoise_step_kabsch_rmsd_A 0.161 A, 20-step rollout_kabsch_rmsd_A 0.224 A.
+BIOEMU2_PARITY_SCRIPT = REPO_ROOT / "scripts" / "bioemu2_wh_parity.py"
+BIOEMU2_PARITY_MIN_COS = 0.99
+BIOEMU2_PARITY_MAX_RMSD_A = 1.0
+BIOEMU2_PARITY_STEPS = 20
+BIOEMU2_PARITY_TIMEOUT_S = 600
+
+
+def run_bioemu2_parity(keep: bool) -> dict:
+    """Run BioEmu-2 Chignolin parity against the CPU fp32 reference. Returns a row."""
+    work = RUN_DIR / "bioemu2" / "gate_parity"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    report_path = work / "report.json"
+    cmd = [sys.executable, str(BIOEMU2_PARITY_SCRIPT),
+           "--name", "chignolin",
+           "--steps", str(BIOEMU2_PARITY_STEPS),
+           "--bench-steps", "1",
+           "--out", str(work)]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (f"{REPO_ROOT}:{env['PYTHONPATH']}"
+                         if env.get("PYTHONPATH") else str(REPO_ROOT))
+    print(f"\n{'='*70}\n[bioemu2] Chignolin {BIOEMU2_PARITY_STEPS}-step parity vs CPU fp32 ref "
+          f"({BIOEMU2_PARITY_SCRIPT.name})\n{'='*70}", flush=True)
+    row = {"model": "bioemu2", "seconds": None, "parity": None, "gate": False, "error": None}
+    t0 = time.monotonic()
+    rc, timed_out = _run_fold(cmd, BIOEMU2_PARITY_TIMEOUT_S, cwd=REPO_ROOT, env=env)
+    row["seconds"] = time.monotonic() - t0
+    if timed_out:
+        row["error"] = f"bioemu2_wh_parity timed out after {BIOEMU2_PARITY_TIMEOUT_S}s"
+        return row
+    if rc != 0 or not report_path.exists():
+        row["error"] = f"bioemu2_wh_parity exited {rc} (report exists={report_path.exists()})"
+        return row
+    data = json.loads(report_path.read_text())
+    p = data.get("parity")
+    row["parity"] = p
+    if not p:
+        row["error"] = "report.json missing parity section"
+        return row
+    fails = []
+    for k in ("s_inputs", "single", "pair", "denoise_step"):
+        cos = p[k]["cosine"]
+        if not math.isfinite(cos) or cos < BIOEMU2_PARITY_MIN_COS:
+            fails.append(f"{k}.cosine={cos:.5f} < {BIOEMU2_PARITY_MIN_COS}")
+    for k in ("denoise_step_kabsch_rmsd_A", "rollout_kabsch_rmsd_A"):
+        rmsd = p[k]
+        if not math.isfinite(rmsd) or rmsd > BIOEMU2_PARITY_MAX_RMSD_A:
+            fails.append(f"{k}={rmsd:.4f} > {BIOEMU2_PARITY_MAX_RMSD_A}")
+    row["gate"] = not fails
+    if fails:
+        row["error"] = "; ".join(fails)
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
 # BindCraft 2's parity leg: the float64 grade of one design-gradient round, the harness BC4 graded
 # every lever with (perf/spd/bc2_stack_grade.py over perf/bcx_afgrad's `stack --ckpt`). The device's
 # dL/dlogits through the whole 4 + 48 block stack is compared with float64 autograd on the same
