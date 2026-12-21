@@ -355,7 +355,7 @@ def _sigpoly(allow_lut2=False, allow_lut2z=False, t2=False, resid=None, retile=T
     if allow_lut2 or allow_lut2z:
         is_wormhole = _tt().is_wormhole
         if not is_wormhole():
-            if allow_lut2z and (_lever("trimul_t1_lut2z") or _lever("trimul_t1_lut2z_c4")):
+            if allow_lut2z and (_lever("trimul_t1_lut2z") or _lever("trimul_t1_lut2z_c4") or _lever("trimul_t1_v3")):
                 return 4
             if allow_lut2 and _lever("trimul_sig_lut2"):
                 return 3
@@ -3248,13 +3248,14 @@ def _t1_or_eff_opts(is_wh=None):
             ovlp=1,
             pre_defer=int(T1_OR_PRE_DEFER),
         )
+    use_bh_v3 = ((not _tt().is_wormhole()) and _lever("trimul_t1_v3")) if is_wh is None else ((not bool(is_wh)) and _lever("trimul_t1_v3"))
     return dict(
         rb=int(T1_OR_RB),
         pj_dbl=int(T1_OR_PJ_DBL),
         xc_bfp8=int(bool(T1_OR_XC_BFP8)),
         ln_mb=int(T1_OR_LN_MB),
-        wr_mode=int(T1_OR_WR_MODE),
-        zo_op=int(bool(T1_OR_ZO_OP)),
+        wr_mode=2 if (use_bh_v3 and int(T1_OR_WR_MODE) == 0) else int(T1_OR_WR_MODE),
+        zo_op=1 if (use_bh_v3 and not bool(T1_OR_ZO_OP)) else int(bool(T1_OR_ZO_OP)),
         pfid=int(T1_OR_PFID),
         qfid=int(T1_OR_QFID),
         no_pre=int(bool(T1_OR_NO_PRE)),
@@ -3300,7 +3301,8 @@ def _t1_or_select_cfg(pkey, mask_tag, nb, w8, split, b8, il, fg, dbl_out, fgd, z
 def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, b8=False, group=0, ln1=0, xn=None,
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
               no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
-              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, sigpoly_ov=None, wpair_trid=None):
+              zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, sigpoly_ov=None, wpair_trid=None,
+              ln_fid=None):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -3488,7 +3490,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1")] if (T1_LN_FAST and not t1_lnf) else [])
         + ([("LN_FIDELITY", "MathFidelity::HiFi4")] if (T1_LOFI or T1_HIFI2 or fid == ttnn.MathFidelity.LoFi) else [])
         + [(k, {0: "MathFidelity::LoFi", 2: "MathFidelity::HiFi2", 4: "MathFidelity::HiFi4"}[int(v)])
-           for k, v in (("LN_RFID", T1_LN_RFID), ("LN_QFID", T1_LN_QFID), ("LN_CFID", T1_LN_CFID))
+           for k, v in zip(("LN_RFID", "LN_QFID", "LN_CFID"),
+                           ln_fid if ln_fid is not None else (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID))
            if v is not None], runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
         # the caller's, so the projections run as the incumbent in-projection runs them.
@@ -3787,7 +3790,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     no_gb = no_gb_or
     xn8 = xn8_or
     eff_wpair_trid = int(T1_WPAIR_TRID)
-    if (not is_wormhole()) and _lever("trimul_t1_lut2z_c4") and not bh_fg and sp_sig == 4 and want_wpair:
+    use_bh_v3 = (not is_wormhole()) and _lever("trimul_t1_v3") and not bh_fg and sp_sig == 4 and want_wpair
+    if (not is_wormhole()) and (_lever("trimul_t1_lut2z_c4") or _lever("trimul_t1_v3")) and not bh_fg and sp_sig == 4 and want_wpair:
         # rfn-bh-t1-sweep Stage 2b winner (opt-in BH-only): common nostall + wfl=1 + wpair_trid=1 on both legs.
         # Non-OR tri_in adds c4 (pair4=0 while keeping T1_GATH_WR=2, zpre=3, fgd=4, gout_fl=4, q_order=2);
         # T1OR tri_out keeps pair4=1 and zpre=2 (zpre=3 hangs T1OR, gout_fl>=4 disallowed on T1OR).
@@ -3805,12 +3809,17 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         is_wormhole() and not use_or and stats is None and not pair and not wstream
         and fg and not (RNE & 2) and x.dtype == ttnn.bfloat8_b
         and want_wpair and want_pair4 and SIGPOLY and SIGPOLY_OV is None and _lever("t1_lut2z_ns"))
+    ln_fid_eff = (
+        (4, 2, 2)
+        if (use_bh_v3 and T1_LN_RFID is None and T1_LN_QFID is None and T1_LN_CFID is None)
+        else (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID)
+    )
     key = ("t1", l1_out, tuple(x.padded_shape), x.dtype, tuple(wpT.padded_shape), tuple(wgo.padded_shape), tuple(grid),
            ckc, mask is not None, float(eps), sp_sig, RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), t1_opts,
            b8, b8b, il, w8, split, mcast, g8, gm, fg,
            _t1_ln_blk(), 0 if use_or else _t1_ln_fused(B, stats, 0), bool(T1_LN_HIFI4), bool(T1_LN_FAST), bool(T1_HIFI2), bool(T1_LOFI), no_gb, xn8,
-           (T1_LN_RFID, T1_LN_QFID, T1_LN_CFID),
+           ln_fid_eff,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            eff_wpair_trid, T1_PROF is not None, use_or, lut2z_ns_req,
@@ -3885,7 +3894,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 split, mcast, fg, pair, lay[g], row_stats, gm, opts=opts_g, no_gb=no_gb, xn8=xn8, b8b=b8b,
                 wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
-                t1_or_cfg=or_cfg if use_or else None, sigpoly_ov=sp_sig_g, wpair_trid=eff_wpair_trid)
+                t1_or_cfg=or_cfg if use_or else None, sigpoly_ov=sp_sig_g, wpair_trid=eff_wpair_trid,
+                ln_fid=ln_fid_eff)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
