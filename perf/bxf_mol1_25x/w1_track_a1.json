@@ -1,0 +1,4 @@
+[
+  {"label": "a1_no_b8_gres_fc12", "levers": "-dit_b8+dit_gres_96+dit_fc12g_b2a_96", "attrs": []},
+  {"label": "a2_plus_w8_mod", "levers": "-dit_b8+dit_gres_96+dit_fc12g_b2a_96+dit_w8+dit_mod16+dit_bpad", "attrs": []}
+]

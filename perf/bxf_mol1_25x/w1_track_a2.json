@@ -1,0 +1,4 @@
+[
+  {"label": "a3_plus_l1_qkv", "levers": "-dit_b8+dit_gres_96+dit_fc12g_b2a_96+dit_w8+dit_mod16+dit_bpad+dit_act_l1+dit_act_l1_tok+dit_qkvf_h2+dit_sdpa_rd", "attrs": []},
+  {"label": "a4_plus_mask8_atom", "levers": "-dit_b8+dit_gres_96+dit_fc12g_b2a_96+dit_w8+dit_mod16+dit_bpad+dit_act_l1+dit_act_l1_tok+dit_qkvf_h2+dit_sdpa_rd+dit_mask8+dit_bias8+atom_kvw+atom_mod+atom_trans_gres", "attrs": []}
+]

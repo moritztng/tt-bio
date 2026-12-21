@@ -174,7 +174,7 @@ def main():
         if a.fast:
             cmd.append("--fast")
         if c.get("levers"):
-            cmd += ["--levers", c["levers"]]
+            cmd += [f"--levers={c['levers']}"]
         for at in c.get("attrs", []):
             cmd += ["--attr", at]
         to = int(c.get("timeout", a.timeout))
