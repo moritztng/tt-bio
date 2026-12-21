@@ -439,12 +439,15 @@ from multiprocessing import shared_memory
 import torch
 
 def _quat_to_rot(q):
-    a, b, c, d = q.unbind(-1)
+    # q: [4] normalized quaternion -> [3, 3]. Standard AF3 quat_to_rot via the
+    # symmetric outer-product sum (equivalent to openfold3 ...rigid_utils.quat_to_rot).
+    b, c, d, a = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
     return torch.stack([
         a * a + b * b - c * c - d * d, 2 * (b * c - a * d), 2 * (b * d + a * c),
         2 * (b * c + a * d), a * a - b * b + c * c - d * d, 2 * (c * d - a * b),
         2 * (b * d - a * c), 2 * (c * d + a * b), a * a - b * b - c * c + d * d,
     ], dim=-1).reshape(*q.shape[:-1], 3, 3)
+
 
 def _sample_rotation(generator):
     q = torch.randn(4, dtype=torch.float32, generator=generator)
@@ -464,6 +467,8 @@ while True:
         if shm is not None:
             shm.close()
         shm = shared_memory.SharedMemory(name=name)
+        from multiprocessing import resource_tracker
+        resource_tracker.unregister(shm._name, "shared_memory")
         shm_name = name
     B = len(seeds)
     T = len(ns) - 1
