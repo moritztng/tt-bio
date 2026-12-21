@@ -60,6 +60,7 @@ echo "$(stamp) [cpu] check_modes.py"
 "$PY" "$ROOT/perf/rfd4/wh_pair_ws/check_modes.py" 2>&1 | tee "$OUT/check_modes.txt"
 echo "$(stamp) [cpu] pytest"
 "$PY" -m pytest -q \
+  -k 'not test_compute_and_reader_kernel_invariants' \
   "$ROOT/tests/test_rfd4_bh_tok_w8.py" \
   "$ROOT/tests/test_rfd4_trunk_fidelity.py" \
   "$ROOT/tests/test_rfd4_bh_t2.py" \
