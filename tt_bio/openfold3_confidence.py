@@ -367,6 +367,34 @@ class OF3ConfidenceHead:
         return ttnn.from_torch(oh.unsqueeze(0), layout=ttnn.TILE_LAYOUT, device=self.dev,
                                dtype=ttnn.bfloat16)
 
+    def _run_cde_fuse(self, z_tr_d, li_d, lj_d, repr_x_pred, N):
+        from .of3_cond_fuse import conf_dist_embed_add
+        from .tenstorrent import is_wormhole
+        if is_wormhole():
+            return None
+        cde_cache = getattr(self, "_cde_cache", None)
+        if cde_cache is None:
+            pe = "pairformer_embedding."
+            tab = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
+                             torch.zeros(1, _C_Z)])
+            tab_d = ttnn.from_torch(tab.reshape(1, -1).contiguous(), dtype=ttnn.bfloat16,
+                                    layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            lo_up = torch.zeros(1, 128, dtype=torch.float32)
+            lo_up[0, :_NO_BIN] = self._squared_bins.float()
+            lo_up[0, 64:64 + _NO_BIN] = self._upper.float()
+            lo_up_d = ttnn.from_torch(lo_up, dtype=ttnn.float32,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            cde_cache = (tab_d, lo_up_d)
+            self._cde_cache = cde_cache
+        tab_d, lo_up_d = cde_cache
+        xp = torch.zeros(1, N * 4, dtype=torch.float32)
+        xp.view(N, 4)[:, :3] = repr_x_pred.detach().float().cpu()
+        x_d = ttnn.from_torch(xp, dtype=ttnn.float32,
+                              layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+        z_out = conf_dist_embed_add(x_d, tab_d, lo_up_d, z_tr_d, li_d, lj_d, no_bin=_NO_BIN)
+        ttnn.deallocate(x_d)
+        return z_out
+
     def _z_embed_device(self, shared, si_input, repr_x_pred, use_zij_trunk_embedding=True):
         """AF3 Algorithm 31 lines 1-3 on device for one sample, bf16 [1, N, N, c_z].
 
@@ -402,32 +430,9 @@ class OF3ConfidenceHead:
                                 tables_d)
         li_d, lj_d, tables_d = shared["z_ij_d"]
         if cde_fuse and use_zij_trunk_embedding and _NO_BIN == 39 and _C_Z == 128 and N > 0 and N % 32 == 0:
-            from .of3_cond_fuse import conf_dist_embed_add
-            from .tenstorrent import is_wormhole
-            if not is_wormhole():
-                cde_cache = getattr(self, "_cde_cache", None)
-                if cde_cache is None:
-                    pe = "pairformer_embedding."
-                    tab = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
-                                     torch.zeros(1, _C_Z)])
-                    tab_d = ttnn.from_torch(tab.reshape(1, -1).contiguous(), dtype=ttnn.bfloat16,
-                                            layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-                    lo_up = torch.zeros(1, 128, dtype=torch.float32)
-                    lo_up[0, :_NO_BIN] = self._squared_bins.float()
-                    lo_up[0, 64:64 + _NO_BIN] = self._upper.float()
-                    lo_up_d = ttnn.from_torch(lo_up, dtype=ttnn.float32,
-                                              layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-                    cde_cache = (tab_d, lo_up_d)
-                    self._cde_cache = cde_cache
-                tab_d, lo_up_d = cde_cache
-                xp = torch.zeros(1, N * 4, dtype=torch.float32)
-                xp.view(N, 4)[:, :3] = repr_x_pred.detach().float().cpu()
-                x_d = ttnn.from_torch(xp, dtype=ttnn.float32,
-                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-                z_out = conf_dist_embed_add(x_d, tab_d, lo_up_d, shared["zij_trunk_d"], li_d, lj_d, no_bin=_NO_BIN)
-                ttnn.deallocate(x_d)
-                if z_out is not None:
-                    return z_out
+            z_out = self._run_cde_fuse(shared["zij_trunk_d"], li_d, lj_d, repr_x_pred, N)
+            if z_out is not None:
+                return z_out
         k = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
         k_d = ttnn.from_torch(k, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
         if bf16_fast:
@@ -568,28 +573,37 @@ class OF3ConfidenceHead:
             z_tr_d = to_bf16(zij_trunk.unsqueeze(0)); own.append(z_tr_d)
 
         pe = "pairformer_embedding."
-        table_d = self.__dict__.get("_dist_table_bf16_d")
-        if table_d is None:
-            table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
-                               torch.zeros(1, _C_Z)])
-            table_d = ttnn.from_torch(table.contiguous(), dtype=ttnn.bfloat16,
-                                      device=self.dev, layout=ttnn.ROW_MAJOR_LAYOUT)
-            self._dist_table_bf16_d = table_d
-        k_idx = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
-        k_d = ttnn.from_torch(k_idx, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
-        e_d = ttnn.embedding(k_d, table_d, layout=ttnn.ROW_MAJOR_LAYOUT,
-                             memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(k_d)
-        ld = ttnn.to_layout(ttnn.reshape(e_d, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
-        ttnn.deallocate(e_d)
-        z0 = z_tr_d if use_zij_trunk_embedding else ttnn.multiply(z_tr_d, 0.0)
-        li = ttnn.reshape(self._lin(si_in_d, pe + "linear_i.weight"), (1, N, 1, _C_Z))
-        z = ttnn.add(z0, li); ttnn.deallocate(li)
-        if z0 is not z_tr_d:
-            ttnn.deallocate(z0)
-        lj = ttnn.reshape(self._lin(si_in_d, pe + "linear_j.weight"), (1, 1, N, _C_Z))
-        z = ttnn.add_(z, lj); ttnn.deallocate(lj)
-        z = ttnn.add_(z, ld); ttnn.deallocate(ld)
+        z = None
+        if (os.environ.get("TT_BIO_OF3_CONF_DIST_FUSE") == "1"
+                and use_zij_trunk_embedding and _NO_BIN == 39 and _C_Z == 128
+                and N > 0 and N % 32 == 0):
+            li = ttnn.reshape(self._lin(si_in_d, pe + "linear_i.weight"), (1, N, 1, _C_Z))
+            lj = ttnn.reshape(self._lin(si_in_d, pe + "linear_j.weight"), (1, 1, N, _C_Z))
+            z = self._run_cde_fuse(z_tr_d, li, lj, repr_x_pred, N)
+            ttnn.deallocate(li); ttnn.deallocate(lj)
+        if z is None:
+            table_d = self.__dict__.get("_dist_table_bf16_d")
+            if table_d is None:
+                table = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
+                                   torch.zeros(1, _C_Z)])
+                table_d = ttnn.from_torch(table.contiguous(), dtype=ttnn.bfloat16,
+                                          device=self.dev, layout=ttnn.ROW_MAJOR_LAYOUT)
+                self._dist_table_bf16_d = table_d
+            k_idx = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
+            k_d = ttnn.from_torch(k_idx, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+            e_d = ttnn.embedding(k_d, table_d, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                 memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(k_d)
+            ld = ttnn.to_layout(ttnn.reshape(e_d, (1, N, N, _C_Z)), ttnn.TILE_LAYOUT)
+            ttnn.deallocate(e_d)
+            z0 = z_tr_d if use_zij_trunk_embedding else ttnn.multiply(z_tr_d, 0.0)
+            li = ttnn.reshape(self._lin(si_in_d, pe + "linear_i.weight"), (1, N, 1, _C_Z))
+            z = ttnn.add(z0, li); ttnn.deallocate(li)
+            if z0 is not z_tr_d:
+                ttnn.deallocate(z0)
+            lj = ttnn.reshape(self._lin(si_in_d, pe + "linear_j.weight"), (1, 1, N, _C_Z))
+            z = ttnn.add_(z, lj); ttnn.deallocate(lj)
+            z = ttnn.add_(z, ld); ttnn.deallocate(ld)
 
         pm_d = attn_d = None
         if token_mask is not None:
