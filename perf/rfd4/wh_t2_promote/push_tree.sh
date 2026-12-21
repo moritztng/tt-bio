@@ -11,4 +11,5 @@ rsync -az --delete \
   --exclude '__pycache__' --exclude '*.pyc' --exclude '.pytest_cache' \
   tt_bio perf pyproject.toml \
   "$BOX:$DEST/"
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$BOX" "echo '$SHA' > ~/$DEST/TREE_SHA"
 echo "$SHA"

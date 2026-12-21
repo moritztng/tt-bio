@@ -13,6 +13,7 @@ from tt_bio.main import ensure_p300_mesh_descriptor
 
 ensure_p300_mesh_descriptor()
 
+from tt_bio import mm_generic as MG  # noqa: E402
 from tt_bio import tenstorrent as T  # noqa: E402
 from tt_bio import trimul_tail as TT  # noqa: E402
 from tt_bio.rfd4 import trunk as TR  # noqa: E402
@@ -31,11 +32,11 @@ def main() -> int:
     assert "t2_lofi" not in levers
 
     B, S, K, N = 4, 352, 256, 384
-    dev = ttnn.open_device(device_id=0)
+    dev = T.get_device()
     try:
         TT.set_t2(True)
-        ckc = (ttnn.MathFidelity.HiFi4, False, True, False)
-        grid = (8, 9)
+        ckc = MG.ckc_args(T.trunk_compute_kernel_config(TR.compute_kernel_config()))
+        grid = tuple(T.COMPUTE_GRID_MAIN)
         gen = torch.Generator().manual_seed(S * 31 + B)
         xh = (torch.randn(B, S, S, K, generator=gen) * 2.0 + torch.randn(B, S, S, 1, generator=gen)).to(torch.bfloat16)
         xcmh = xh.permute(0, 3, 1, 2).contiguous()
@@ -125,6 +126,12 @@ def main() -> int:
             order = arms if r % 2 == 0 else list(reversed(arms))
             for name, z_t, lvs, ng in order:
                 built.pop("last", None)
+                if r == 0:
+                    z_chk = up(zh, z_t.dtype)
+                    run_arm(z_chk, lvs, ng)
+                    ttnn.synchronize_device(dev)
+                    assert bool(torch.isfinite(ttnn.to_torch(z_chk).float()).all()), f"non-finite output in {name}"
+                    ttnn.deallocate(z_chk)
                 ms = timed(lambda z=z_t, lv=lvs, fng=ng: run_arm(z, lv, fng))
                 if r == 0:
                     cfgs[name] = built.get("last")
@@ -153,7 +160,7 @@ def main() -> int:
         assert cfgs["bfp8_cand"]["mm_fid"] == "None"
         return 0
     finally:
-        ttnn.close_device(dev)
+        T.cleanup()
 
 
 if __name__ == "__main__":
