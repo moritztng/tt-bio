@@ -853,7 +853,18 @@ void kernel_main() {
 
     for (uint32_t b = 0; b < nblocks; ++b) {
 #ifdef T2_RETILE
-        if (b % (32 / Mb) == 0) retile_unit();
+        if (b % (32 / Mb) == 0) {
+            if constexpr (ABL & 128) {
+                for (uint32_t ct = 0; ct < Kt; ++ct) {
+                    cb_wait_front(cb_in, 32);
+                    cb_pop_front(cb_in, 32);
+                }
+                cb_reserve_back(cb_x, 32 * Kt);
+                cb_push_back(cb_x, 32 * Kt);
+            } else {
+                retile_unit();
+            }
+        }
 #endif
         // 1. LayerNorm prologue, row tile by row tile (FOLD: rstd only; T2_LN_BATCH: stage-major over Mb rows).
         constexpr uint32_t cb_a = FOLD ? cb_x : cb_ln;

@@ -1180,6 +1180,8 @@ T2_LN_NO_GB = 0             # bench knob / lever t2_ln_nogb: 1 = fold LN gamma i
 T2_RETILE_BATCH = 0         # bench knob / lever t2_retile_batch: 1 = batched retile_unit CB ops & 4-tile tilize
 T2_RT_ALIAS = 0             # bench knob: 1 = alias T2PK c_28 (64 bf16 tiles: rm 0..31, tz 32..63) onto c_16
 T2_DROP_VAR = 0             # bench knob: 1 = omit unused c_13 (cb_var) when ln_batch && (ln_fused & 1) && !stats
+T2_Z8_FP32 = None           # tri-state bench knob: None = auto (ON on BH, OFF on WH), 0 = force OFF, 1 = force ON
+T2_PK_PIPE = 1              # bench knob: ct blocks (32 tiles each) batched per reader barrier in T2_RETILE
 T1_LN_FAST = False
 T1_LN_TMP1 = False
 T1_HIFI2 = False
@@ -1417,7 +1419,7 @@ def _t2_stats_tiles(kt, nt, Mb):
 
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
               copy=None, stats=None, ln_batch=False, pace=(0, 0, 0), retile=None, retile_in=None, ln_fused=0, ln_blk=1,
-              no_gb=False, retile_batch=False, rt_alias=False, drop_var=False):
+              no_gb=False, retile_batch=False, rt_alias=False, drop_var=False, z8_fp32=None, pk_pipe=1):
     """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`.
     `retile` (T2PK): the channel-major x the reader reads and compute re-tiles; `x` gives the moved shape and format.
     `ex` (moved only) = (bp, bg, mask, out), see `fused_tail_ln_cm`. `fold`: T2_FOLD, `wp` and `ln_b`
@@ -1443,7 +1445,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
     if z8:
         defines.append(("T2_Z8", "1"))
-        if not is_wormhole() and not (fold or EXTRA):
+        use_z8_fp32 = (not is_wormhole() and not (fold or EXTRA)) if z8_fp32 is None else bool(z8_fp32 and not (fold or EXTRA))
+        if use_z8_fp32:
             defines.append(("T2_Z8_FP32", "1"))
     gx, gy = grid
     ncores = gx * gy
@@ -1465,6 +1468,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
             defines.append(("T2_RETILE_BATCH", "1"))
         if rt_alias:
             defines.append(("T2_RT_ALIAS", "1"))
+        if int(pk_pipe) > 1:
+            defines.append(("T2_PK_PIPE", str(int(pk_pipe))))
     if xpace:
         defines.append(("T2_XPACE", str(int(xpace))))
     if gpace:
@@ -1881,6 +1886,11 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         block = (*block[:4], sbw)
     ln_blk = _t2_ln_blk()
     pace = _t2_pace(kt, nt, x, g, moved, psig=psig)
+    pk_pipe = (int(T2_PK_PIPE)
+               if (retile is not None and int(T2_PK_PIPE) > 1
+                   and retile_in % int(T2_PK_PIPE) == 0 and kt % int(T2_PK_PIPE) == 0)
+               else 1)
+    z8_fp32_opt = T2_Z8_FP32
     spec = lambda t: (str(t.padded_shape), t.dtype, t.memory_config())
     key = ("t2", spec(x), spec(wp), spec(g), resid.dtype, spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            ckc, float(eps), _sigpoly(True),
@@ -1888,15 +1898,17 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), t2_mm_fid(kt, nt, wg is not None), stats is not None,
-           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias),
-           bool(no_gb), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ))
+           None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, pk_pipe),
+           bool(no_gb), bool(drop_var), bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ),
+           None if z8_fp32_opt is None else bool(z8_fp32_opt))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
                                         None if moved is None else (moved[0], moved[1], P), fold=fold, copy=copy,
                                         stats=stats, ln_batch=ln_batch, pace=pace, retile=xcm, retile_in=retile_in,
                                         ln_fused=ln_fused, ln_blk=ln_blk, no_gb=no_gb,
-                                        retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var)
+                                        retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var,
+                                        z8_fp32=z8_fp32_opt, pk_pipe=pk_pipe)
     wg_ = wg if wg is not None else wp
     dev = x.device()
     if moved is None:

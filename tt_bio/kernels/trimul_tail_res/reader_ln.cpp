@@ -152,6 +152,12 @@ void kernel_main() {
     // channel block (32 tiles) at a time; compute re-tiles them into c_0. The unit's rows it * 32 + i sit St apart.
     constexpr uint32_t St = T2_RETILE, RS = St, BPU = 32 / Mb;
     constexpr uint32_t xin_cb = tt::CBIndex::c_15;
+#if defined(T2_PK_PIPE) && T2_PK_PIPE > 1
+    constexpr uint32_t PK_PIPE = T2_PK_PIPE;
+    static_assert(Kt % PK_PIPE == 0, "T2_PK_PIPE must divide Kt");
+#else
+    constexpr uint32_t PK_PIPE = 1;
+#endif
     const uint32_t txi = get_tile_size(xin_cb);
     (void)tb;
 #else
@@ -163,13 +169,16 @@ void kernel_main() {
         const uint32_t m = ((u / St) * 32 + (b % BPU) * Mb) * St + u % St;
         if (b % BPU == 0) {
             const uint32_t bb = u / (St * St), blk = u % (St * St);
-            for (uint32_t ct = 0; ct < Kt; ++ct) {
-                cb_reserve_back(xin_cb, 32);
+            for (uint32_t ct0 = 0; ct0 < Kt; ct0 += PK_PIPE) {
+                cb_reserve_back(xin_cb, 32 * PK_PIPE);
                 w = get_write_ptr(xin_cb);
-                uint32_t page = (bb * Kt * 32 + ct * 32) * St * St + blk;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += St * St) noc_async_read_page(page, x, w);
+                for (uint32_t d = 0; d < PK_PIPE; ++d) {
+                    uint32_t page = (bb * Kt * 32 + (ct0 + d) * 32) * St * St + blk;
+                    for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += St * St)
+                        noc_async_read_page(page, x, w);
+                }
                 noc_async_read_barrier();
-                cb_push_back(xin_cb, 32);
+                cb_push_back(xin_cb, 32 * PK_PIPE);
             }
         }
 #else
