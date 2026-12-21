@@ -2050,6 +2050,16 @@ class DiffusionModule(_KeyedWeights):
                 self._dit[-1][1].enable_recentre()
             if self._dit_lp is not None:
                 self._dit[-1][1].enable_lowp(self._dit_lp)
+            elif (not _T.is_wormhole() and _T.lever("dit_gres_96")
+                  and self._dit_dtype == ttnn.bfloat16):
+                _ac = self._dit[-1][1]._ckc
+                if not bool(getattr(_ac, "fp32_dest_acc_en", False)):
+                    # matmul_gate_add_8x12v3 requires fp32 DST accumulation; restore it here so
+                    # acc_off does not silently disable dit_gres_96 on Blackhole bf16 token DiTs.
+                    self._dit[-1][1]._ckc = ttnn.init_device_compute_kernel_config(
+                        self.dev.arch(), math_fidelity=getattr(_ac, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                        math_approx_mode=bool(getattr(_ac, "math_approx_mode", False)),
+                        fp32_dest_acc_en=True, packer_l1_acc=True)
         # dit_bpad: the bf16 fused-SDPA DiT runs its whole token axis at `dit_bias_pad_len` (rows are
         # independent everywhere but the attention, whose staged bias masks the new keys).
         self._dit_bpad = (_T.lever("dit_bpad") and not self._dit_sdpa32
@@ -2067,12 +2077,20 @@ class DiffusionModule(_KeyedWeights):
         shoist = _T.lever("dit_shoist")
         if shoist:
             self._dit_shoist_weights(self._dit_dtype)
+        fc12g_96 = (not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
+                    and lp is None and self._dit_dtype == ttnn.bfloat16
+                    and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9)
         for _, _, _, A, Cc in self._dit:
             if not shoist:
                 for pre in (A + "linear_a_last.", Cc + "linear_s."):
                     wtt(pre + "weight"); wtt(pre + "bias", False)
             for k in ("linear_nobias_a1.weight", "linear_nobias_a2.weight", "linear_nobias_b.weight"):
                 self._w_tt_lp(Cc + k) if lp else wtt(Cc + k)
+            if (fc12g_96
+                    and tuple(self._w[Cc + "linear_nobias_a1.weight"].shape) == (1536, 768)
+                    and tuple(self._w[Cc + "linear_nobias_a2.weight"].shape) == (1536, 768)
+                    and tuple(self._w[Cc + "linear_nobias_b.weight"].shape) == (768, 1536)):
+                self._dit_w2_12(Cc, self._dit_dtype)
 
 
     def _up_dit(self, t):
@@ -2639,6 +2657,22 @@ class DiffusionModule(_KeyedWeights):
         cache[key] = pack
         return pack
 
+    def _dit_w2_12(self, prefix, dtype):
+        """Interleaved 2-product SwiGLU weights [768, 3072] for dit_mcast.fc12g_b2a_8x12(two_prod=True)."""
+        cache = self.__dict__.setdefault("_wc_dit_fc12_2p", _T.LazyWeights())
+        key = (prefix, dtype)
+        v = cache.get(key)
+        if v is None:
+            from . import dit_mcast
+            w_a1 = self._w[prefix + "linear_nobias_a1.weight"].t().float()
+            w_a2 = self._w[prefix + "linear_nobias_a2.weight"].t().float()
+            packed = dit_mcast.interleave_w2_8x12(w_a1, w_a2)
+            v = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dtype == ttnn.bfloat16 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dtype)
+            cache[key] = v
+        return v
+
     def _dit_block_biases(self, z_dev, extra_attn_bias=None):
         """Per-block DiT attention pair biases, computed ONCE per fold from z_dev=LN(pair_z).
         Each block's bias is a pure function of pair_z (fixed across all sampling steps), so
@@ -2797,19 +2831,52 @@ class DiffusionModule(_KeyedWeights):
             ao = (attn if gres and apb.gres_hit else
                   gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
-            bb = _T.dit_mmgate(an2, int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]),
-                               lambda group, Cc=Cc: self._w_tt_lp_gate(Cc, group), lp) if lp else None
-            if bb is None and lp:
-                bb = ttnn.multiply(linlp(an2, Cc + "linear_nobias_a1.weight", ttnn.bfloat16, "silu"),
-                                   linlp(an2, Cc + "linear_nobias_a2.weight", ttnn.bfloat16), dtype=lp.mid)
-            elif bb is None:
-                bb = ttnn.multiply(linb(an2, Cc + "linear_nobias_a1.weight", act="silu"),
-                                   linb(an2, Cc + "linear_nobias_a2.weight"))
-            w_b = self._w_tt_lp(Cc + "linear_nobias_b.weight") if lp else wtt(Cc + "linear_nobias_b.weight")
-            a_t = _T.dit_gres_mm(bb, w_b, W(wide[2], 2 * _bi + 1), ao, ckc_b, k1_b) if gres else None
-            if a_t is None:
-                a_t = gated(ao, lp.linear(bb, w_b, dtype=lp.out) if lp else linb(bb, Cc + "linear_nobias_b.weight"),
-                            2 * _bi + 1, Cc + "linear_s.weight", Cc + "linear_s.bias")
+            fused_fc12 = None
+            if (gres and lp is None and not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
+                    and an2.dtype == ttnn.bfloat16 and ao.dtype == ttnn.bfloat16
+                    and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9
+                    and NP >= 512 and NP % 512 == 0
+                    and int(an2.padded_shape[-1]) == 768
+                    and int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]) == 1536
+                    and int(self._w[Cc + "linear_nobias_a2.weight"].shape[0]) == 1536
+                    and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
+                from . import dit_mcast
+                w2_12 = self._dit_w2_12(Cc, self._dit_dtype)
+                w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=self._dit_dtype)
+                          if self._dit_fp32 else wtt(Cc + "linear_nobias_b.weight"))
+                fc_fid = (ttnn.MathFidelity.HiFi2 if _T.lever("dit_hifi2")
+                          else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4))
+                # fc12g_b2a_8x12 requires fp32 DST accumulation; keep it on even under acc_off.
+                fc_ckc = (ckc_b if (bool(getattr(ckc_b, "fp32_dest_acc_en", False))
+                                    and getattr(ckc_b, "math_fidelity", None) == fc_fid)
+                          else ttnn.init_device_compute_kernel_config(
+                              self.dev.arch(), math_fidelity=fc_fid,
+                              math_approx_mode=bool(getattr(ckc_b, "math_approx_mode", False)),
+                              fp32_dest_acc_en=True, packer_l1_acc=True))
+                fused_fc12 = dit_mcast.fc12g_b2a_8x12(
+                    an2, w2_12, w_b_fc, tuple(W(wide[2], 2 * _bi + 1)), ao, fc_ckc,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    exact_partials=not _T.lever("dit_fc12g_f32"),
+                    mul_fpu=_T.lever("dit_fc12g_fpu"),
+                    two_prod=True)
+                if fused_fc12 is not None:
+                    ttnn.deallocate(an2)
+                    ttnn.deallocate(ao)
+                    a_t = fused_fc12
+            if fused_fc12 is None:
+                bb = _T.dit_mmgate(an2, int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]),
+                                   lambda group, Cc=Cc: self._w_tt_lp_gate(Cc, group), lp) if lp else None
+                if bb is None and lp:
+                    bb = ttnn.multiply(linlp(an2, Cc + "linear_nobias_a1.weight", ttnn.bfloat16, "silu"),
+                                       linlp(an2, Cc + "linear_nobias_a2.weight", ttnn.bfloat16), dtype=lp.mid)
+                elif bb is None:
+                    bb = ttnn.multiply(linb(an2, Cc + "linear_nobias_a1.weight", act="silu"),
+                                       linb(an2, Cc + "linear_nobias_a2.weight"))
+                w_b = self._w_tt_lp(Cc + "linear_nobias_b.weight") if lp else wtt(Cc + "linear_nobias_b.weight")
+                a_t = _T.dit_gres_mm(bb, w_b, W(wide[2], 2 * _bi + 1), ao, ckc_b, k1_b) if gres else None
+                if a_t is None:
+                    a_t = gated(ao, lp.linear(bb, w_b, dtype=lp.out) if lp else linb(bb, Cc + "linear_nobias_b.weight"),
+                                2 * _bi + 1, Cc + "linear_s.weight", Cc + "linear_s.bias")
         if wide:
             for t in wide:
                 ttnn.deallocate(t)
