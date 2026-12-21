@@ -492,13 +492,16 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
 
 
 def test_ws_lut2_and_ws_opt_are_blackhole_only(monkeypatch):
-    """`ws_lut2` (SFPLUTFP32) and `WS_OPT` stay off on Wormhole so WH kernels are untouched."""
+    """`WS_OPT` stays off on Wormhole while opt-in `ws_lut2` (SFPLUTFP32 via ADDR_MOD_3+base) emits WS_SILU_LUT2."""
     from tt_bio import pair_swiglu_ws as PWS
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
-    with pytest.raises(AssertionError, match="Blackhole-only"):
-        PWS.pair_swiglu(None, None, None, silu_poly=3)
     seen = {}
     monkeypatch.setattr(PWS, "_run", lambda *a, **kw: seen.update(defines=a[4]))
+    PWS.pair_swiglu(None, None, None, silu_poly=3, pack_silu=True, resid=object())
+    keys = {k for k, _ in seen["defines"]}
+    assert "WS_SILU_LUT2" in keys
+    assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE"})
+    seen.clear()
     PWS.pair_swiglu(None, None, None, pack_silu=True, resid=object())
     keys = {k for k, _ in seen["defines"]}
     assert not (keys & {"WS_PSILU_NOSTALL", "WS_STAGGER", "WS_MERGE_RD", "WS_RD_PACE", "WS_SILU_LUT2"})
