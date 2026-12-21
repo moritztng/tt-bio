@@ -156,8 +156,10 @@ def _check(x, w, ln_w, ln_b, ckc):
     if dest_guard.exposed_args((ckc[0], ckc[1], True, ckc[3]), "tri"):
         return "dest_guard"   # all of K accumulates in fp32 DEST: the Wormhole cancellation fault
     b8x = _tt().lever("pair_bfp8z")
+    b8w = _tt().lever("triatt_ln_w8")
     for t in (x, w, ln_w, ln_b):
-        if (t.dtype != ttnn.bfloat16 and not (t is x and b8x and t.dtype == ttnn.bfloat8_b)) or t.layout != ttnn.TILE_LAYOUT:
+        ok_b8 = (t is x and b8x) or (t is w and b8w)
+        if (t.dtype != ttnn.bfloat16 and not (ok_b8 and t.dtype == ttnn.bfloat8_b)) or t.layout != ttnn.TILE_LAYOUT:
             return "dtype"
         if t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
             return "memcfg"
@@ -208,15 +210,16 @@ def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
                              format_descriptors=[fmt])
 
 
-def _cb_bytes(kt, nw, tr, share=False, mb=1, x_dt=ttnn.bfloat16):
+def _cb_bytes(kt, nw, tr, share=False, mb=1, x_dt=ttnn.bfloat16, w_dt=ttnn.bfloat16):
     """L1 bytes per core of `_build`'s circular buffers."""
     mb = max(1, int(mb))
     xt = tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt
-    bf = (kt * nw + max(2, mb) * kt + OUT_ROWS * nw
+    bf = (max(2, mb) * kt + OUT_ROWS * nw
           + (16 if tr else 0)
           + 2 * kt + 1 + share * (2 * kt + 2))
     fp = (1 + 3 * mb + 2 * mb * kt) * MG.tile_bytes(ttnn.float32)
-    return bf * MG.tile_bytes(ttnn.bfloat16) + xt * MG.tile_bytes(ttnn.bfloat16 if tr else x_dt) + fp
+    return (bf * MG.tile_bytes(ttnn.bfloat16) + kt * nw * MG.tile_bytes(w_dt)
+            + xt * MG.tile_bytes(ttnn.bfloat16 if tr else x_dt) + fp)
 
 
 def _mcast_args(device, gx, gy):
@@ -244,7 +247,7 @@ def _lcf(dev):
     return min(lcf) if isinstance(lcf, (list, tuple)) else lcf
 
 
-def _plan(kt, nw, tr, dev, ncores, lcf=None):
+def _plan(kt, nw, tr, dev, ncores, lcf=None, x_dt=ttnn.bfloat16, w_dt=ttnn.bfloat16):
     """(G, columns a group, TR units in c_7) for the fewest column groups whose CBs fit, or None.
 
     TR units are 16-row x^T units double-buffered (2) or not (1), 0 without TR. Against the L1
@@ -261,7 +264,7 @@ def _plan(kt, nw, tr, dev, ncores, lcf=None):
     for g in (d for d in range(1, min(ncores, nw) + 1) if idle or ncores % d == 0):
         nwg = -(-nw // g)
         for nb in ((2, 1) if tr else (0,)):
-            if _cb_bytes(kt, nwg, nb, _share(g, tr, 1)) <= lcf:
+            if _cb_bytes(kt, nwg, nb, _share(g, tr, 1), x_dt=x_dt, w_dt=w_dt) <= lcf:
                 return g, nwg, nb
     return None
 
@@ -369,8 +372,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
-    cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
-           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt, x.dtype), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
+    cbs = [_cb(0, core_grid, kt * nw, w.dtype), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
+           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt, ttnn.bfloat16 if tr else x.dtype), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
         cbs.append(_cb(3, core_grid, 16, x.dtype))   # the 32 half tiles of one channel tile
@@ -416,7 +419,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     dev = x.device()
     lcf = _lcf(dev)
     arch = "wormhole" if tt.is_wormhole() else "blackhole"
-    plan = _plan(K // TILE, int(w.padded_shape[-1]) // TILE, transposed, dev, grid[0] * grid[1], lcf=lcf)
+    plan = _plan(K // TILE, int(w.padded_shape[-1]) // TILE, transposed, dev, grid[0] * grid[1], lcf=lcf, x_dt=x.dtype, w_dt=w.dtype)
     if plan is not None and transposed and plan[0] > TR_GROUPS[arch]:
         # Each group would gather x^T in 1 KB pieces on its own: 13.99 ms against 13.62 for transpose,
         # norm and project (OpenDDE S512, Wormhole HiFi4, 1000 MHz). The caller transposes and comes
@@ -427,22 +430,33 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     # bfp8 q, k, v: each group's bfp8 run must start its row and end on a DST block (b8_cols)
     gate = tt.lever("triatt_ln_b8g")   # the gate too: gated_out_proj reads a bfp8 g
     cols = b8_cols(plan[0], plan[1], H, gate) if tt.lever("triatt_ln_b8") else None
+    if cols is None and tt.lever("triatt_ln_b8") and plan[0] >= 3 and (4 if gate else 3) * H % 4 == 0:
+        # e.g. c_z=448 (H=14, nw=57): g=3 plans nwg=19 (48 < 56); bump to nwg=20 if it fits L1.
+        for nwg_try in (plan[1] + 1, plan[1] + 2):
+            c_try = b8_cols(plan[0], nwg_try, H, gate)
+            if c_try:
+                c2_t, c4_t = _cb_tiles(c_try, nwg_try)
+                extra_t = (c2_t - OUT_ROWS * nwg_try) * MG.tile_bytes(ttnn.bfloat8_b) + c4_t * MG.tile_bytes(ttnn.bfloat16)
+                if _cb_bytes(K // TILE, nwg_try, plan[2], _share(plan[0], transposed, H), x_dt=x.dtype, w_dt=w.dtype) + extra_t <= lcf:
+                    plan = (plan[0], nwg_try, plan[2])
+                    cols = c_try
+                    break
     if cols is None and tt.lever("triatt_ln_b8") and gate and plan[0] == 3 and H % 4 == 0:
         nwg4 = H + 1
         nb4 = (2 if transposed else 0)
         if nb4:
-            nb4 = 2 if _cb_bytes(K // TILE, nwg4, 2, _share(4, transposed, H), x_dt=x.dtype) <= lcf else 1
+            nb4 = 2 if _cb_bytes(K // TILE, nwg4, 2, _share(4, transposed, H), x_dt=x.dtype, w_dt=w.dtype) <= lcf else 1
         c4_cols = b8_cols(4, nwg4, H, gate)
         c2_, c4_ = _cb_tiles(c4_cols, nwg4)
         extra_ = (c2_ - OUT_ROWS * nwg4) * MG.tile_bytes(ttnn.bfloat8_b) + c4_ * MG.tile_bytes(ttnn.bfloat16)
-        if _cb_bytes(K // TILE, nwg4, nb4, _share(4, transposed, H), x_dt=x.dtype) + extra_ <= lcf:
+        if _cb_bytes(K // TILE, nwg4, nb4, _share(4, transposed, H), x_dt=x.dtype, w_dt=w.dtype) + extra_ <= lcf:
             plan = (4, nwg4, nb4)
             cols = c4_cols
     if cols and plan[0] > 1:
         # c_2 and c_4 against the bf16 c_2 that _plan priced
         c2, c4 = _cb_tiles(cols, plan[1])
         extra = (c2 - OUT_ROWS * plan[1]) * MG.tile_bytes(ttnn.bfloat8_b) + c4 * MG.tile_bytes(ttnn.bfloat16)
-        if _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H), x_dt=x.dtype) + extra > lcf:
+        if _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H), x_dt=x.dtype, w_dt=w.dtype) + extra > lcf:
             cols = None
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
@@ -480,7 +494,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     hm = bias_channels if (bias_heads and BIAS_HEADS[arch]
                            and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
     lcf_after = _lcf(dev) if l1_set else lcf
-    if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq)), x_dt=x.dtype) \
+    if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq)), x_dt=x.dtype, w_dt=w.dtype) \
             + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > lcf_after:
         hm = 0
     STATS[4] += bool(hm)
@@ -522,7 +536,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                 lcf = _lcf(dev)
             except TypeError:
                 lcf = None
-        if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb, x_dt=x.dtype) + extra_hm > lcf:
+        if lcf is not None and _cb_bytes(kt, nw, tr, lns, mb, x_dt=x.dtype, w_dt=w.dtype) + extra_hm > lcf:
             mb = 1
     req_mcast = AUTO_W_MCAST[arch] if W_MCAST is None else bool(W_MCAST)
     mcast = req_mcast and g == 1 and not lns and grid[0] * grid[1] > 1
@@ -532,7 +546,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # block's transpose) must not reuse a DRAM pair's program. Same for each output's buffer type.
     if out_bts is None:
         out_bts = tuple(o.memory_config().buffer_type for o in outs)
-    key = (dev.id(), x.memory_config().buffer_type, out_bts, str(x.dtype),
+    key = (dev.id(), x.memory_config().buffer_type, out_bts, str(x.dtype), str(w.dtype),
            str(x.padded_shape), str(w.padded_shape), H, tag,
            tuple(grid), ckc, float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
@@ -578,7 +592,7 @@ def ln_proj(x, ln_w, ln_b, w, ckc, grid, eps=1e-5):
     n = int(w.shape[-1])
     if int(w.shape[0]) != shp[-1] or w.padded_shape[-1] > 2 * TILE:
         return _reject("weight_shape", x)
-    plan = _plan(shp[-1] // TILE, int(w.padded_shape[-1]) // TILE, False, x.device(), grid[0] * grid[1])
+    plan = _plan(shp[-1] // TILE, int(w.padded_shape[-1]) // TILE, False, x.device(), grid[0] * grid[1], x_dt=x.dtype, w_dt=w.dtype)
     if plan is None:
         return _reject("l1", x)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([shp[0], shp[1], n]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
