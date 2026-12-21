@@ -177,7 +177,26 @@ FAST_LEVERS = NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul
 # reproducible median 0.091 A). Both levers are already in WH_FAST_LEVERS (wh_f_g2, 9ba376a168). 512-token page fold on
 # .103 at 1000 MHz (wh_n_ab7, warm medians): OpenFold3 15.299 -> 14.695 s (-3.95%), OpenBind-0 17.072 -> 16.600 s
 # (-2.76%). Warm 5-sample medians on those 11 complexes (wh_n_g2): OpenFold3 -5.39%, OpenBind-0 -3.95%.
-WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {"trimul_bres", "conf_dev_s", "ref_memo"}
+# triatt_sdpa_tail, triatt_sdpa_f32s, trimul_x8, pair_x8t, triatt_tail_bias, triatt_head_groups,
+# trimul_skip_ones_mask, dit_qbox, dit_q128, dit_sdpa_rd, dit_mask_chain, dit_mask_mcast, triatt_tail_t_pipe, ws_psilu
+# join Wormhole normal on the 11-set normal grade (wh_n_g3, .103, 44 paired folds per model, 0 failed/non-finite,
+# 2026-12-21, AICLK 1000 MHz, wa142ba315c bit-exact WH defaults in triatt_ln / triatt_sdpa_tail), PASS on both:
+# OpenFold3 CA-lDDT -0.0010 [-0.0028, +0.0004], pLDDT -0.0001 [-0.0010, +0.0008], DockQ -0.0169 [-0.0552, +0.0044],
+# ipTM -0.0069 [-0.0163, +0.0004], docking 23 -> 22/44, top pose median 0.560 A (floor 1.333 A; reproducible
+# 9DBP/9TY2 median 0.114 A); OpenBind-0 CA-lDDT -0.0005 [-0.0017, +0.0004], pLDDT -0.0002 [-0.0008, +0.0005],
+# DockQ -0.0008 [-0.0089, +0.0053], ipTM +0.0025 [-0.0008, +0.0063], docking 27 -> 27/44, top pose median 0.542 A
+# (floor 1.311 A; reproducible 28VJ/9LLG/9LV4 median 0.364 A). Warm 5-sample medians on those 11 complexes (1000 MHz):
+# OpenFold3 -2.80% (-3.76% to -0.85%, 11/11 faster), OpenBind-0 -3.38% (-3.76% to -1.12%, 11/11 faster); the 7-lever
+# n2-over-n1 delta is bit-exact (EQ 44/44 both models) and accounts for -2.33% OF3 / -3.20% OB. 512-token page fold
+# on .103 at 999-1000 MHz (wh_a142_ab, warm medians): OpenFold3 14.750 -> 13.917 s (-5.65%), OpenBind-0 16.507 ->
+# 15.866 s (-3.88%). The 5 dit_qbox/q128/sdpa_rd/mask_chain/mask_mcast levers stay out of WH_FAST_LEVERS because they
+# were +0.79% / +1.09% slower there (wh_tri_f_ab1).
+WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {
+    "trimul_bres", "conf_dev_s", "ref_memo",
+    "triatt_sdpa_tail", "triatt_sdpa_f32s", "trimul_x8", "pair_x8t",
+    "triatt_tail_bias", "triatt_head_groups", "trimul_skip_ones_mask",
+    "dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_mask_chain", "dit_mask_mcast",
+    "triatt_tail_t_pipe", "ws_psilu"}
 # Per-model additions to the normal set, each with the grade the other model failed. OpenFold3 takes the bf16 DiT in
 # normal mode; OpenBind-0 failed its Wormhole grade and keeps the fp32 DiT on both parts.
 # Wormhole, the stack dit_s16, diffusion_bf16, dit_fuse, dit_l1 on top of WH_NORMAL_LEVERS, 11-set normal grade, paired
