@@ -199,7 +199,7 @@ ALWI void bias_to_dst(uint32_t first, uint32_t cb_a) {
     reconfig_data_format_srca(cb_bias);
     copy_tile_to_dst_init_short(cb_bias);
     for (uint32_t i = 0; i < SBW; ++i) copy_tile(cb_bias, first + i, i);
-    mm_block_init_short(cb_a, cb_w, false, SBW, 1, Kt);
+    mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
     reconfig_data_format(cb_w, cb_a);
 }
 
@@ -854,6 +854,8 @@ void kernel_main() {
 #if !T2_LN_NO_GB
     cb_wait_front(cb_gamma, Kt);
     cb_wait_front(cb_beta, Kt);
+#elif defined(T2_LN_FOLD_BIAS)
+    cb_wait_front(cb_beta, Nt);
 #endif
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
@@ -893,6 +895,28 @@ void kernel_main() {
                 // Copy g to DST first so the packer's nostall sigmoid overlaps this section's p GEMM.
                 // Under ABL & 64 (compute-only bench), pm runs 2*Mb times; only pack cb_sg on the first Mb rows.
                 if (pm < Mb) psig_pack_block<SBW>(mi * Nt + n0, pm == 0 && n0 == 0);
+#if T2_LN_NO_GB && defined(T2_LN_FOLD_BIAS)
+                if constexpr (!(ABL & 2)) {
+                    tile_regs_acquire();
+                    reconfig_data_format_srca(cb_beta);
+                    copy_tile_to_dst_init_short(cb_beta);
+                    for (uint32_t i = 0; i < SBW; ++i) copy_tile(cb_beta, n0 + i, i);
+                    mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+                    reconfig_data_format(cb_w, cb_a);
+                    pack_reconfig_data_format(cb_p);
+                    uint32_t i0 = mi * Kt;
+                    uint32_t i1 = n0;
+                    for (uint32_t k = 0; k < Kt; ++k) {
+                        mm_fid::block<MM_FID>(cb_a, cb_w, i0, i1, 0, SBW, 1, Kt);
+                        i0++;
+                        i1 += Nt;
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_p, mi * Nt + n0 + i);
+                    tile_regs_release();
+                }
+#else
                 mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
                 reconfig_data_format(cb_w, cb_a);
                 pack_reconfig_data_format(cb_p);
@@ -911,10 +935,18 @@ void kernel_main() {
                     for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_p, mi * Nt + n0 + i);
                     tile_regs_release();
                 }
+#endif
 #else
                 if constexpr (!(ABL & 2)) {
                     tile_regs_acquire();
                     if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
+#if T2_LN_NO_GB && defined(T2_LN_FOLD_BIAS)
+                    reconfig_data_format_srca(cb_beta);
+                    copy_tile_to_dst_init_short(cb_beta);
+                    for (uint32_t i = 0; i < SBW; ++i) copy_tile(cb_beta, n0 + i, i);
+                    mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+                    reconfig_data_format(cb_w, cb_a);
+#endif
                     uint32_t i0 = mi * Kt;
                     uint32_t i1 = n0;
                     for (uint32_t k = 0; k < Kt; ++k) {
