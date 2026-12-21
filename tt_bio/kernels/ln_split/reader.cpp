@@ -52,14 +52,16 @@ void kernel_main() {
             if constexpr (HAS_W) {
                 cb_reserve_back(gamma_cb, KC);
                 w = get_write_ptr(gamma_cb);
+                const uint32_t gtb = get_tile_size(gamma_cb);
                 const uint32_t p0 = (r % RH_W) * S_W + off_w;
-                for (uint32_t t = 0; t < KC; ++t, w += tb) noc_async_read_page(p0 + t, gm, w);
+                for (uint32_t t = 0; t < KC; ++t, w += gtb) noc_async_read_page(p0 + t, gm, w);
             }
             if constexpr (HAS_B) {
                 cb_reserve_back(beta_cb, KC);
                 w = get_write_ptr(beta_cb);
+                const uint32_t btb = get_tile_size(beta_cb);
                 const uint32_t p0 = (r % RH_B) * S_B + off_b;
-                for (uint32_t t = 0; t < KC; ++t, w += tb) noc_async_read_page(p0 + t, bt, w);
+                for (uint32_t t = 0; t < KC; ++t, w += btb) noc_async_read_page(p0 + t, bt, w);
             }
             noc_async_read_barrier();
             if constexpr (HAS_W) cb_push_back(gamma_cb, KC);
