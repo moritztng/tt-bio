@@ -65,10 +65,13 @@ def test_worker_batch_cap_tiers_and_switches(monkeypatch):
     assert W.worker_batch_cap("boltz2", 512, is_wh=True) == 4
     assert W.worker_batch_cap("boltz2", 512, is_wh=False) == 8
     assert W.worker_batch_cap("esmfold2-fast", 512, is_wh=False) == 6
-    # ESMFold2 stays at B=1 on Wormhole until hardware-verified.
-    assert W.worker_batch_cap("esmfold2-fast", 512, is_wh=True) == 1
-    monkeypatch.setenv("TT_BIO_ESMFOLD2_WH_BATCH", "1")
+    # ESMFold2 batching is default-on on Wormhole (verified across 256/512/768); allow opt-out.
     assert W.worker_batch_cap("esmfold2-fast", 512, is_wh=True) == 4
+    assert W.worker_batch_cap("esmfold2", 768, is_wh=True) == 2
+    monkeypatch.setenv("TT_BIO_ESMFOLD2_WH_BATCH", "0")
+    assert W.worker_batch_cap("esmfold2-fast", 512, is_wh=True) == 1
+    assert W.worker_lease_batch_size("esmfold2-fast", _base_cfg("esmfold2-fast"), is_wh=True) == 1
+    monkeypatch.delenv("TT_BIO_ESMFOLD2_WH_BATCH", raising=False)
 
     monkeypatch.setenv("TT_BIO_WORKER_BATCH", "0")
     assert W.worker_batch_cap("openfold3", 256, is_wh=False) == 1

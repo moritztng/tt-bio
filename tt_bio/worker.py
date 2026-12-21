@@ -979,8 +979,8 @@ def worker_batch_cap(model_id: str | None, token_bucket: int, *,
     """Maximum safe cross-fold batch size for ``model_id`` at ``token_bucket``.
 
     Returns 1 when batching is disabled (``TT_BIO_WORKER_BATCH=0``), the model has no
-    ``fold_many`` path, or the token bucket exceeds the DRAM-safe tiers. ESMFold2 stays
-    at 1 on Wormhole until ``TT_BIO_ESMFOLD2_WH_BATCH`` is verified on hardware.
+    ``fold_many`` path, or the token bucket exceeds the DRAM-safe tiers. Set
+    ``TT_BIO_ESMFOLD2_WH_BATCH=0`` to disable ESMFold2 batching on Wormhole.
     """
     if not env_flag("TT_BIO_WORKER_BATCH", True):
         return 1
@@ -988,7 +988,7 @@ def worker_batch_cap(model_id: str | None, token_bucket: int, *,
     if fam is None:
         return 1
     wh = _is_wormhole_safe() if is_wh is None else bool(is_wh)
-    if fam == "esmfold2" and wh and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", False):
+    if fam == "esmfold2" and wh and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", True):
         return 1
     wh_tiers, bh_tiers = WORKER_BATCH_TIERS[fam]
     tiers = wh_tiers if wh else bh_tiers
@@ -1044,7 +1044,7 @@ def worker_lease_batch_size(model_id: str | None, cfg: dict[str, Any] | None,
     if fam is None:
         return 1
     wh = _is_wormhole_safe() if is_wh is None else bool(is_wh)
-    if fam == "esmfold2" and wh and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", False):
+    if fam == "esmfold2" and wh and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", True):
         return 1
     wh_tiers, bh_tiers = WORKER_BATCH_TIERS[fam]
     tiers = wh_tiers if wh else bh_tiers

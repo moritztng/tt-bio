@@ -2870,7 +2870,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         prepped = [_prep(i) for i in range(B)]
 
     buckets = {_bucket_len(int(f["token_attention_mask"].shape[1])) for f, _c in prepped}
-    if len(buckets) > 1 or (is_wormhole() and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", False)):
+    if len(buckets) > 1 or (is_wormhole() and not env_flag("TT_BIO_ESMFOLD2_WH_BATCH", True)):
         out = []
         for i, spec in enumerate(items_spec):
             chains, bonds = spec if isinstance(spec, tuple) else (spec, None)
