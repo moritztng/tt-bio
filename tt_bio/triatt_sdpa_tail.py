@@ -52,7 +52,8 @@ QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
-OUT_T_B8 = False  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-exact R=16 half-tile transpose)
+import os
+OUT_T_B8 = os.environ.get("TT_BIO_TRIATT_OUT_T_B8", "0") == "1"  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-exact R=16 half-tile transpose)
 TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
