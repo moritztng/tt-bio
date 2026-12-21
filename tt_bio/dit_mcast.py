@@ -288,7 +288,7 @@ def fc12g_b2a_10x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
 
         cbs = [
             _cb(0, all_crs, a.dtype, a_ts, 48 * a_ts),
-            _cb(1, all_crs, w3_12.dtype, w1_ts, 192 * w1_ts),
+            _cb(1, all_crs, w3_12.dtype, w1_ts, (192 if two_prod else 288) * w1_ts),
             _cb(2, all_crs, a.dtype, a_ts, 8 * a_ts),
             _cb(3, all_crs, a.dtype, a_ts, 8 * a_ts),
             _cb(4, all_crs, a.dtype, a_ts, 96 * a_ts),
