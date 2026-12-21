@@ -3227,7 +3227,9 @@ class InputEmbedder(nn.Module):
                 deletion_mean = feats["deletion_mean"].unsqueeze(-1)
 
         # Compute input embedding
-        if atom_dev is not None:
+        if fold_cache is not None and "_precomputed_atom_a" in fold_cache:
+            a = fold_cache.pop("_precomputed_atom_a")
+        elif atom_dev is not None:
             a = atom_dev(feats, fold_cache=fold_cache)
         else:
             q, c, p, to_keys = self.atom_encoder(feats)
@@ -7154,8 +7156,18 @@ class Boltz2(nn.Module):
                                  need_z=need_z, need_pdistogram=need_pdistogram)]
         assert self.use_tenstorrent and self.run_trunk_and_structure and not self.skip_run_structure \
             and not self.affinity_prediction, "forward_many: the device structure path, no affinity"
+        fold_caches = [{} for _ in feats_list]
+        ie_bs = int(getattr(tenstorrent.InputAtomEncoderDevice, "BATCH_IE", 0)) if self.use_tenstorrent else 0
+        if ie_bs > 1 and tenstorrent.lever("ie_dev") and len(feats_list) > 1:
+            ie_mod = self._tt_input_atom_module()
+            for start in range(0, len(feats_list), ie_bs):
+                end = min(len(feats_list), start + ie_bs)
+                a_list = ie_mod.encode_many(feats_list[start:end], fold_caches[start:end])
+                for j, a_t in enumerate(a_list):
+                    fold_caches[start + j]["_precomputed_atom_a"] = a_t
         runs = [self._fold_steps(f, recycling_steps, num_sampling_steps, 1, None, False,
-                                 need_z=need_z, need_pdistogram=need_pdistogram) for f in feats_list]
+                                 need_z=need_z, need_pdistogram=need_pdistogram, fold_cache=fc)
+                for f, fc in zip(feats_list, fold_caches)]
         kws = [next(r) for r in runs]
         stack = tenstorrent.stack_structures
         k0 = kws[0]
@@ -7203,10 +7215,16 @@ class Boltz2(nn.Module):
                 out = self.structure_module.sample(**stacked(kws), member_seeds=member_seeds)
         results = []
         for b, run in enumerate(runs):
-            # Each fold's confidence head starts from a clean cache, as it does after `forward`'s reset.
-            for m in self.confidence_module.modules():
-                if hasattr(m, "reset_static_cache"):
-                    m.reset_static_cache()
+            # Each fold's confidence head starts from a clean cache unless opted in and mask matches prior fold.
+            skip_reset = (
+                getattr(self, "CONF_SKIP_RESET", False)
+                and b > 0
+                and torch.equal(feats_list[b]["token_pad_mask"], feats_list[b - 1]["token_pad_mask"])
+            )
+            if not skip_reset:
+                for m in self.confidence_module.modules():
+                    if hasattr(m, "reset_static_cache"):
+                        m.reset_static_cache()
             mine = {n: (v[b:b + 1] if v is not None else None) for n, v in out.items()}
             try:
                 run.send(mine)
@@ -7225,6 +7243,7 @@ class Boltz2(nn.Module):
         run_confidence_sequentially: bool,
         need_z: bool = True,
         need_pdistogram: bool = True,
+        fold_cache: Optional[dict] = None,
     ):
         """One fold as a generator: it yields the sampler's arguments and resumes with its output, so
         `forward` runs the sampler at once and `forward_many` can run several folds' in one rollout."""
@@ -7254,7 +7273,8 @@ class Boltz2(nn.Module):
         if _pfn:
             _pfn("trunk", step=0, total=recycling_steps + 1)
 
-        fold_cache = {}
+        if fold_cache is None:
+            fold_cache = {}
         if self.trace:
             print("[boltz2] forward: input_embedder")
         
