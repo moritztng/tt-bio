@@ -33,7 +33,7 @@ def ok(t, k: int) -> bool:
         return False
     b, n, w, c = (int(x) for x in t.shape)
     ps = t.padded_shape
-    if b != 1 or int(ps[3]) != TILE or c < k or c > 16:
+    if b != 1 or n < 32 or int(ps[3]) != TILE or c < k or c > 16:
         return False
     w_pad = int(ps[2])
     if w_pad % TILE != 0 or w_pad < TILE or (w_pad // TILE) > 32:
