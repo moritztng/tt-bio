@@ -8,9 +8,10 @@ set -euo pipefail
 CARD="${1:-3}"
 OWNER="${2:-rfn-bh-bres-t2-fuse-p3}"
 BOOK_S="${3:-5400}"
+OUT_TAG="${4:-p3}"
 BASE_DIR="/home/ttuser/scratch/rfn-bh-bres-t2-fuse"
 ROOT="$BASE_DIR/tree"
-OUT="$BASE_DIR/out_p3_c${CARD}"
+OUT="$BASE_DIR/out_${OUT_TAG}_c${CARD}"
 PY="/home/ttuser/tt-bio-dev/env/bin/python"
 W="/home/ttuser/rfd4-bundle"
 INP="/home/ttuser/rfn-census/inputs"
@@ -151,6 +152,26 @@ done
 if [ -d "$OUT/grade128/b-1000" ] && [ -d "$OUT/grade128/a-1000" ]; then
   "$PY" "$ROOT/perf/rfd4/bh_promote/check_cifs.py" --dirs "$OUT/grade128/b-1000" "$OUT/grade128/b-1010" "$OUT/grade128/b-1100" "$OUT/grade128/b-1110" --out "$OUT/grade128_b_cifs.json" >/dev/null || true
   "$PY" "$ROOT/perf/rfd4/bh_promote/check_cifs.py" --dirs "$OUT/grade128/a-1000" "$OUT/grade128/a-1010" "$OUT/grade128/a-1100" "$OUT/grade128/a-1110" --out "$OUT/grade128_a_cifs.json" >/dev/null || true
+  rm -rf "$OUT/grade128_pool"
+  mkdir -p "$OUT/grade128_pool/a" "$OUT/grade128_pool/b" "$OUT/grade_out/whole" "$OUT/grade_out/chain_b"
+  for arm in a b; do
+    for s in 1000 1010 1100 1110; do
+      d="$OUT/grade128/${arm}-${s}/b16/compile-s${s}"
+      if [ -d "$d" ]; then
+        for f in "$d"/*.cif; do
+          ln -sf "$f" "$OUT/grade128_pool/${arm}/${arm}_s${s}_$(basename "$f")"
+        done
+      fi
+    done
+  done
+  "$PY" "$ROOT/perf/rfd4/quality.py" grade --feature binder \
+    --tt "$OUT/grade128_pool/b" --ref "$OUT/grade128_pool/a" \
+    --allow-no-oracle --allow-no-floor --allow-unbound \
+    --label "trimul_bres_t2_fuse" --out "$OUT/grade_out/whole/QUALITY.json" || true
+  "$PY" "$ROOT/perf/rfd4/quality.py" grade --feature binder \
+    --tt "$OUT/grade128_pool/b" --ref "$OUT/grade128_pool/a" \
+    --chain B --allow-no-oracle --allow-no-floor --allow-unbound \
+    --label "trimul_bres_t2_fuse" --out "$OUT/grade_out/chain_b/QUALITY.json" || true
 fi
 
 # 5. Summary
