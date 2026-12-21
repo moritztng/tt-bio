@@ -97,3 +97,15 @@ def test_plan_whole_ch_fits_small_shapes_and_declines_512():
     # 512 tokens (16x16, 256 tiles/ch > 64): declines cleanly so standard / res_a serves
     assert bmm_res._plan_whole_ch(16, 16, 16, b8, b8, b8, False) is None
 
+
+def test_auto_ta_rb_picks_verified_wh_bfp8_configs():
+    b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
+    # 512: ns=1, depth=2 -> rb=8, ri=False, ad=2
+    assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, bmm_res.L1_BUDGET, 0) == (8, False, 2)
+    # 768: ns=1, depth=1 -> rb=4, ri=True, ad=1
+    assert bmm_res._auto_ta_rb(24, 24, 24, 1, 1, b8, b8, b8, bmm_res.L1_BUDGET, 0) == (4, True, 1)
+    # 1280: ns=2, depth=1, ta_ag=40 -> rb=2, ri=True, ad=1
+    assert bmm_res._auto_ta_rb(40, 40, 20, 2, 1, b8, b8, b8, bmm_res.L1_BUDGET, 40) == (2, True, 1)
+    # Tight budget declines cleanly
+    assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, 650 * 1024, 0) == (1, False, None)
+
