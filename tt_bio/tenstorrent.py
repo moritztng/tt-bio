@@ -15848,14 +15848,28 @@ class AttentionPairBias(Module):
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
             g_pre = None
-            if (tok_qkv_l1 and lever("dit_qkvg_104") and not is_wormhole() and not self.recentre
-                    and lp is None and not _FAST_MODE and self.dtype == ttnn.bfloat16
-                    and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
-                                 1.5, _DIT_L1_RESERVE)):
+            g_pre_sig = False
+            _m_tot_qg = prod(int(d) for d in tuple(s.padded_shape)[:-1])
+            _qkvg_base_ok = (lp is None and not self.kq_norm and not self._raw_fp32() and not self.recentre
+                             and cat_w is not None and z is not None and not _FAST_MODE and self.dtype == ttnn.bfloat16
+                             and ((lever("dit_act_l1") and self.token_dit and _B2_TOKEN_DIT_SDPA
+                                   and bias_precomputed and seq_mask is None and lever("dit_qkvf")
+                                   and int(z.shape[-1]) == int(s.shape[-2]))
+                                  or apb_bf16))
+            _qkvg_l1_ok = (_m_tot_qg > 512) or _l1_fits(
+                _padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
+                1.5, _DIT_L1_RESERVE)
+            if (_qkvg_base_ok and lever("dit_qkvg_104") and not is_wormhole() and _qkvg_l1_ok):
                 from tt_bio import dit_mcast
-                _res_qg = dit_mcast.qkvg_104(s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config)
+                _qg_sig = lever("dit_qkvg_sig")
+                _res_qg = dit_mcast.qkvg_104(
+                    s, self._qkv_w(), self.qkv_bias, cat_w[0], self.compute_kernel_config,
+                    sig_gate=_qg_sig,
+                    memory_config=(ttnn.L1_MEMORY_CONFIG if tok_qkv_l1 and _m_tot_qg <= 512 else ttnn.DRAM_MEMORY_CONFIG),
+                )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
+                    g_pre_sig = _qg_sig
             if g_pre is None:
                 qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
                                  dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
@@ -15907,7 +15921,7 @@ class AttentionPairBias(Module):
                     if owned_z:
                         ttnn.deallocate(z)
                     o, gated = o
-                    return self._gate_out(s, o, cat_w, gres, g=g, gated=gated)
+                    return self._gate_out(s, o, cat_w, gres, g=g, gated=gated, g_sig=g_pre_sig and g is not None)
                 if g is not None:
                     ttnn.deallocate(g)
             if g_pre is not None:
@@ -16372,7 +16386,7 @@ class AttentionPairBias(Module):
         self.gres_hit = out is not None
         return out
 
-    def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False):
+    def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False, g_sig=False):
         """sigmoid(s W_g) * o, then the output projection (on the padded head lanes when `cat_w`), with the caller's
         gated residual in its epilogue where `gres` is given and `dit_gres` serves. `g`: s W_g already computed
         (dit_rec_g); `gated`: o already carries the gate."""
@@ -16404,7 +16418,14 @@ class AttentionPairBias(Module):
                 g = self._gate_proj(s, g_weight, memory_config=ttnn.L1_MEMORY_CONFIG if l1_o else None)
             if _FAST_MODE:
                 o = ttnn.typecast(o, ttnn.bfloat16)
-            if l1_o:
+            if g_sig:
+                if l1_o:
+                    o = ttnn.multiply_(o, g)
+                else:
+                    o_mul = ttnn.multiply(o, g, dtype=self.dtype)
+                    ttnn.deallocate(o)
+                    o = o_mul
+            elif l1_o:
                 o_ew = (_dit_ew_f32.mul_sigmoid_inplace(o, g)
                         if lever("dit_ew_f32") and not is_wormhole() and not ops.taping() else None)
                 o = o_ew if o_ew is not None else ttnn.multiply_(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
@@ -19184,7 +19205,7 @@ class ConditionedTransitionBlock(Module):
                 and residual is not None and isinstance(s_out, _ColWin)
                 and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
                 and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
-                and prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512
+                and ((_mt := prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32) >= 16 and _mt % 16 == 0)
                 and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
                 and int(b_to_a_w.shape[-1]) == 768):
             w3_12 = self._w123_12()
