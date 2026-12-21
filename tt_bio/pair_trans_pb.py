@@ -209,7 +209,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
            mb, j_chunk, rb, wb, r_pace, mcast, u_stride, b_mode, fc3_sep, mm2x2_fc3,
            ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
            pb_fid, mean_fid, pb_fold, do_resid, act8, bfp8_precise,
-           inter_bf16=0, ln_fid=None, ln_rfid=None, ln_qfid=None, ln_cfid=None, ln_gfid=None):
+           inter_bf16=0, z_b8=0, ln_fid=None, ln_rfid=None, ln_qfid=None, ln_cfid=None, ln_gfid=None):
     ln_fid = ln_fid or LN_FIDELITY
     ln_rfid = ln_rfid or LN_RFID
     ln_qfid = ln_qfid or LN_QFID or ln_fid
@@ -294,6 +294,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("LN1P", str(ln1p)),
         ("SQ_BF16", str(sq_bf16)),
         ("ALL_BF16", str(all_bf16)),
+        ("Z_B8", str(z_b8)),
         ("W1_HALF", str(w1_half)),
         ("FAST_RSQRT", str(fast_rsqrt)),
         ("GATE_FID", f"MathFidelity::{gate_fid}"),
@@ -482,8 +483,9 @@ def pair_trans_pb(
     act8 = int(ACT8 if act8 is None else act8)
     inter_bf16_i = int(INTER_BF16 if inter_bf16 is None else inter_bf16)
     req_all_bf16 = ALL_BF16 if all_bf16 is None else all_bf16
+    z_b8 = int(z.dtype == ttnn.bfloat8_b or z_out.dtype == ttnn.bfloat8_b)
     all_bf16 = int(req_all_bf16) if (
-        z.dtype == ttnn.bfloat16 and w12.dtype == ttnn.bfloat16
+        z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and w12.dtype == ttnn.bfloat16
         and act8 == 0 and ln1p != 0 and (hm == 0 or pb_fold == 1)
     ) else 0
     req_precise = BFP8_PRECISE if bfp8_precise is None else bfp8_precise
@@ -540,7 +542,7 @@ def pair_trans_pb(
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
         b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
         gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
-        inter_bf16_i, ln_fid_n, ln_rfid_n, ln_qfid_n, ln_cfid_n, ln_gfid_n, ABL, STAGE_MASK,
+        inter_bf16_i, z_b8, ln_fid_n, ln_rfid_n, ln_qfid_n, ln_cfid_n, ln_gfid_n, ABL, STAGE_MASK,
     )
     entry = _CACHE.get(key)
     entry_was_built = entry is None
@@ -550,7 +552,7 @@ def pair_trans_pb(
             kt, nh, ct, mt, hm, mb, j_chunk, rb, wb, r_pace, mcast, u_stride,
             b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
             gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid, act8, bfp8_precise,
-            inter_bf16=inter_bf16_i,
+            inter_bf16=inter_bf16_i, z_b8=z_b8,
             ln_fid=ln_fid_n, ln_rfid=ln_rfid_n, ln_qfid=ln_qfid_n, ln_cfid=ln_cfid_n, ln_gfid=ln_gfid_n,
         )
     addrs = (
