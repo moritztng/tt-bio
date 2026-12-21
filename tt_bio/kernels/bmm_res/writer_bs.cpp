@@ -284,7 +284,7 @@ void kernel_main() {
         if constexpr (NB1 == 0) {
             drain_out(u, r0, rc);
             return;
-        }
+        } else {
         if (!has_next) {
             drain_out(u, r0, rc);
             return;
@@ -538,6 +538,7 @@ void kernel_main() {
         issue_b1(B1_TILES);
         noc_async_read_barrier();
         cb_push_back(cb_b1, B1_TILES);
+        }
     };
 
     if (count > 0) {
