@@ -62,6 +62,11 @@ ALWI void exact_sum_rne(uint32_t z_cb, uint32_t u_cb, uint32_t z0, uint32_t u0, 
         for (uint32_t i = 0; i < r; ++i) copy_tile(z_cb, z0 + j + i, i);
         copy_tile_to_dst_init_short_with_dt(z_cb, u_cb);
         for (uint32_t i = 0; i < r; ++i) copy_tile(u_cb, u0 + j + i, 2 + i);
+#if defined(ARCH_WORMHOLE)
+        // tt-metal#36411: llk_unpack_A_init leaves RISCV_DEBUG_REG_DBG_FEATURE_DISABLE bit 11 set on TRISC0.
+        UNPACK(tensix_sync());
+        UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
         add_binary_tile_init();
         for (uint32_t i = 0; i < r; ++i) add_binary_tile(i, 2 + i, i);
         for (uint32_t i = 0; i < r; ++i) round_bf16_rne_tile(i);
@@ -307,6 +312,11 @@ void kernel_main() {
                 for (uint32_t i = 0; i < DW; ++i) pack_tile(i, out_cb);
                 tile_regs_release();
             }
+#if defined(ARCH_WORMHOLE)
+            // tt-metal#36411: llk_unpack_A_init leaves RISCV_DEBUG_REG_DBG_FEATURE_DISABLE bit 11 set on TRISC0.
+            UNPACK(tensix_sync());
+            UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
             cb_push_back(out_cb, Nt);
             cb_pop_front(acc_cb, Nt);
         }
