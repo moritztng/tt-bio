@@ -709,6 +709,10 @@ LEGS += [
     Leg("rfd4-trunk", "rfd4", "rfd4_trunk", "", seeds=(0,),
         note="RFD4 trunk modules on the device vs a float64 transcription and vs upstream's fp32 "
              "goldens at the real checkpoint (tests/test_rfd4_trunk_{parity,golden}.py)"),
+    Leg("rfd4-wh", "rfd4", "rfd4_wh", "", seeds=(0,),
+        note="RFD4 Wormhole parity: trunk modules vs float64 transcription "
+             "(tests/test_rfd4_trunk_parity.py) and rfd4_pair_init on-card vs float64 "
+             "(perf/rfd4/pair_init/unit_test.py --quick)"),
     Leg("bindcraft2-afgrad-stack", "bindcraft2", "bc2_grad", "", seeds=(0,),
         note="BindCraft 2 design-gradient round vs float64 autograd, torch bf16 as the envelope "
              "(perf/spd/bc2_stack_grade.py)"),
@@ -1696,6 +1700,7 @@ DELEGATED_KINDS = {
     "rf3_xtal": lambda rg: rg.run_rf3_1024aa(keep=False),
     "mol1_xtal": lambda rg: rg.run_model("mol1", rg._load_structure_harness(), keep=False),
     "rfd4_trunk": lambda rg: rg.run_rfd4_trunk(keep=False),
+    "rfd4_wh": lambda rg: rg.run_rfd4_wh(keep=False),
     "bc2_grad": lambda rg: rg.run_bc2_stack(keep=False),
     "diffdock_pose": lambda rg: rg.run_diffdock_pose(keep=False),
     "cellgemma_parity": lambda rg: rg.run_cellgemma_parity(keep=False),
@@ -2079,6 +2084,16 @@ def _rfd4_trunk_verdict(report: dict) -> tuple[str, str]:
     return ("PASS" if report.get("gate") else "GAP"), detail
 
 
+def _rfd4_wh_verdict(report: dict) -> tuple[str, str]:
+    if report.get("tests") is None:
+        return "ERROR", str(report.get("error") or "no test counts")
+    passed = report["tests"] - report["failed"] - report["skipped"]
+    pi = "OK" if report.get("pair_init_ok") else "FAIL"
+    detail = (f"{passed}/{report['tests']} trunk parity tests pass vs float64, "
+              f"{report['skipped']} skipped; pair_init {pi}")
+    return ("PASS" if report.get("gate") else "GAP"), detail
+
+
 def _cellgemma_parity_verdict(report: dict) -> tuple[str, str]:
     if report.get("tests") is None:
         return "ERROR", str(report.get("error") or "no test counts")
@@ -2341,6 +2356,8 @@ def extract_verdict(leg: Leg, report: dict | None) -> tuple[str, str]:
         return _mol1_xtal_verdict(report)
     if leg.kind == "rfd4_trunk":
         return _rfd4_trunk_verdict(report)
+    if leg.kind == "rfd4_wh":
+        return _rfd4_wh_verdict(report)
     if leg.kind == "bc2_grad":
         return _bc2_grad_verdict(report)
     if leg.kind == "diffdock_pose":
