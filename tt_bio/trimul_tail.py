@@ -2462,6 +2462,8 @@ T1_OR_NO_PRE = 0       # 1 = disable cross-unit pi/pj prefetch
 T1_OR_LN_MB = 0        # 0 = auto (or_rb when xc_bfp8 and or_rb>=2 else 1), else explicit 1, 2, or 4
 T1_OR_DROP_EPS = 0     # 1 = drop dead cb_eps (c_11, 4096 B) in T1OR mode (uses T1OR_EPS_BITS scalar)
 T1_OR_FAST_COPY = 0    # 1 = __builtin_memcpy(32) for pj row patching + skip redundant r==0 copy on pj_miss
+T1_OR_OVLP = 0         # 1 = overlap pj row L1 memcpy with z NoC reads (cb36024e7f WH reader pipeline)
+T1_OR_PRE_DEFER = 0    # T1OR_OVLP u_next prefetch: 0=before z, 1=overlap w/ z issue, 3=single-barrier z+pi+pj
 # Opt-in reader/writer diag knobs for wpair (bit-exact, 0 = off):
 T1_WPAIR_OP = 0                   # 1: one_packet(+trid=0 w/ T1_GOUT_FL>=2); 2: separate 512 B then exp write loops
 T1_PAIR4 = 0                      # 1: 4-item tile order (h=0..3 contiguous), 64 B coalesced exp write at h==3
@@ -3034,6 +3036,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     or_mb = _t1_or_ln_mb_eff(or_rb, or_xc_b8) if t1_or else 1
     or_drop_eps = int(bool(T1_OR_DROP_EPS)) if t1_or else 0
     or_fast_copy = int(bool(T1_OR_FAST_COPY)) if t1_or else 0
+    or_ovlp = int(bool(T1_OR_OVLP)) if t1_or else 0
+    or_pre_defer = int(T1_OR_PRE_DEFER) if (t1_or and or_ovlp) else 0
     ln_mb = 0 if t1_or else _t1_ln_batch_mb(opt_lnb, il, ln1 == 2, stats is not None, bool(T1_LN1 and groups > 1), no_gb=no_gb)
     ln_batch = bool(ln_mb)
     rb = or_rb if t1_or else (ln_mb if ln_mb else min(T1_RB, il // 4))
@@ -3141,7 +3145,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     ord_def = [("T1OR", "1")] if t1_or else []
     rd_or_def = (ord_def + ([("T1OR_NO_PRE", "1")] if T1_OR_NO_PRE else [])
                  + ([("T1OR_DROP_EPS", "1")] if or_drop_eps else [])
-                 + ([("T1OR_FAST_COPY", "1")] if or_fast_copy else [])) if t1_or else []
+                 + ([("T1OR_FAST_COPY", "1")] if or_fast_copy else [])
+                 + ([("T1OR_OVLP", "1")] if or_ovlp else [])
+                 + ([("T1OR_PRE_DEFER", str(or_pre_defer))] if (or_ovlp and or_pre_defer) else [])) if t1_or else []
     wr_or_def = (ord_def + [("T1OR_WR_MODE", str(int(T1_OR_WR_MODE))),
                             ("T1OR_ZO_OP", str(int(bool(T1_OR_ZO_OP))))]) if t1_or else []
     cp_or_def = (ord_def + [("T1OR_BFP8", str(int(x.dtype == ttnn.bfloat8_b))),
@@ -3491,7 +3497,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            int(T1_WPAIR_TRID), T1_PROF is not None, use_or,
            or_cfg if use_or else None,
            (int(T1_OR_WR_MODE), int(bool(T1_OR_ZO_OP)), int(T1_OR_PFID), int(T1_OR_QFID), int(bool(T1_OR_NO_PRE)),
-            _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2]), int(bool(T1_OR_DROP_EPS)), int(bool(T1_OR_FAST_COPY))) if use_or else None)
+            _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2]), int(bool(T1_OR_DROP_EPS)), int(bool(T1_OR_FAST_COPY)),
+            int(bool(T1_OR_OVLP)), int(T1_OR_PRE_DEFER) if T1_OR_OVLP else 0) if use_or else None)
     lay = [(0, pkey[1], 0, pkey[2])] if wstream else t1_layout(
         pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
         None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
