@@ -352,14 +352,22 @@ _OF3_WH_FAST_KNOBS = (
 # state/whx/grade-of3-s512-dit64_ptpb.md and grade-of3-s11-dit64_ptpb.md):
 # S512 -18.68% (31.809 -> 26.141 s, docking 24 -> 24/44, 0.900 A vs 2.278 A floor);
 # S11 -6.58% (pLDDT +0.0034, ipTM +0.0021, 9TY2 reproducible median 0.198 A vs 0.6 A kill bar).
-# Scoped to openfold3 (openbind keeps shared WH_FAST_LEVERS until graded separately).
+# openbind dit64 (wh_ob_dit64_g1 S11 + wh_ob_dit64_g512 S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed,
+# .103 1000 MHz; wh_ob_dit64_ab: 11.240 -> 10.501 s, -6.57%):
+# S11: CA-lDDT +0.0000, pLDDT -0.0001, ipTM +0.0002, docking 26 -> 26/44, pose med 0.160 A vs 1.055 A floor.
+# S512: CA-lDDT -0.0004, pLDDT +0.0001, ipTM -0.0007, docking 29 -> 29/44, pose med 0.369 A vs 0.483 A floor.
 _OF3_WH_FAST_DIT64 = frozenset({
     "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig",
     "dit_cond_l1", "dit_sig_cons", "adaln_at", "atom_dit_fuse",
 })
-WH_MODEL_LEVERS = {"openfold3": (
-    WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
-    WH_FAST_LEVERS | _OF3_WH_FAST_DIT64)}
+WH_MODEL_LEVERS = {
+    "openfold3": (
+        WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
+    "openbind": (
+        WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
+}
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},

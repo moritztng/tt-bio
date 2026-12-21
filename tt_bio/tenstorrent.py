@@ -1128,6 +1128,13 @@ _FAST_MODE = False
 #                   (probe_wave9.py at 1284 MHz). No gate fusion and no gather masking ride in it.
 #   trimul_t1_lut2z Blackhole-only T1 zero-leakage LUT2 sigmoid (s=0.60, exact zero for |x| >= 5.0) paired with fused
 #                   DST gate (trimul_t1_fgate), dual-cmd-buf non-posted TRID=1 write gather, and IL=16 on 12x9.
+#   t1_lut2z_ns     Wormhole-only opt-in tri_in T1 zero-leakage LUT2 sigmoid (sigpoly=4) with pipelined _gate_lut2z_rows_,
+#                   nostall packing (T1_PSIG_NOSTALL=1), and fgd=3 when bfp8 + wpair + pair4 fits the 0.85 L1 gate.
+#                   Leaves tri_out T1OR, stats-backed tri_out, bf16, and Blackhole untouched.
+#   trimul_t1_lut2z_c4 Blackhole-only RFD4 T1 sweep profile (rfn-bh-t1-sweep, D-rfn-345): zero-leakage LUT2 sigmoid
+#                   with stall-free packer sigmoid, write flush (T1WFL=1), and per-slot wpair trid (T1_WPAIR_TRID=1).
+#                   On non-OR tri_in adds pair4=0 (keeping T1_GATH_WR=2), T1ZPRE=3, T1_FGD=4, T1_GOUT_FL=4, T1_Q_ORDER=2;
+#                   on T1OR tri_out keeps pair4=1 and T1ZPRE=2. Opt-in only, off all default lever sets and TRAIN_DROPS.
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
 #                   fidelity, so the one bit dropped is layer_norm(x)'s last, in srcB (Wp, bf16, sits in srcA)
 #   pair_block_hifi2 pair_block's two matmuls at HiFi2 instead of the trunk's fidelity. The bfp8 weights sit in srcA and
@@ -1190,7 +1197,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5", "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_t1_lut2z_c4", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1212,8 +1219,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
+           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4",
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "t1_lut2z_ns", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
            "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1237,13 +1244,13 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
                              "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_gin_fuse",
+                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_t1_lut2z_c4", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
