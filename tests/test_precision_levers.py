@@ -239,7 +239,8 @@ def test_boltz2_mode_sets_name_only_known_levers():
         "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
         "dit_fc123g"}
     assert B.WH_LEVERS_NORMAL <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_NORMAL - B.LEVERS_NORMAL == wh_common | {
-        "triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "trimul_t2", "trimul_t1", "transition_b8"}
+        "triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "trimul_t2", "trimul_t1", "transition_b8",
+        "dit_fc123g"}
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "trimul_t2_psig",
                                                     "trimul_sig6", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
