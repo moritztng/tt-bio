@@ -12,7 +12,7 @@
 # Never touches qb2:3 (clock-guard / cardblock-qb2-3).
 set -euo pipefail
 
-CARD="${1:-1}"
+CARD="${1:-0}"
 BASE_DIR="/home/ttuser/scratch/rfn-bh-t2-promote"
 ROOT="${ROOT:-$BASE_DIR/tree}"
 OUT="${OUT:-$BASE_DIR/out_c${CARD}}"
@@ -22,7 +22,7 @@ INP="${INP:-/home/ttuser/rfn-census/inputs}"
 PART="${PART:-p300c-dev}"
 OWNER="rfn-bh-t2-promote"
 BOOK_PY="/home/ttuser/spd/feed/book.py"
-WIN_SEC="${WIN_SEC:-3600}"
+WIN_SEC="${WIN_SEC:-5400}"
 WIN_NOTE="${WIN_NOTE:-rfn-bh-t2-promote 352/256/128/512 ABBA + grade128 n=64}"
 
 mkdir -p "$OUT"
@@ -250,8 +250,8 @@ if s_fast:
 if s_base:
     print(f"352 b4 base:   {s_base[0]['design_s']:.3f}s @{s_base[0].get('aiclk_mhz')}MHz dig={str(s_base[0].get('digest',''))[:12]}")
 
-# CIF finiteness across all generated CIFs
-cifs = sorted(out.rglob("*.cif"))
+# CIF finiteness across all generated CIFs (exclude template inputs/*.cif which contain masked nan atoms)
+cifs = [p for p in sorted(out.rglob("*.cif")) if "inputs" not in p.parts]
 n_atoms = 0
 n_nonfin = 0
 n_zero = 0
