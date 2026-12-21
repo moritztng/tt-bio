@@ -98,9 +98,11 @@ def test_plan_whole_ch_fits_small_shapes_and_declines_512():
     assert bmm_res._plan_whole_ch(16, 16, 16, b8, b8, b8, False) is None
 
 
-def test_bh_dram_lever_is_opt_in_and_plans_fit():
+def test_bh_dram_lever_is_opt_in_and_plans_fit(monkeypatch):
     from types import SimpleNamespace
     from tt_bio.rfd4 import trunk as R
+
+    monkeypatch.setattr(tenstorrent, "arch_name", lambda: "blackhole")
 
     assert "trimul_bres_bh_dram" in tenstorrent.LEVERS
     assert "trimul_bres_bh_dram" in tenstorrent.UNGRADED_LEVERS
@@ -234,9 +236,11 @@ def test_auto_ta_rb_picks_verified_wh_bfp8_configs():
     assert bmm_res._auto_ta_rb(16, 16, 16, 1, 2, b8, b8, b8, 650 * 1024, 0) == (1, False, None)
 
 
-def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances():
+def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances(monkeypatch):
     from types import SimpleNamespace
     from tt_bio.rfd4 import trunk as R
+
+    monkeypatch.setattr(tenstorrent, "arch_name", lambda: "wormhole_b0")
 
     assert "trimul_bres_wh_dram" in tenstorrent.LEVERS
     assert "trimul_bres_wh_dram" in tenstorrent.UNGRADED_LEVERS
@@ -264,5 +268,12 @@ def test_wh_dram_lever_is_opt_in_and_odd_tail_slice_balances():
     b8, b16 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b), bmm_res.MG.tile_bytes(ttnn.bfloat16)
     need = 3 * 11 * 11 * b8 + 11 * 11 * b8 + 11 * 11 * b16 + 4 * 11 * b8
     assert need <= bmm_res.L1_BUDGET and need <= WH_BANK
+    # On wormhole_b0, dram_kwargs reads WH_DRAM_CFG and leaves BH 512 b4 untouched.
+    assert bmm_res.dram_kwargs(mk_t(), mk_t(), False, True) == {"tail_split": 1, "res_a": False}
+    mk_512 = SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 512, 512),
+        padded_shape=(4, 256, 512, 512), memory_config=lambda: mc,
+    )
+    assert bmm_res.dram_kwargs(mk_512, mk_512, False, True) == {"tail_split": 1, "res_a": False}
 
 
