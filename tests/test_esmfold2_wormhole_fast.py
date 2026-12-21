@@ -126,6 +126,9 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
         assert all(n in normal_set for n in wh_norm_extra)
         assert all(n in fast_set for n in wh_norm_extra)
         assert "ef2_atom_l1" in fast_set and "ef2_atom_l1" not in normal_set
+        wh_dit5 = ("dit_w8", "dit_hifi2", "dit_mask8", "dit_qkvf_h2", "ef2_coda2_b8")
+        assert all(n in fast_set for n in wh_dit5)
+        assert all(n not in normal_set for n in wh_dit5)
     else:
         # t2_sbw4 rides BH --fast since bxf-esmf-3x T2PK stack; stays out of BH normal.
         assert "t2_sbw4" in fast_set and "t2_sbw4" not in normal_set
