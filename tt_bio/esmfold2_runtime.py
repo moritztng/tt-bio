@@ -2211,7 +2211,10 @@ _WH_FAST_EXTRA = (
     # spd-m-esmfold-8 w13-fast-grade (4/4 fast-bar PASS, 0 errors): +ws_ln_resid+ws_ln_t1l1 + WS_LN_FAST=True.
     # w15-fast-t2sbw4: +t2_sbw4+trimul_t2_wmc are bit-exact on top (ef2f 9.491->9.136 s, esmf 15.806->15.136 s,
     # 1280 58.667->56.281 s, identical CIF SHA256 to wlr_wsf at all three sizes).
-    "+ws_ln_resid+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc"
+    # w38-fast-grade-sig6lnf3 (4/4 fast-bar PASS, 0 non-finite across 176 full-set folds on d7afb89d65):
+    # +trimul_sig6 + T1_LN_FUSED=3 (w33/w39 at 1000 MHz: ef2f 1280 -> 54.918 s, esmf 512 15.165->14.940 s,
+    # ef2f 512 9.059->8.998 s; trimul_sig_lut2 is BH-only so WH selects SIGPOLY=2).
+    "+ws_ln_resid+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
@@ -2391,7 +2394,7 @@ _WH_FAST_KNOBS = (
     ("trimul_tail", "T2_GPACE", 2),
     ("trimul_tail", "T1_PSIG_NOSTALL", True),
     ("trimul_tail", "T1_ZPRE", 3),
-    ("trimul_tail", "T1_LN_FUSED", 1),
+    ("trimul_tail", "T1_LN_FUSED", 3),
     ("trimul_tail", "T2_LN_FUSED", 3),
     ("pair_swiglu_ws", "WS_LN_FAST", True),
     ("bmm_res", "DRAM_TAIL_SPLIT", 8),
