@@ -2057,12 +2057,12 @@ class DiffusionModule(_KeyedWeights):
                 self._dit[-1][1].enable_recentre()
             if self._dit_lp is not None:
                 self._dit[-1][1].enable_lowp(self._dit_lp)
-            elif (not _T.is_wormhole() and _T.lever("dit_gres_96")
+            elif (_T.lever("dit_gres_64" if _T.is_wormhole() else "dit_gres_96")
                   and self._dit_dtype == ttnn.bfloat16):
                 _ac = self._dit[-1][1]._ckc
                 if not bool(getattr(_ac, "fp32_dest_acc_en", False)):
-                    # matmul_gate_add_8x12v3 requires fp32 DST accumulation; restore it here so
-                    # acc_off does not silently disable dit_gres_96 on Blackhole bf16 token DiTs.
+                    # matmul_gate_add_{8x8,8x12v3} require fp32 DST accumulation; restore it here so
+                    # acc_off does not silently disable them on bf16 token DiTs.
                     self._dit[-1][1]._ckc = ttnn.init_device_compute_kernel_config(
                         self.dev.arch(), math_fidelity=getattr(_ac, "math_fidelity", ttnn.MathFidelity.HiFi4),
                         math_approx_mode=bool(getattr(_ac, "math_approx_mode", False)),
@@ -2087,17 +2087,20 @@ class DiffusionModule(_KeyedWeights):
         fc12g_96 = (not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
                     and lp is None and self._dit_dtype == ttnn.bfloat16
                     and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9)
+        fc12g_64 = (_T.is_wormhole() and _T.lever("dit_fc12g_b2a_64")
+                    and lp is None and self._dit_dtype == ttnn.bfloat16
+                    and _T.COMPUTE_GRID_MAIN[0] >= 8 and _T.COMPUTE_GRID_MAIN[1] >= 8)
         for _, _, _, A, Cc in self._dit:
             if not shoist:
                 for pre in (A + "linear_a_last.", Cc + "linear_s."):
                     wtt(pre + "weight"); wtt(pre + "bias", False)
             for k in ("linear_nobias_a1.weight", "linear_nobias_a2.weight", "linear_nobias_b.weight"):
                 self._w_tt_lp(Cc + k) if lp else wtt(Cc + k)
-            if (fc12g_96
+            if ((fc12g_96 or fc12g_64)
                     and tuple(self._w[Cc + "linear_nobias_a1.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_a2.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_b.weight"].shape) == (768, 1536)):
-                self._dit_w2_12(Cc, self._dit_dtype)
+                self._dit_w2_12(Cc, self._dit_dtype) if fc12g_96 else self._dit_w2_8(Cc, ttnn.bfloat8_b)
 
 
     def _up_dit(self, t):
@@ -2688,6 +2691,22 @@ class DiffusionModule(_KeyedWeights):
             cache[key] = v
         return v
 
+    def _dit_w2_8(self, prefix, dtype=ttnn.bfloat8_b):
+        """Interleaved 2-product SwiGLU weights [768, 3072] for 8x8 WH dit_mcast.fc12g_b2a_8x8."""
+        cache = self.__dict__.setdefault("_wc_dit_fc12_8x8", _T.LazyWeights())
+        key = (prefix, dtype)
+        v = cache.get(key)
+        if v is None:
+            from . import dit_mcast
+            w_a1 = self._w[prefix + "linear_nobias_a1.weight"].t().float()
+            w_a2 = self._w[prefix + "linear_nobias_a2.weight"].t().float()
+            packed = dit_mcast.interleave_w2_8x8(w_a1, w_a2)
+            v = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dtype == ttnn.bfloat16 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dtype)
+            cache[key] = v
+        return v
+
     def _dit_block_biases(self, z_dev, extra_attn_bias=None):
         """Per-block DiT attention pair biases, computed ONCE per fold from z_dev=LN(pair_z).
         Each block's bias is a pure function of pair_z (fixed across all sampling steps), so
@@ -2873,33 +2892,48 @@ class DiffusionModule(_KeyedWeights):
                   gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
             fused_fc12 = None
-            if (gres and lp is None and not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
+            _use_fc12_96 = (not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
+                            and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9)
+            _use_fc12_64 = (_T.is_wormhole() and _T.lever("dit_fc12g_b2a_64")
+                            and _T.COMPUTE_GRID_MAIN[0] >= 8 and _T.COMPUTE_GRID_MAIN[1] >= 8)
+            if (gres and lp is None and (_use_fc12_96 or _use_fc12_64)
                     and an2.dtype == ttnn.bfloat16 and ao.dtype == ttnn.bfloat16
-                    and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9
                     and NP >= 512 and NP % 512 == 0
                     and int(an2.padded_shape[-1]) == 768
                     and int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_a2.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
                 from . import dit_mcast
-                w2_12 = self._dit_w2_12(Cc, self._dit_dtype)
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=self._dit_dtype)
                           if self._dit_fp32 else wtt(Cc + "linear_nobias_b.weight"))
                 fc_fid = (ttnn.MathFidelity.HiFi2 if _T.lever("dit_hifi2")
                           else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4))
-                # fc12g_b2a_8x12 requires fp32 DST accumulation; keep it on even under acc_off.
+                # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
                 fc_ckc = (ckc_b if (bool(getattr(ckc_b, "fp32_dest_acc_en", False))
                                     and getattr(ckc_b, "math_fidelity", None) == fc_fid)
                           else ttnn.init_device_compute_kernel_config(
                               self.dev.arch(), math_fidelity=fc_fid,
                               math_approx_mode=bool(getattr(ckc_b, "math_approx_mode", False)),
                               fp32_dest_acc_en=True, packer_l1_acc=True))
-                fused_fc12 = dit_mcast.fc12g_b2a_8x12(
-                    an2, w2_12, w_b_fc, tuple(W(wide[2], 2 * _bi + 1)), ao, fc_ckc,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    exact_partials=not _T.lever("dit_fc12g_f32"),
-                    mul_fpu=_T.lever("dit_fc12g_fpu"),
-                    two_prod=True)
+                _gw = W(wide[2], 2 * _bi + 1)
+                if _use_fc12_96:
+                    w2_12 = self._dit_w2_12(Cc, self._dit_dtype)
+                    fused_fc12 = dit_mcast.fc12g_b2a_8x12(
+                        an2, w2_12, w_b_fc, tuple(_gw), ao, fc_ckc,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not _T.lever("dit_fc12g_f32"),
+                        mul_fpu=_T.lever("dit_fc12g_fpu"),
+                        two_prod=True)
+                else:
+                    # fc12g_b2a_8x8 requires mul_fpu=True on WH (FP32 DST + FPU ELWMUL) and bfp8 weights for m_chunks>1.
+                    w2_8 = self._dit_w2_8(Cc, ttnn.bfloat8_b)
+                    fused_fc12 = dit_mcast.fc12g_b2a_8x8(
+                        an2, w2_8, w_b_fc, tuple(_gw), ao, fc_ckc,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not _T.lever("dit_fc12g_f32"),
+                        mul_fpu=True,
+                        sig_gate=isinstance(_gw, _T._SigColWin),
+                        sig_bf16=isinstance(_gw, _T._SigBf16ColWin))
                 if fused_fc12 is not None:
                     ttnn.deallocate(an2)
                     ttnn.deallocate(ao)
