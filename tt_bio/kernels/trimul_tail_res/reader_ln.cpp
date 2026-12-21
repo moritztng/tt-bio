@@ -168,34 +168,52 @@ void kernel_main() {
     // channel block (32 tiles) at a time; compute re-tiles them into c_0. The unit's rows it * 32 + i sit St apart.
     constexpr uint32_t St = T2_RETILE, RS = St, BPU = 32 / Mb;
     constexpr uint32_t xin_cb = tt::CBIndex::c_15;
+#if defined(T2_PK_PIPE) && T2_PK_PIPE > 1
+    constexpr uint32_t PK_PIPE = T2_PK_PIPE;
+    static_assert(Kt % PK_PIPE == 0, "T2_PK_PIPE must divide Kt");
+#else
+    constexpr uint32_t PK_PIPE = 1;
+#endif
+#if defined(T2_PK_PREFETCH) && T2_PK_PREFETCH > 0
+    constexpr uint32_t PK_PREFETCH = T2_PK_PREFETCH;
+    static_assert(PK_PIPE == 1, "T2_PK_PREFETCH requires PK_PIPE == 1");
+    static_assert(PK_PREFETCH <= Kt, "T2_PK_PREFETCH exceeds Kt");
+#else
+    constexpr uint32_t PK_PREFETCH = 0;
+#endif
     const uint32_t txi = get_tile_size(xin_cb);
-    (void)tb;
-    auto read_retile_block = [&](uint32_t u, uint32_t r_in_u, bool load_x) {
-        const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
-        if (load_x) {
-            const uint32_t bb = u / (St * St), blk = u % (St * St);
-            constexpr uint32_t StSt = St * St;
-            for (uint32_t ct = 0; ct < Kt; ++ct) {
-                cb_reserve_back(xin_cb, 32);
-                w = get_write_ptr(xin_cb);
+    auto read_x_blocks = [&](uint32_t unit, uint32_t ct_start, uint32_t ct_end) {
+        const uint32_t bb = unit / (St * St), blk = unit % (St * St);
+        constexpr uint32_t StSt = St * St;
+        for (uint32_t ct0 = ct_start; ct0 < ct_end; ct0 += PK_PIPE) {
+            cb_reserve_back(xin_cb, 32 * PK_PIPE);
+            uint32_t wx = get_write_ptr(xin_cb);
+            for (uint32_t d = 0; d < PK_PIPE; ++d) {
 #ifdef T2_ROT
-                uint32_t base_p = (bb * Kt * 32 + ct * 32) * StSt;
-                uint32_t slot = (blk + bb * Kt * 32 + ct * 32) % StSt;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, base_p += StSt) {
-                    noc_async_read_page(base_p + slot, x, w);
+                uint32_t base_p = (bb * Kt * 32 + (ct0 + d) * 32) * StSt;
+                uint32_t slot = (blk + bb * Kt * 32 + (ct0 + d) * 32) % StSt;
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, base_p += StSt) {
+                    noc_async_read_page(base_p + slot, x, wx);
                     if (++slot == StSt) slot = 0;
 #else
-                uint32_t page = (bb * Kt * 32 + ct * 32) * StSt + blk;
-                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, w += txi, page += StSt) {
-                    noc_async_read_page(page, x, w);
+                uint32_t page = (bb * Kt * 32 + (ct0 + d) * 32) * StSt + blk;
+                for (uint32_t c = 0; c < (NOREAD ? 0 : 32); ++c, wx += txi, page += StSt) {
+                    noc_async_read_page(page, x, wx);
 #endif
 #if defined(T2_XPACE) && T2_XPACE > 0
                     if (((c + 1) % T2_XPACE) == 0 && (c + 1) < 32) noc_async_read_barrier();
 #endif
                 }
-                noc_async_read_barrier();
-                cb_push_back(xin_cb, 32);
             }
+            noc_async_read_barrier();
+            cb_push_back(xin_cb, 32 * PK_PIPE);
+        }
+    };
+    (void)tb;
+    auto read_retile_block = [&](uint32_t u, uint32_t r_in_u, bool load_x) {
+        const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
+        if (load_x) {
+            read_x_blocks(u, 0, Kt);
         }
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
@@ -280,6 +298,13 @@ void kernel_main() {
         cb_push_back(g_cb, Mb * gt);
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
+#endif
+#ifdef T2_RETILE
+        if constexpr (PK_PREFETCH > 0) {
+            if ((b % BPU == BPU - 1) && (b + 1 < nblocks)) {
+                read_x_blocks(u + 1, 0, PK_PREFETCH);
+            }
+        }
 #endif
     }
 #endif

@@ -5,6 +5,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Added
+- **Opt-in Blackhole `trimul_t2pk` v2 levers** (`t2_pk_all`, `t2_pk_in2`, `t2_z8_fpu`; all in `LEVERS`,
+  `UNGRADED_LEVERS`, and `TRAIN_DROPS`, zero changes to any default lever set). On `qb2:0` (`p300c-dev`,
+  `AICLK 1218..1287 MHz`, alternating ABBA `design_s`): `256 b32` (`t2_pk_all`, `n=3v3`) `+2.39%` raw /
+  `+2.72% @1350`, `512 b4` (`t2_pk_in2 + t2_z8_fpu`, `n=3v2`) `+1.40%` raw / `+2.63% @1350`, and `128 b128`
+  (`t2_pk_all`, `n=2v2`) `+1.11%` raw / `+3.05% @1350`, with `1,727/1,727` CIFs finite and official
+  `grade128` `n=64`/arm binder grade PASS (`whole` Rg `p=0.945053`, `chainB` Rg `p=0.989501`).
+
 ### Changed
 - **Promote Blackhole token-track W8/bfp8/LoFi levers into RFD4 Blackhole defaults** (`BH_TOK_W8_LEVERS`:
   `tok_mmgate_lofi_b8`, `tok_mmgres_bh_opt`, `tok_qkvg_bh_opt`, `tok_adaln_b8` in `BH_NORMAL_LEVERS` /

@@ -1022,7 +1022,8 @@ class OpenDDE:
             return (*result, attn_bias)
         return result
 
-    def _residue_trunk(self, feats, n_cycles, seed, progress_fn, *, keep_z_device=False):
+    def _residue_trunk(self, feats, n_cycles, seed, progress_fn, *, keep_z_device=False,
+                       dev_z_budget=1):
         """Protenix's trunk stage on the residue axis (input embedder, atom cache, trunk). Returns
         fi and (s_inputs, s_trunk, z_trunk, c_l, p_lm). When `keep_z_device` is True and the trunk
         pair fits comfortably in device DRAM (`z_bytes * 8 <= concat_host_bytes()`), `z_trunk` stays
@@ -1040,10 +1041,11 @@ class OpenDDE:
         NT = fi["NT"]
         s_trunk = P._to_host(s_trunk_tt, (NT, s_trunk_tt.shape[-1]))
         ttnn.deallocate(s_trunk_tt)
+        budget = 8 if dev_z_budget <= 1 else 4 * dev_z_budget
         keep = (keep_z_device and _SEAM_BF16 and NT >= 128
                 and z_tt.dtype == ttnn.bfloat16
                 and z_tt.layout == ttnn.TILE_LAYOUT
-                and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes())
+                and z_tt.volume() * 2 * budget <= _T.concat_host_bytes())
         if keep:
             z_trunk = z_tt
         else:
@@ -1104,9 +1106,7 @@ class OpenDDE:
         the same features, so constraint variants of one input pay for one trunk.
         """
         import torch
-        from .opendde_data import build_structural_token_features
         from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, _conf_shape, edm_sample
-        from .protenix_data import place_ref_conformers
 
         if trace:
             import tt_bio.tenstorrent as _TTd
