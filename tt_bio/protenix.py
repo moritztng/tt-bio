@@ -2660,10 +2660,12 @@ class DiffusionModule(_KeyedWeights):
             z_hat = ttnn.layer_norm(
                 z_dev, epsilon=1e-5, compute_kernel_config=self._dit_ckc)
             ttnn.deallocate(z_dev)
-            b_all = ttnn.linear(
-                z_hat, w_tt, bias=b_tt,
-                compute_kernel_config=self._dit_ckc,
-                core_grid=_T.CORE_GRID_MAIN, dtype=self._dit_dtype)
+            # On Blackhole at large M (e.g. 1024x1024 structural pair), explicit core_grid=CORE_GRID_MAIN
+            # forces a 5.6x slower ttnn.linear schedule (64.3 -> 11.5 ms on 1x1024x1024x256->384).
+            lin_kw = {"compute_kernel_config": self._dit_ckc, "dtype": self._dit_dtype}
+            if _T.is_wormhole() or raw_nt * int(z_hat.shape[-2]) < 512 * 1024:
+                lin_kw["core_grid"] = _T.CORE_GRID_MAIN
+            b_all = ttnn.linear(z_hat, w_tt, bias=b_tt, **lin_kw)
             ttnn.deallocate(z_hat)
             b_p = ttnn.permute(b_all, (0, 3, 1, 2))
             ttnn.deallocate(b_all)
