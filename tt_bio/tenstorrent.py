@@ -16349,7 +16349,7 @@ class AttentionPairBias(Module):
         apb = self.accurate_softmax and lever("apb_qkvf") and not self._raw_fp32() and not self.token_dit
         ok = (bias_precomputed and z is not None and seq_mask is None
               and (fp32 or apb or apb_bf16 or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
-              and not self.kq_norm and len(qkv.shape) == 3 and sdpa32_chunk(n)
+              and not getattr(self, "kq_norm", False) and len(qkv.shape) == 3 and sdpa32_chunk(n)
               and int(qkv.shape[-1]) == (4 if qkvg else 3) * hp and (not qkvg or (fp32 and self.recentre))
               and len(z.shape) == 4 and int(z.shape[-1]) == n and int(z.shape[1]) == self.n_heads
               and (fp32 or not self.recentre) and int(z.padded_shape[-1]) == n)
