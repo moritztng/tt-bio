@@ -36,7 +36,7 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
         "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
         "conf_dev_s", "triatt_k1", "ref_memo"}
     assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS and of3.WH_NORMAL_LEVERS <= of3.WH_FAST_LEVERS
-    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm"}
+    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm", "conf_dev_s", "ref_memo"}
     # OpenFold3 adds the bf16 fused DiT in normal mode; OpenBind-0 failed its grade and keeps the fp32 DiT, fused on Wormhole.
     assert of3.NORMAL_MODEL_LEVERS["openfold3"] == {"dit_s16", "diffusion_bf16", "dit_fuse", "dit_l1"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openfold3"] == of3.NORMAL_MODEL_LEVERS["openfold3"] | {"dit_kc", "dit_mask16"}
