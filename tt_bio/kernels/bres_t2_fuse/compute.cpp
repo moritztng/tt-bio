@@ -136,9 +136,11 @@ void kernel_main() {
     constexpr bool TA = get_compile_time_arg_val(5);
     constexpr bool TB = get_compile_time_arg_val(6);
     constexpr uint32_t SBW = get_compile_time_arg_val(7);
+    constexpr uint32_t B_CHUNK = get_compile_time_arg_val(8);
+    constexpr uint32_t NCORES = get_compile_time_arg_val(9);
 
+    const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
-    const uint32_t num_owned = get_arg_val<uint32_t>(3);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
     using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA>;
@@ -164,7 +166,11 @@ void kernel_main() {
     cb_wait_front(CB_SCALER, 1);
     cb_wait_front(CB_EPS, 1);
 
-    for (uint32_t b = 0; b < B; ++b) {
+    for (uint32_t c0 = 0; c0 < B; c0 += B_CHUNK) {
+        const uint32_t cur_b = (B - c0 < B_CHUNK) ? (B - c0) : B_CHUNK;
+        const uint32_t total_sp = cur_b * SP_TILES;
+        const uint32_t cur_owned = (core_id < total_sp) ? ((total_sp - 1 - core_id) / NCORES + 1) : 0;
+
         // Phase 1: bmm_res channel-parallel matmul.
         if (count_ch > 0) {
             rebind_u(CB_P1_B, PL::p1_b_off, PL::p1_b_sz, BFP8_TILE_BYTES);
@@ -176,44 +182,46 @@ void kernel_main() {
             rebind_p(CB_P1_OUT, PL::p1_out_off, PL::p1_out_sz, BFP8_TILE_BYTES);
 
             mm_block_init(CB_P1_A, CB_P1_B, CB_P1_OUT, TB, OG, 1, ST);
-            for (uint32_t ci = 0; ci < count_ch; ++ci) {
-                cb_wait_front(CB_P1_B, SP_TILES);
-                for (uint32_t r = 0; r < ST; ++r) {
-                    if constexpr (TA) {
-                        transpose_wh_init_short(CB_P1_A_RAW);
-                        pack_reconfig_data_format(CB_P1_A);
-                        cb_wait_front(CB_P1_A_RAW, ST);
-                        cb_reserve_back(CB_P1_A, ST);
-                        for (uint32_t k0 = 0; k0 < ST; k0 += RT) {
-                            const uint32_t nb = ST - k0 < RT ? ST - k0 : RT;
+            for (uint32_t db = 0; db < cur_b; ++db) {
+                for (uint32_t ci = 0; ci < count_ch; ++ci) {
+                    cb_wait_front(CB_P1_B, SP_TILES);
+                    for (uint32_t r = 0; r < ST; ++r) {
+                        if constexpr (TA) {
+                            transpose_wh_init_short(CB_P1_A_RAW);
+                            pack_reconfig_data_format(CB_P1_A);
+                            cb_wait_front(CB_P1_A_RAW, ST);
+                            cb_reserve_back(CB_P1_A, ST);
+                            for (uint32_t k0 = 0; k0 < ST; k0 += RT) {
+                                const uint32_t nb = ST - k0 < RT ? ST - k0 : RT;
+                                tile_regs_acquire();
+                                for (uint32_t i = 0; i < nb; ++i) transpose_wh_tile(CB_P1_A_RAW, k0 + i, i);
+                                tile_regs_commit();
+                                tile_regs_wait();
+                                for (uint32_t i = 0; i < nb; ++i) pack_tile(i, CB_P1_A);
+                                tile_regs_release();
+                            }
+                            cb_pop_front(CB_P1_A_RAW, ST);
+                            cb_push_back(CB_P1_A, ST);
+                            mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG, 1, ST);
+                            pack_reconfig_data_format(CB_P1_OUT);
+                        }
+                        cb_wait_front(CB_P1_A, ST);
+                        cb_reserve_back(CB_P1_OUT, ST);
+                        for (uint32_t n0 = 0; n0 < ST; n0 += OG) {
                             tile_regs_acquire();
-                            for (uint32_t i = 0; i < nb; ++i) transpose_wh_tile(CB_P1_A_RAW, k0 + i, i);
+                            for (uint32_t k = 0; k < ST; ++k) {
+                                matmul_block(CB_P1_A, CB_P1_B, k, k * ST + n0, 0, TB, OG, 1, ST);
+                            }
                             tile_regs_commit();
                             tile_regs_wait();
-                            for (uint32_t i = 0; i < nb; ++i) pack_tile(i, CB_P1_A);
+                            for (uint32_t i = 0; i < OG; ++i) pack_tile(i, CB_P1_OUT);
                             tile_regs_release();
                         }
-                        cb_pop_front(CB_P1_A_RAW, ST);
-                        cb_push_back(CB_P1_A, ST);
-                        mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG, 1, ST);
-                        pack_reconfig_data_format(CB_P1_OUT);
+                        cb_pop_front(CB_P1_A, ST);
+                        cb_push_back(CB_P1_OUT, ST);
                     }
-                    cb_wait_front(CB_P1_A, ST);
-                    cb_reserve_back(CB_P1_OUT, ST);
-                    for (uint32_t n0 = 0; n0 < ST; n0 += OG) {
-                        tile_regs_acquire();
-                        for (uint32_t k = 0; k < ST; ++k) {
-                            matmul_block(CB_P1_A, CB_P1_B, k, k * ST + n0, 0, TB, OG, 1, ST);
-                        }
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        for (uint32_t i = 0; i < OG; ++i) pack_tile(i, CB_P1_OUT);
-                        tile_regs_release();
-                    }
-                    cb_pop_front(CB_P1_A, ST);
-                    cb_push_back(CB_P1_OUT, ST);
+                    cb_pop_front(CB_P1_B, SP_TILES);
                 }
-                cb_pop_front(CB_P1_B, SP_TILES);
             }
         }
 
@@ -222,11 +230,11 @@ void kernel_main() {
         cb_pop_front(CB_SYNC_P1, 1);
 
         // Retile owned slots in CB_XBUF using CB_POOL before Phase 2 Wp overwrites CB_POOL.
-        if (num_owned > 0) {
+        if (cur_owned > 0) {
             rebind_up(CB_RM, PL::rt_rm_off, PL::rt_rm_sz, BF16_TILE_BYTES);
             rebind_up(CB_TZ, PL::rt_tz_off, PL::rt_tz_sz, BF16_TILE_BYTES);
             rebind_up(CB_RETILE_X, PL::rt_x_off, PL::rt_x_sz, BFP8_TILE_BYTES);
-            for (uint32_t s = 0; s < num_owned; ++s) {
+            for (uint32_t s = 0; s < cur_owned; ++s) {
                 retile_slot_in_place<KT_C>(s);
             }
         }
@@ -248,7 +256,10 @@ void kernel_main() {
         cb_wait_front(CB_W, KT_C * NT_Z);
         for (uint32_t bi = 0; bi < num_p2_blocks; ++bi) {
             const uint32_t row0 = get_arg_val<uint32_t>(5 + bi * 4 + 2);
-            const uint32_t slot = get_arg_val<uint32_t>(5 + bi * 4 + 3);
+            const uint32_t raw_slot = get_arg_val<uint32_t>(5 + bi * 4 + 3);
+            const uint32_t db = raw_slot >> 8;
+            if (db >= cur_b) continue;
+            const uint32_t slot = raw_slot & 0xffu;
             const uint32_t x_tile_off = slot * (KT_C * TILE) + row0 * KT_C;
 
             // LayerNorm (no_gb, centered fp32 in CB_XC) -> CB_LN (bf16).
@@ -272,72 +283,65 @@ void kernel_main() {
                 tile_regs_release();
                 cb_push_back(CB_MEAN, 1);
 
-                // xc[k] = x[k] - mean[mi] -> CB_XC (fp32, aliased onto CB_P)
+                // xc[k] = x[k] - mean[mi] -> CB_XC (fp32, aliased onto CB_P), batched by RT=4
                 cb_wait_front(CB_MEAN, 1);
                 reconfig_data_format(CB_XBUF, CB_MEAN);
                 pack_reconfig_data_format(CB_XC);
                 cb_reserve_back(CB_XC, KT_C);
                 sub_bcast_cols_init_short(CB_XBUF, CB_MEAN);
-                for (uint32_t k = 0; k < KT_C; ++k) {
+                for (uint32_t k0 = 0; k0 < KT_C; k0 += RT) {
+                    const uint32_t nb = KT_C - k0 < RT ? KT_C - k0 : RT;
                     tile_regs_acquire();
-                    sub_tiles_bcast_cols(CB_XBUF, CB_MEAN, row_x + k, 0, 0);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        sub_tiles_bcast_cols(CB_XBUF, CB_MEAN, row_x + k0 + i, 0, i);
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, CB_XC);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        pack_tile(i, CB_XC);
+                    }
                     tile_regs_release();
                 }
                 cb_pop_front(CB_MEAN, 1);
                 cb_push_back(CB_XC, KT_C);
 
-                // var[mi] = E[xc^2] accumulating one tile at a time in CB_TMP + CB_MEAN.
+                // var[mi] = E[xc^2]: square all KT_C tiles into CB_TMP (batched RT=4), then one reduce_tile loop.
                 cb_wait_front(CB_XC, KT_C);
+                cb_reserve_back(CB_TMP, KT_C);
                 reconfig_data_format(CB_XC, CB_XC);
                 pack_reconfig_data_format(CB_TMP);
-                // Accumulate sum of squares into CB_TMP[0], then reduce row.
-                for (uint32_t k = 0; k < KT_C; ++k) {
-                    reconfig_data_format(CB_XC, CB_XC);
-                    pack_reconfig_data_format(CB_TMP);
-                    mul_tiles_init(CB_XC, CB_XC);
-                    cb_reserve_back(CB_TMP, 1);
+                mul_tiles_init(CB_XC, CB_XC);
+                for (uint32_t k0 = 0; k0 < KT_C; k0 += RT) {
+                    const uint32_t nb = KT_C - k0 < RT ? KT_C - k0 : RT;
                     tile_regs_acquire();
-                    mul_tiles(CB_XC, CB_XC, k, k, 0);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        mul_tiles(CB_XC, CB_XC, k0 + i, k0 + i, i);
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, CB_TMP);
-                    tile_regs_release();
-                    cb_push_back(CB_TMP, 1);
-
-                    cb_wait_front(CB_TMP, 1);
-                    reconfig_data_format(CB_TMP, CB_SCALER);
-                    pack_reconfig_data_format(CB_MEAN);
-                    reduce_init(CB_TMP, CB_SCALER, CB_MEAN);
-                    tile_regs_acquire();
-                    reduce_tile(CB_TMP, CB_SCALER, 0, 0, 0);
-                    reduce_uninit();
-                    if (k == 0) {
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        cb_reserve_back(CB_MEAN, 1);
-                        pack_tile(0, CB_MEAN);
-                        tile_regs_release();
-                        cb_push_back(CB_MEAN, 1);
-                    } else {
-                        cb_wait_front(CB_MEAN, 1);
-                        reconfig_data_format_srca(CB_MEAN);
-                        copy_tile_to_dst_init_short(CB_MEAN);
-                        copy_tile(CB_MEAN, 0, 1);
-                        add_binary_tile_init();
-                        add_binary_tile(0, 1, 0);
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        cb_pop_front(CB_MEAN, 1);
-                        cb_reserve_back(CB_MEAN, 1);
-                        pack_tile(0, CB_MEAN);
-                        tile_regs_release();
-                        cb_push_back(CB_MEAN, 1);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        pack_tile(i, CB_TMP);
                     }
-                    cb_pop_front(CB_TMP, 1);
+                    tile_regs_release();
                 }
+                cb_push_back(CB_TMP, KT_C);
+
+                cb_wait_front(CB_TMP, KT_C);
+                cb_reserve_back(CB_MEAN, 1);
+                reconfig_data_format(CB_TMP, CB_SCALER);
+                pack_reconfig_data_format(CB_MEAN);
+                reduce_init(CB_TMP, CB_SCALER, CB_MEAN);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < KT_C; ++k) {
+                    reduce_tile(CB_TMP, CB_SCALER, k, 0, 0);
+                }
+                reduce_uninit();
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, CB_MEAN);
+                tile_regs_release();
+                cb_push_back(CB_MEAN, 1);
+                cb_pop_front(CB_TMP, KT_C);
 
                 // rstd[mi] = rsqrt(var[mi] + eps) -> CB_MEAN
                 cb_wait_front(CB_MEAN, 1);
@@ -356,17 +360,22 @@ void kernel_main() {
                 tile_regs_release();
                 cb_push_back(CB_MEAN, 1);
 
-                // LN(x)[k] = xc[k] * rstd[mi] -> CB_LN (bf16)
+                // LN(x)[k] = xc[k] * rstd[mi] -> CB_LN (bf16), batched by RT=4
                 cb_wait_front(CB_MEAN, 1);
                 reconfig_data_format(CB_XC, CB_MEAN);
                 pack_reconfig_data_format(CB_LN);
                 mul_bcast_cols_init_short(CB_XC, CB_MEAN);
-                for (uint32_t k = 0; k < KT_C; ++k) {
+                for (uint32_t k0 = 0; k0 < KT_C; k0 += RT) {
+                    const uint32_t nb = KT_C - k0 < RT ? KT_C - k0 : RT;
                     tile_regs_acquire();
-                    mul_tiles_bcast_cols(CB_XC, CB_MEAN, k, 0, 0);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        mul_tiles_bcast_cols(CB_XC, CB_MEAN, k0 + i, 0, i);
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_tile(0, CB_LN);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        pack_tile(i, CB_LN);
+                    }
                     tile_regs_release();
                 }
                 cb_pop_front(CB_XC, KT_C);
@@ -430,7 +439,7 @@ void kernel_main() {
             cb_push_back(CB_OUT, BLK);
         }
         cb_pop_front(CB_W, KT_C * NT_Z);
-        // Notify reader that Phase 2 is done so batch b+1 may safely reuse CB_POOL.
+        // Notify reader that Phase 2 is done so next chunk may safely reuse CB_POOL.
         cb_reserve_back(CB_SYNC_RT, 1);
         cb_push_back(CB_SYNC_RT, 1);
     }

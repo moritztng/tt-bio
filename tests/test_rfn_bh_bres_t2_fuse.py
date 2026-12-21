@@ -45,7 +45,7 @@ def test_bh_constants_and_opt_in_only() -> None:
 
 
 @pytest.mark.parametrize("ta", [False, True])
-@pytest.mark.parametrize("mb,expected", [(2, 788_544), (4, 1_153_088)])
+@pytest.mark.parametrize("mb,expected", [(2, 813_152), (4, 1_169_504)])
 def test_bh_256_b32_l1_budget(ta: bool, mb: int, expected: int) -> None:
     pl = f.pool_layout_bytes(8, 8, 12, mb=mb, transpose_a=ta, ncores=f.BH_NCORES, b_chunk=1)
     assert pl["total_l1"] == expected
@@ -61,12 +61,34 @@ def test_bh_256_b32_l1_budget(ta: bool, mb: int, expected: int) -> None:
 def test_bh_256_b32_bchunk2_fits() -> None:
     pl = f.pool_layout_bytes(8, 8, 12, mb=2, transpose_a=False, ncores=f.BH_NCORES, b_chunk=2)
     assert pl["x_buf"] == 2 * 8 * 32 * f.BFP8_TILE_BYTES
-    assert pl["total_l1"] == 1_067_072
+    assert pl["total_l1"] == 1_091_680
     assert pl["total_l1"] <= f.BH_L1_CAP_85
 
 
+def test_bh_chunked_owner_map_and_default_bchunk() -> None:
+    assert f.default_b_chunk(128, 4, 8, 12, mb=2, ncores=f.BH_NCORES) == 13
+    assert f.default_b_chunk(32, 8, 8, 12, mb=2, ncores=f.BH_NCORES) == 3
+    for st, bc in ((4, 13), (4, 8), (8, 3), (8, 2)):
+        rt = f.build_core_runtime_args(st, 8, ncores=f.BH_NCORES, mb=2, b_chunk=bc)
+        assert len(rt) == f.BH_NCORES
+        lens = {len(r) for r in rt}
+        assert len(lens) == 1
+        seen = set()
+        for c, row in enumerate(rt):
+            assert row[0] == c
+            for bi in range(row[4]):
+                si, sj, row0, raw_slot = row[5 + bi * 4 : 5 + bi * 4 + 4]
+                db, slot = raw_slot >> 8, raw_slot & 0xFF
+                assert 0 <= db < bc and 0 <= si < st and 0 <= sj < st
+                assert slot in (0, 1) and row0 % 2 == 0
+                key = (db, si, sj, row0)
+                assert key not in seen
+                seen.add(key)
+        assert len(seen) == bc * st * st * (f.TILE // 2)
+
+
 @pytest.mark.parametrize("ta", [False, True])
-@pytest.mark.parametrize("mb,expected", [(2, 788_544), (4, 1_153_088)])
+@pytest.mark.parametrize("mb,expected", [(2, 813_152), (4, 1_169_504)])
 def test_bh_128_b128_l1_budget(ta: bool, mb: int, expected: int) -> None:
     for b_chunk in (1, 2, 4, 6):
         pl = f.pool_layout_bytes(4, 8, 12, mb=mb, transpose_a=ta, ncores=f.BH_NCORES, b_chunk=b_chunk)

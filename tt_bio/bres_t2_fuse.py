@@ -188,22 +188,46 @@ def plan_wh_fusion(
     )
 
 
-def x_owner_map(mt: int = 11, nt: int = 11, ncores: int = WH_NCORES) -> dict[tuple[int, int], tuple[int, int]]:
-    """Map every spatial tile ``(i, j)`` to a unique ``(core_id, slot)`` with balanced slot counts.
+def x_owner_map(
+    mt: int = 11,
+    nt: int = 11,
+    ncores: int = WH_NCORES,
+    b_chunk: int = 1,
+) -> dict[tuple[int, int], tuple[int, int]]:
+    """Map every spatial tile ``(i, j)`` (for ``b_chunk=1``) to ``(core_id, slot)``.
 
     For ``mt=nt=11, ncores=72``: ``121`` spatial tiles -> ``49`` cores own ``2`` tiles, ``23`` cores
-    own ``1`` tile (``slot in {0, 1}``).
+    own ``1`` tile (``slot in {0, 1}``). For chunked ``b_chunk > 1``, use
+    ``x_owner_map_chunked(b_chunk, mt, nt, ncores)``.
     """
     out: dict[tuple[int, int], tuple[int, int]] = {}
     counts = [0] * ncores
     idx = 0
-    for i in range(mt):
-        for j in range(nt):
-            c = idx % ncores
-            slot = counts[c]
-            counts[c] += 1
-            out[(i, j)] = (c, slot)
-            idx += 1
+    for _db in range(b_chunk):
+        for i in range(mt):
+            for j in range(nt):
+                c = idx % ncores
+                slot = counts[c]
+                counts[c] += 1
+                if _db == 0:
+                    out[(i, j)] = (c, slot)
+                idx += 1
+    return out
+
+
+def x_owner_map_chunked(
+    b_chunk: int,
+    mt: int,
+    nt: int,
+    ncores: int = WH_NCORES,
+) -> dict[tuple[int, int, int], tuple[int, int]]:
+    """Map every ``(db, i, j)`` in a chunk to ``(core_id, slot)``, matching ``common.hpp:x_owner``."""
+    out: dict[tuple[int, int, int], tuple[int, int]] = {}
+    for db in range(b_chunk):
+        for i in range(mt):
+            for j in range(nt):
+                idx = (db * mt + i) * nt + j
+                out[(db, i, j)] = (idx % ncores, idx // ncores)
     return out
 
 
@@ -335,13 +359,15 @@ def build_phase2_blocks(
     nt: int = 11,
     ncores: int = WH_NCORES,
     mb: int = 2,
+    b_chunk: int = 1,
 ) -> list[list[tuple[int, int, int, int]]]:
-    """Owner-only Phase 2 block list per core: tuples of ``(spatial_i, spatial_j, row0, slot)``."""
-    owners = x_owner_map(mt, nt, ncores)
+    """Owner-only Phase 2 block list per core: ``(spatial_i, spatial_j, row0, slot | (db << 8))``."""
+    owners = x_owner_map_chunked(b_chunk, mt, nt, ncores)
     blocks: list[list[tuple[int, int, int, int]]] = [[] for _ in range(ncores)]
-    for (i, j), (core_id, slot) in owners.items():
+    for (db, i, j), (core_id, slot) in owners.items():
+        packed_slot = slot | (db << 8)
         for row0 in range(0, TILE, mb):
-            blocks[core_id].append((i, j, row0, slot))
+            blocks[core_id].append((i, j, row0, packed_slot))
     return blocks
 
 
@@ -395,7 +421,8 @@ def pool_layout_bytes(
     pool_size = ((raw_pool + pool_lcm - 1) // pool_lcm) * pool_lcm
     max_tiles = (sp * b_chunk + ncores - 1) // ncores
     x_buf = max_tiles * (c_x_tiles * TILE) * BFP8_TILE_BYTES
-    fixed = BF16_TILE_BYTES + FP32_TILE_BYTES + 2 * mb * FP32_TILE_BYTES + 64  # scaler, eps, mean, tmp, 2x32B sync
+    # scaler (bf16), eps (fp32), mean (mb*fp32), tmp (c_x_tiles*fp32), 3x32B sync (P1, RT, WR)
+    fixed = BF16_TILE_BYTES + FP32_TILE_BYTES + (mb + c_x_tiles) * FP32_TILE_BYTES + 96
     return {
         "p1_total": p1_total,
         "rt_total": rt_total,
@@ -419,14 +446,15 @@ def build_core_runtime_args(
     c_x_tiles: int,
     ncores: int = WH_NCORES,
     mb: int = 2,
+    b_chunk: int = 1,
 ) -> list[list[int]]:
     """Build per-core runtime args matching ``reader.cpp`` / ``writer.cpp`` / ``compute.cpp``."""
     ch_part = channel_partition(c_x_tiles * TILE, ncores)
-    owners = x_owner_map(s_tiles, s_tiles, ncores)
+    owners = x_owner_map_chunked(b_chunk, s_tiles, s_tiles, ncores)
     owned_counts = [0] * ncores
     for core_id, _slot in owners.values():
         owned_counts[core_id] += 1
-    p2_blocks = build_phase2_blocks(s_tiles, s_tiles, ncores, mb=mb)
+    p2_blocks = build_phase2_blocks(s_tiles, s_tiles, ncores, mb=mb, b_chunk=b_chunk)
     max_blocks = max((len(blks) for blks in p2_blocks), default=0)
     target_len = 5 + 4 * max_blocks
     args: list[list[int]] = []
@@ -455,6 +483,30 @@ _CACHE: dict[tuple, dict] = {}
 _CONSTS: dict[tuple, tuple] = {}
 
 
+def default_b_chunk(
+    batch: int,
+    s_tiles: int,
+    c_x_tiles: int,
+    c_z_tiles: int,
+    *,
+    mb: int = 2,
+    ncores: int = WH_NCORES,
+    transpose_a: bool = False,
+    l1_cap: int | None = None,
+) -> int:
+    """Return the largest ``b_chunk <= min(batch, 32)`` fitting ``l1_cap`` (max 2 slots/core)."""
+    cap = default_l1_cap_85(ncores) if l1_cap is None else int(l1_cap)
+    sp = s_tiles * s_tiles
+    best = 1
+    for bc in range(1, min(batch, 32) + 1):
+        if (sp * bc + ncores - 1) // ncores > 2:
+            break
+        pl = pool_layout_bytes(s_tiles, c_x_tiles, c_z_tiles, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc)
+        if pl["total_l1"] <= cap:
+            best = bc
+    return best
+
+
 def fused_bres_t2(
     a,
     b,
@@ -466,6 +518,7 @@ def fused_bres_t2(
     transpose_b: bool = False,
     eps: float = 1e-5,
     mb: int = 2,
+    b_chunk: int | None = None,
     grid: tuple[int, int] = WH_GRID,
     l1_cap: int | None = None,
 ):
@@ -494,7 +547,14 @@ def fused_bres_t2(
     st = s // TILE
     kt_c = c_x // TILE
     nt_z = c_z // TILE
-    pl = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores)
+    if b_chunk is None:
+        bc = default_b_chunk(batch, st, kt_c, nt_z, mb=mb, ncores=ncores, transpose_a=transpose_a, l1_cap=cap)
+    else:
+        bc = int(b_chunk)
+        if bc < 1 or bc > 32:
+            return None
+        bc = min(bc, batch)
+    pl = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc)
     if pl["total_l1"] > cap or pl["xc_need"] > pl["p2_p"]:
         return None
 
@@ -508,7 +568,7 @@ def fused_bres_t2(
     scaler, eps_t = consts
 
     sbw = 4 if (nt_z % 4 == 0) else (2 if (nt_z % 2 == 0) else 1)
-    key = (dev.id(), batch, st, kt_c, nt_z, mb, bool(transpose_a), bool(transpose_b), gx, gy, sbw)
+    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw)
     entry = _CACHE.get(key)
     if entry is None:
         kdir = _kernel_dir()
@@ -566,7 +626,7 @@ def fused_bres_t2(
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=12, data_format=ttnn.float32, page_size=FP32_TILE_BYTES)],
             ),
             ttnn.CBDescriptor(
-                total_size=mb * FP32_TILE_BYTES,
+                total_size=kt_c * FP32_TILE_BYTES,
                 core_ranges=core_grid,
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=17, data_format=ttnn.float32, page_size=FP32_TILE_BYTES)],
             ),
@@ -581,23 +641,28 @@ def fused_bres_t2(
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=25, data_format=ttnn.uint32, page_size=32)],
             ),
             ttnn.CBDescriptor(
+                total_size=32,
+                core_ranges=core_grid,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=26, data_format=ttnn.uint32, page_size=32)],
+            ),
+            ttnn.CBDescriptor(
                 total_size=pl["x_buf"],
                 core_ranges=core_grid,
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=31, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES)],
             ),
         ]
 
-        rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb)
+        rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb, b_chunk=bc)
         rt_desc = [(ttnn.CoreCoord(c % gx, c // gx), rt_args_per_core[c]) for c in range(ncores)]
 
-        reader_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), ncores, sem_p1_even, sem_p1_odd]
+        reader_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), ncores, sem_p1_even, sem_p1_odd, bc]
         for t in (a, b, wp, g, z, scaler, eps_t):
             reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
-        writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd]
+        writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc]
         writer_ct.extend(ttnn.TensorAccessorArgs(z).get_compile_time_args())
 
-        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw]
+        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores]
 
         k_reader = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "reader.cpp"),

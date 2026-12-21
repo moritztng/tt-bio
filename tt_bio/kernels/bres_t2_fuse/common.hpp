@@ -50,6 +50,7 @@ constexpr uint32_t CB_MEAN = 12;
 constexpr uint32_t CB_TMP = 17;
 constexpr uint32_t CB_SYNC_P1 = 24;
 constexpr uint32_t CB_SYNC_RT = 25;
+constexpr uint32_t CB_SYNC_WR = 26;
 
 constexpr uint32_t CB_RM = 28;
 constexpr uint32_t CB_TZ = 29;
@@ -132,10 +133,10 @@ struct PoolLayout {
     static constexpr uint32_t pool_size = ((pool_raw + 69632u - 1u) / 69632u) * 69632u;  // lcm(1088, 2048, 4096)
 };
 
-// Exact match to tt_bio/bres_t2_fuse.py:x_owner_map(mt, nt, ncores).
-inline void x_owner(uint32_t i, uint32_t j, uint32_t nt, uint32_t ncores,
+// Exact match to tt_bio/bres_t2_fuse.py:x_owner_map(mt, nt, ncores, b_chunk).
+inline void x_owner(uint32_t db, uint32_t i, uint32_t j, uint32_t st, uint32_t ncores,
                     uint32_t& out_core, uint32_t& out_slot) {
-    const uint32_t idx = i * nt + j;
+    const uint32_t idx = (db * st + i) * st + j;
     out_core = idx % ncores;
     out_slot = idx / ncores;
 }

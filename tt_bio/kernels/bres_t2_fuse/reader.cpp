@@ -51,8 +51,9 @@ void kernel_main() {
     constexpr uint32_t NCORES = get_compile_time_arg_val(7);
     constexpr uint32_t sem_p1_even = get_compile_time_arg_val(8);
     constexpr uint32_t sem_p1_odd = get_compile_time_arg_val(9);
+    constexpr uint32_t B_CHUNK = get_compile_time_arg_val(10);
 
-    constexpr auto a_args = TensorAccessorArgs<10>();
+    constexpr auto a_args = TensorAccessorArgs<11>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto wp_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
@@ -93,44 +94,48 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p1_odd)),
     };
 
-    for (uint32_t b = 0; b < B; ++b) {
+    for (uint32_t c0 = 0; c0 < B; c0 += B_CHUNK) {
+        const uint32_t cur_b = (B - c0 < B_CHUNK) ? (B - c0) : B_CHUNK;
+
         // Rebind Phase 1 CBs inside CB_POOL (compute/writer wait on CB_P1_B/CB_P1_A/CB_P1_OUT).
         rebind_cb_df(CB_P1_B, pool_base + PL::p1_b_off, PL::p1_b_sz, BFP8_TILE_BYTES);
         rebind_cb_df(cb_a, pool_base + (TA ? PL::p1_araw_off : PL::p1_a_off),
                      TA ? PL::p1_araw_sz : PL::p1_a_sz, BFP8_TILE_BYTES);
 
-        const uint32_t b_ch_off = b * CH_COUNT;
-        for (uint32_t ci = 0; ci < count_ch; ++ci) {
-            const uint32_t c = first_ch + ci;
-            const uint32_t bc = b_ch_off + c;
-            const uint32_t b_base = bc * SP_TILES;
-            const uint32_t a_base = bc * SP_TILES;
+        for (uint32_t db = 0; db < cur_b; ++db) {
+            const uint32_t b_ch_off = (c0 + db) * CH_COUNT;
+            for (uint32_t ci = 0; ci < count_ch; ++ci) {
+                const uint32_t c = first_ch + ci;
+                const uint32_t bc = b_ch_off + c;
+                const uint32_t b_base = bc * SP_TILES;
+                const uint32_t a_base = bc * SP_TILES;
 
-            cb_reserve_back(CB_P1_B, SP_TILES);
-            uint32_t wb = get_write_ptr(CB_P1_B);
-            for (uint32_t k = 0; k < ST; ++k) {
-                for (uint32_t n = 0; n < ST; ++n, wb += BFP8_TILE_BYTES) {
-                    const uint32_t pg = TB ? (n * ST + k) : (k * ST + n);
-                    noc_async_read_page(b_base + pg, sb, wb);
-                }
-            }
-            noc_async_read_barrier();
-            cb_push_back(CB_P1_B, SP_TILES);
-
-            for (uint32_t r = 0; r < ST; ++r) {
-                cb_reserve_back(cb_a, ST);
-                uint32_t wa = get_write_ptr(cb_a);
-                for (uint32_t k = 0; k < ST; ++k, wa += BFP8_TILE_BYTES) {
-                    const uint32_t pg = TA ? (k * ST + r) : (r * ST + k);
-                    noc_async_read_page(a_base + pg, sa, wa);
+                cb_reserve_back(CB_P1_B, SP_TILES);
+                uint32_t wb = get_write_ptr(CB_P1_B);
+                for (uint32_t k = 0; k < ST; ++k) {
+                    for (uint32_t n = 0; n < ST; ++n, wb += BFP8_TILE_BYTES) {
+                        const uint32_t pg = TB ? (n * ST + k) : (k * ST + n);
+                        noc_async_read_page(b_base + pg, sb, wb);
+                    }
                 }
                 noc_async_read_barrier();
-                cb_push_back(cb_a, ST);
+                cb_push_back(CB_P1_B, SP_TILES);
+
+                for (uint32_t r = 0; r < ST; ++r) {
+                    cb_reserve_back(cb_a, ST);
+                    uint32_t wa = get_write_ptr(cb_a);
+                    for (uint32_t k = 0; k < ST; ++k, wa += BFP8_TILE_BYTES) {
+                        const uint32_t pg = TA ? (k * ST + r) : (r * ST + k);
+                        noc_async_read_page(a_base + pg, sa, wa);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_a, ST);
+                }
             }
         }
 
-        // Wait for all NCORES to finish scattering x[b] into owner L1 CB_XBUF.
-        // Uses sem_p1_even exclusively (reader consumer); sem_p1_odd is owned by writer's inter-batch barrier.
+        // Wait for all NCORES to finish scattering chunk x[c0..c0+cur_b-1] into owner L1 CB_XBUF.
+        // Uses sem_p1_even exclusively (reader consumer); sem_p1_odd is owned by writer's inter-chunk barrier.
         noc_semaphore_wait(p1_sems[0], NCORES);
         noc_semaphore_set(p1_sems[0], 0);
 
@@ -147,7 +152,7 @@ void kernel_main() {
         rebind_cb_df(CB_G, pool_base + PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
         rebind_cb_df(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
 
-        // Load Wp once per batch.
+        // Load Wp once per chunk.
         cb_reserve_back(CB_W, KT_C * NT_Z);
         uint32_t ww = get_write_ptr(CB_W);
         for (uint32_t p = 0; p < KT_C * NT_Z; ++p, ww += BF16_TILE_BYTES) {
@@ -161,6 +166,9 @@ void kernel_main() {
             const uint32_t si = get_arg_val<uint32_t>(5 + bi * 4 + 0);
             const uint32_t sj = get_arg_val<uint32_t>(5 + bi * 4 + 1);
             const uint32_t row0 = get_arg_val<uint32_t>(5 + bi * 4 + 2);
+            const uint32_t db = get_arg_val<uint32_t>(5 + bi * 4 + 3) >> 8;
+            if (db >= cur_b) continue;
+            const uint32_t b = c0 + db;
 
             cb_reserve_back(CB_G, BLK);
             cb_reserve_back(CB_Z, BLK);
@@ -179,9 +187,13 @@ void kernel_main() {
             cb_push_back(CB_Z, BLK);
         }
 
-        // Wait for compute to finish consuming Wp/CB_POOL before next batch reuses CB_POOL.
-        // Reuses CB_SYNC_RT (TRISC -> BRISC) to avoid double-popping CB_W across RISCs.
+        // Wait for compute to finish consuming Wp/CB_POOL before next chunk reuses CB_POOL.
         cb_wait_front(CB_SYNC_RT, 1);
         cb_pop_front(CB_SYNC_RT, 1);
+        // Wait for writer to finish draining CB_OUT and complete inter-chunk CB_XBUF barrier.
+        if (c0 + B_CHUNK < B) {
+            cb_wait_front(CB_SYNC_WR, 1);
+            cb_pop_front(CB_SYNC_WR, 1);
+        }
     }
 }

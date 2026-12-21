@@ -48,8 +48,9 @@ void kernel_main() {
     constexpr uint32_t sem_p1_odd = get_compile_time_arg_val(8);
     constexpr uint32_t sem_g_even = get_compile_time_arg_val(9);
     constexpr uint32_t sem_g_odd = get_compile_time_arg_val(10);
+    constexpr uint32_t B_CHUNK = get_compile_time_arg_val(11);
 
-    constexpr auto o_args = TensorAccessorArgs<11>();
+    constexpr auto o_args = TensorAccessorArgs<12>();
     const auto so = TensorAccessor(o_args, out_addr);
 
     using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA>;
@@ -72,32 +73,33 @@ void kernel_main() {
     };
     const uint32_t g_sem_addrs[2] = {get_semaphore(sem_g_even), get_semaphore(sem_g_odd)};
 
-    for (uint32_t b = 0; b < B; ++b) {
+    for (uint32_t c0 = 0; c0 < B; c0 += B_CHUNK) {
+        const uint32_t cur_b = (B - c0 < B_CHUNK) ? (B - c0) : B_CHUNK;
         rebind_cb_df(CB_P1_OUT, pool_base + PL::p1_out_off, PL::p1_out_sz, BFP8_TILE_BYTES);
 
-        // Phase 1: scatter x[b, c, r, j] straight to owner L1 CB_XBUF[slot, c].
-        for (uint32_t ci = 0; ci < count_ch; ++ci) {
-            const uint32_t c = first_ch + ci;
-            for (uint32_t r = 0; r < ST; ++r) {
-                cb_wait_front(CB_P1_OUT, ST);
-                uint32_t rd = get_read_ptr(CB_P1_OUT);
-                for (uint32_t j = 0; j < ST; ++j, rd += BFP8_TILE_BYTES) {
-                    uint32_t owner_core = 0, slot = 0;
-                    x_owner(r, j, ST, NCORES, owner_core, slot);
-                    uint32_t ox = 0, oy = 0;
-                    unpack_xy(get_common_arg_val<uint32_t>(3 + owner_core), ox, oy);
-                    const uint32_t dst = x_buf_base + slot * SLOT_BYTES + c * BFP8_TILE_BYTES;
-                    noc_async_write(rd, get_noc_addr(ox, oy, dst), BFP8_TILE_BYTES);
+        // Phase 1: scatter x[c0 + db, c, r, j] straight to owner L1 CB_XBUF[slot, c].
+        for (uint32_t db = 0; db < cur_b; ++db) {
+            for (uint32_t ci = 0; ci < count_ch; ++ci) {
+                const uint32_t c = first_ch + ci;
+                for (uint32_t r = 0; r < ST; ++r) {
+                    cb_wait_front(CB_P1_OUT, ST);
+                    uint32_t rd = get_read_ptr(CB_P1_OUT);
+                    for (uint32_t j = 0; j < ST; ++j, rd += BFP8_TILE_BYTES) {
+                        uint32_t owner_core = 0, slot = 0;
+                        x_owner(db, r, j, ST, NCORES, owner_core, slot);
+                        uint32_t ox = 0, oy = 0;
+                        unpack_xy(get_common_arg_val<uint32_t>(3 + owner_core), ox, oy);
+                        const uint32_t dst = x_buf_base + slot * SLOT_BYTES + c * BFP8_TILE_BYTES;
+                        noc_async_write(rd, get_noc_addr(ox, oy, dst), BFP8_TILE_BYTES);
+                    }
+                    noc_async_writes_flushed();
+                    cb_pop_front(CB_P1_OUT, ST);
                 }
-                noc_async_writes_flushed();
-                cb_pop_front(CB_P1_OUT, ST);
             }
         }
         noc_async_write_barrier();
 
         // Two-stage barrier: gather on core 0, then unicast release to all NCORES (incl. self).
-        // Unicast loop avoids NoC 1 multicast direction assumptions on harvested grids.
-        // Channel 0 releases reader for retile (after Phase 1 scatter).
         const uint64_t coord_sem0 = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[0]);
         noc_semaphore_inc(coord_sem0, 1);
         if (core_id == 0) {
@@ -117,6 +119,9 @@ void kernel_main() {
             const uint32_t si = get_arg_val<uint32_t>(5 + bi * 4 + 0);
             const uint32_t sj = get_arg_val<uint32_t>(5 + bi * 4 + 1);
             const uint32_t row0 = get_arg_val<uint32_t>(5 + bi * 4 + 2);
+            const uint32_t db = get_arg_val<uint32_t>(5 + bi * 4 + 3) >> 8;
+            if (db >= cur_b) continue;
+            const uint32_t b = c0 + db;
 
             cb_wait_front(CB_OUT, BLK);
             uint32_t rd = get_read_ptr(CB_OUT);
@@ -132,9 +137,8 @@ void kernel_main() {
         }
         noc_async_write_barrier();
 
-        // Inter-batch CB_XBUF barrier: no core may scatter x[b+1] into any owner's CB_XBUF
-        // until every core has finished Phase 2 of batch b (and therefore read all of x[b]).
-        if (b + 1 < B) {
+        // Inter-chunk CB_XBUF barrier + CB_SYNC_WR release to reader so neither CB_POOL nor CB_XBUF races.
+        if (c0 + B_CHUNK < B) {
             const uint64_t coord_sem1 = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[1]);
             noc_semaphore_inc(coord_sem1, 1);
             if (core_id == 0) {
@@ -149,6 +153,9 @@ void kernel_main() {
             }
             noc_semaphore_wait(p1_sems[1], NCORES);
             noc_semaphore_set(p1_sems[1], 0);
+
+            cb_reserve_back(CB_SYNC_WR, 1);
+            cb_push_back(CB_SYNC_WR, 1);
         }
     }
 }
