@@ -488,7 +488,14 @@ _DIT_SDPA_MP = env_flag("RFD3_DIT_SDPA_MP", False) if os.environ.get("RFD3_DIT_S
 DIT_SDPA_GEN_CALLS = [0]
 _DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False) if os.environ.get("RFD3_DIT_SWIGLU") else None
 DIT_SWIGLU_CALLS = [0, 0]
-_DIT_MMG = env_flag("RFD3_DIT_MMG", False)
+# Fused mm_gate SwiGLU transition via mm_gate.gated (pair_interleave=True, rfd4_sfpu=True, fp32 DEST
+# single-pass minimax-exp SwiGLU) for RFD3AtomBlock._transition (36 DiT + 9 atom blocks/step).
+# BH p300c page cell @1350 MHz (4 interleaved reps): fast 16.56 -> 16.18 s (-2.31%),
+# normal 17.19 -> 16.70 s (-2.84%). 8 paired BH seeds (62..69): fast drift 5.1-16.2 A vs 14.7-19.9 A
+# floor (in_band 0.985->0.989, breaks 4->4, clashes 435->365, unk 0); normal drift 4.6-12.3 A vs
+# 15.2-20.0 A floor (in_band 0.981->0.984, breaks 5->3, clashes 456->406, unk 0).
+# On by default on Blackhole; RFD3_DIT_MMG=0/1 forces it off/on.
+_DIT_MMG = env_flag("RFD3_DIT_MMG", False) if os.environ.get("RFD3_DIT_MMG") else None
 DIT_MMG_CALLS = [0, 0]
 _DIT_MCAST_T = env_flag("RFD3_DIT_MCAST_T", False)
 DIT_MCAST_T_CALLS = [0, 0]
@@ -507,6 +514,10 @@ def _dit_sdpa_mp_on():
 
 def _dit_swiglu_on():
     return _DIT_SWIGLU if _DIT_SWIGLU is not None else is_wormhole()
+
+
+def _dit_mmg_on():
+    return _DIT_MMG if _DIT_MMG is not None else not is_wormhole()
 # The DiT's stacked SDPA masks as one program (`tt_bio.dit_pair_bias`): projection, head-first layout, scale, mask
 # add and padding in a single pass over z, the packer doing the re-tiling the permute did. WH @1000, 685 tokens:
 # 24.6 -> 4.0 ms a call, closer to a float64 reference than the ttnn chain (rel err 0.0024 vs 0.0042, no element
@@ -2886,7 +2897,7 @@ class RFD3AtomBlock(Module):
             )
         else:
             self.t_fc_mcast = None
-        if _DIT_MMG and dt == ttnn.bfloat16:
+        if _dit_mmg_on() and dt == ttnn.bfloat16 and self.t_fc_mcast is None:
             from .. import mm_gate as _MG
             self.t_fc_mmg = self.torch_to_tt(
                 t + "linear_1.weight", dtype=dt,
