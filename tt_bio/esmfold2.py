@@ -803,7 +803,8 @@ class DiffusionTransformerModel(Module):
         sc_act = None if sc_cons else "sigmoid"
         g_act = None if g_cons else "sigmoid"
         if lever("dit_shoist_mm"):
-            gx, gy = COMPUTE_GRID_MAIN[0], COMPUTE_GRID_MAIN[1]
+            gs = s.device().compute_with_storage_grid_size()
+            gx, gy = int(gs.x), int(gs.y)
             if (lever("ef2_shoist_fast") and lofi_allowed()
                     and int(s.padded_shape[-2]) % 4 == 0 and int(s.padded_shape[-1]) % (24 * 32) == 0):
                 cfg = ttnn.MinimalMatmulConfig(
