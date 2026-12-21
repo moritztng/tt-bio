@@ -25629,6 +25629,7 @@ class TokenDistanceRecycle:
 
 
 class TrunkModule(TorchWrapper):
+    PF_TRACE = False
     """Device-resident Boltz2 trunk (recycling) loop.
 
     Replaces the host-side recycling loop in ``Boltz2.forward`` for the simplest
@@ -25919,8 +25920,69 @@ class TrunkModule(TorchWrapper):
         ttnn.deallocate(z_msa)
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
-        s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
+        pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
+                    and trace_region_size() > 0 and not is_wormhole())
+        if pf_trace:
+            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"])
+        else:
+            s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
+
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask):
+        dev = s.device()
+        gen = device_generation()
+        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+               pair_mask is not None, attn_mask is not None,
+               _PROGRAM_CACHE_GEN[0])
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        tr = traces.get(key)
+        if tr is not None:
+            ttnn.copy(s, tr["s"])
+            ttnn.copy(z, tr["z"])
+            if pair_mask is not None:
+                ttnn.copy(pair_mask, tr["pm"])
+            if attn_mask is not None:
+                ttnn.copy(attn_mask, tr["am"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            ttnn.deallocate(s)
+            ttnn.deallocate(z)
+            s_out, z_out = tr["out"]
+            return ttnn.clone(s_out), ttnn.clone(z_out)
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        try:
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            s_buf = ttnn.clone(s)
+            z_buf = ttnn.clone(z)
+            pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
+            am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+            def _probe():
+                return self.pairformer(ttnn.clone(s_buf), ttnn.clone(z_buf), pm_buf, am_buf, am_buf)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.pairformer(ttnn.clone(s_buf), ttnn.clone(z_buf), pm_buf, am_buf, am_buf)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for pf_trace")
+            traces[key] = dict(tid=tids[0], s=s_buf, z=z_buf, pm=pm_buf, am=am_buf, out=held["out"])
+            print(f"[pf_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            ttnn.deallocate(s)
+            ttnn.deallocate(z)
+            return out_p
+        except Exception as exc:
+            print(f"[pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
 
     def forward(self, s_inputs, s_init, z_init, feats, recycling_steps,
                 relative_position_encoding=None, progress_fn=None, keep_device_z=False,
