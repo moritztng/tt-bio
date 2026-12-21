@@ -717,7 +717,11 @@ void kernel_main() {
         mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
         reconfig_data_format(cb_w3, cb_hid);
 #elif defined(WS_RESID) && !defined(WS_RES32) && !defined(WS_HS_SEED) && !defined(WS_RELU) && !defined(WS_L1ACC)
+#ifdef WS_Z8
+        reconfig_data_format(cb_w3, cb_hid);
+#else
         reconfig_data_format_srcb(cb_hid);
+#endif
 #endif
 #ifdef WS_PB_NO_ZB_PACK
         cb_reserve_back(cb_out, CT);
@@ -839,7 +843,7 @@ void kernel_main() {
             cb_reserve_back(cb_zb, OG);
 #endif
             tile_regs_wait();
-#if defined(WS_RES32) || defined(WS_HS_OUT32)
+#if defined(WS_RES32) || defined(WS_HS_OUT32) || defined(WS_Z8)
             pack_reconfig_data_format(cb_out);
 #endif
 #ifdef WS_PB_NO_ZB_PACK
@@ -852,7 +856,7 @@ void kernel_main() {
 #if (defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)) || defined(WS_STATS)
             pack_tile_block(0, cb_zb, OG);   // c_6 has c_16's format
 #endif
-#if (defined(WS_Z8) && defined(WS_RES32)) || defined(WS_HS_OUT32)
+#if defined(WS_Z8) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_hid);
 #endif
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)

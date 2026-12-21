@@ -1761,6 +1761,31 @@ class SwiGLUFFN(_MMLin, Module):
         FUSED_RESID_STATS[1] += 1
         return ttnn.add(x, self(x))
 
+    def _pair_trans_pb(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None):
+        from tt_bio import ops, pair_trans_pb as PTPB, tenstorrent as T
+        if (not T.lever("pair_trans_pb") or T.is_wormhole() or ops.taping()
+                or resid is not x or x.dtype != ttnn.bfloat8_b
+                or int(x.padded_shape[-1]) != 256):
+            return None
+        w1 = self.weights["1.weight"]
+        half = w1.shape[0] // 2
+        if half != 1024 or w1.shape[1] != 256:
+            return None
+        if getattr(self, "_ptpb", None) is None:
+            w3 = _scaled_t(self.out_scale)(self.weights["3.weight"])
+            self._ptpb = PTPB.weights(
+                w1[:half].t(), w1[half:].t(), w3, self.device,
+                dtype=ttnn.bfloat8_b, half_w1=True,
+            )
+        w12_pb, w3_pb = self._ptpb
+        cfg = dict(PTPB.C256_B8_CFG)
+        if T.lever("pair_trans_pb_lofi"):
+            cfg.update(ln_fid="LoFi", ln_rfid="LoFi", ln_qfid="LoFi", ln_cfid="LoFi", ln_gfid="LoFi")
+        return PTPB.pair_trans_pb(
+            x, w12_pb, w3_pb, self.norm_weight, self.norm_bias, tuple(T.COMPUTE_GRID_MAIN),
+            fidelity=ttnn.MathFidelity.LoFi, eps=1e-5, resid=True, pb=None, lofi=True, **cfg,
+        )
+
     def _weight_stationary(self, x: ttnn.Tensor, resid: ttnn.Tensor | None = None, stats: ttnn.Tensor | None = None):
         """`transition_ws` on ESMFold2's split pair FFN: the shared `tenstorrent.ws_swiglu` kernel over this
         module's weights in bfp8 on both archs, or None. bfp8 is what the lever was graded with (Wormhole's fast
@@ -1769,6 +1794,11 @@ class SwiGLUFFN(_MMLin, Module):
         from tt_bio import tenstorrent as T
         if not (self.split_swiglu and T._ws_applies(x, self.compute_kernel_config)):
             return None
+        if resid is x and T.lever("pair_trans_pb"):
+            pb_out = self._pair_trans_pb(x, resid=resid)
+            if pb_out is not None:
+                self.stats_written = False
+                return pb_out
         if getattr(self, "_ws", None) is None:
             w1, half = self.weights["1.weight"], self.weights["1.weight"].shape[0] // 2
             w3 = _scaled_t(self.out_scale)(self.weights["3.weight"])
@@ -2364,7 +2394,8 @@ class ESMCHiddenStatesModel(Module):
 
     def __call__(self, tokens: ttnn.Tensor, attn_mask: ttnn.Tensor | None = None,
                  key_valid: ttnn.Tensor | None = None, last_hidden_only: bool = False,
-                 combine=None, keep_device: bool = False):
+                 combine=None, keep_device: bool = False, apply_affine: bool = True,
+                 _rope=None):
         """Return the hidden states. With ``last_hidden_only`` only the final-norm one.
 
         ``combine = (w, ln_w, ln_b)`` returns ONE state instead, sum_k w[k] * LayerNorm(hs[k]) accumulated
@@ -2382,7 +2413,7 @@ class ESMCHiddenStatesModel(Module):
         """
         seq_len = tokens.shape[-1]
         head_dim = self.norm_weight.shape[-1] // self.n_heads
-        cos, sin = rope_tables(seq_len, head_dim, device=self.device)
+        cos, sin = _rope if _rope is not None else rope_tables(seq_len, head_dim, device=self.device)
 
         x = self.embed(tokens)
         if combine is not None:
@@ -2434,6 +2465,8 @@ class ESMCHiddenStatesModel(Module):
         ttnn.deallocate(norm_x)
         if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
             return [self._to_host(acc[0])]
+        if not apply_affine and keep_device:
+            return [acc[0]]
         ln_wf = ttnn.typecast(ln_w, ttnn.float32)
         ln_bf = ttnn.typecast(ln_b, ttnn.float32)
         ttnn.multiply_(acc[0], ln_wf)

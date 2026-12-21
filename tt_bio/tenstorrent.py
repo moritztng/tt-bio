@@ -1207,12 +1207,12 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_64", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
-           "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2",
+           "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
+           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2",
            "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
            "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
@@ -1236,8 +1236,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones_mask", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
-                             "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+                             "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1260,7 +1260,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
                              "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_64", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame",
                              "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
@@ -3611,7 +3611,7 @@ def dit_mmgate(x, n, w12_for, lp):
     return out
 
 
-def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
+def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in_gate_presig=False):
     """`resid + gate * (x @ w)` as one mm_gres matmul (`dit_gres`), or None where it does not serve: the lever off, no
     measured block for the shape (Blackhole: fp32 accumulation only), a gate the kernel cannot read in place, a
     residual whose rows are not x's. `gate` is a tensor or a `_ColWin`, with x's rows or one sample's rows shared by
@@ -3641,6 +3641,21 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
                 and mt > 0 and mt % 16 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32))
         )
     )
+    if (not is_wormhole() and k1 and lever("dit_gres_10x12")
+            and COMPUTE_GRID_MAIN[0] >= 12 and COMPUTE_GRID_MAIN[1] >= 10
+            and nt == 24 and mt >= 20 and mt % 2 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)):
+        from tt_bio import dit_mcast
+        out = dit_mcast.matmul_gate_add_10x12(
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
+            sig_gate=isinstance(gate, _SigColWin),
+            sig_bf16=isinstance(gate, _SigBf16ColWin),
+            in_gate=in_gate,
+            in_gate_presig=in_gate_presig,
+        )
+        if out is not None:
+            DIT_GRES_STATS[0] += 1
+            return out
     if _gres96_ok:
         from tt_bio import dit_mcast
         out = dit_mcast.matmul_gate_add_8x12v3(
@@ -3648,10 +3663,14 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None):
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin),
+            in_gate=in_gate,
+            in_gate_presig=in_gate_presig,
         )
         if out is not None:
             DIT_GRES_STATS[0] += 1
             return out
+    if in_gate is not None:
+        return None
     _gres64_ok = (
         is_wormhole() and k1 and lever("dit_gres_64")
         and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
@@ -11755,6 +11774,7 @@ class TriangleMultiplication(Module):
         self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0, t1_ln_nogb) -> T1's (wpT, wgT, g_out or None)
         self._t2_zero_ln_b = bool(torch.count_nonzero(self.weights["norm_out.bias"]) == 0)
         self._t2_w_nogb = None
+        self._t2_wb_fold = None
         self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
         # The in-projection as device leaves, set only by `train_in_proj`. Inference never
@@ -11773,6 +11793,18 @@ class TriangleMultiplication(Module):
             self._t2_w_nogb = ttnn.from_torch(
                 wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
         return self._t2_w_nogb
+
+    def _t2_wb_folded(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        if self._t2_wb_fold is None:
+            wp_host = self.weights["p_out.weight"].detach().t()
+            wt = _trimul_tail.t2_host_weights(wp_host, self.weights["norm_out.weight"])
+            bt = _trimul_tail.t2_host_bias(wp_host, self.weights["norm_out.bias"])
+            w_tt = ttnn.from_torch(
+                wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
+            b_tt = ttnn.from_torch(
+                bt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+            self._t2_wb_fold = (w_tt, b_tt)
+        return self._t2_wb_fold
 
     def train_in_proj(self) -> None:
         """Hold the fused in-projection's two sources as device tensors a training walk can register.
@@ -12726,16 +12758,28 @@ class TriangleMultiplication(Module):
                     and _reblock.eligible_back(xc, back_mc, into=True))
             return back_mc, one_pass, into
 
+        t2pk_first = (
+            batch == 1 and not af2 and not ops.taping() and lever("trimul_t2pk")
+            and g_out_fused is not None and not host_acc and not keep_chunks
+            and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+            and self._t2_serves(g_out_fused, x_norm_in, H, add_to_input)
+            and _trimul_tail.t2pk_would_serve(
+                batch, H, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
+                tuple(COMPUTE_GRID_MAIN), ttnn.bfloat8_b if (lever("trimul_x8") and self._x8t_out(add_to_input, stream32)) else ttnn.bfloat16,
+                g_out_fused, x_in,
+                no_gb=bool((self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in))
+                           or (not self._t2_zero_ln_b and self.p_out_bias is None and lever("t2_ln_fold_gb")))))
+
         def x8(out_mc):
             # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, or one fold under `trimul_x8`
-            # where the one-pass move back takes x into a bf16 pair (never T2CM, which reads bf16 only).
+            # where the one-pass move back or T2PK takes x (never T2CM, which reads bf16 only).
             return _reblock.back_x8_ok(out_mc, batch) and (batch > 1 or (
-                not cm_on and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES and not host_acc
-                and not keep_chunks))
+                (t2pk_first or not cm_on) and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+                and not host_acc and not keep_chunks))
 
         def keeps_whole(xc, into):
             # Whether T2CM keeps xc, the whole hidden as one chunk, where it is (the move back never runs).
-            return ((into or af2) and cm_on and x_cm is None and x_out is None and c_done == 0
+            return ((into or af2) and cm_on and not t2pk_first and x_cm is None and x_out is None and c_done == 0
                     and (g_out_fused is not None or af2) and int(xc.shape[1]) == self._hidden
                     and _trimul_tail.t2cm_eligible(
                         xc, self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
@@ -13184,7 +13228,8 @@ class TriangleMultiplication(Module):
                                 a_depth=ad, ta_ag=ag,
                                 out_dtype=out_dt, out_memory_config=bres_out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
-                        bres_kw = (_bmm_res.dram_kwargs(a_chunk, b_chunk, defer_a, defer_b)
+                        bres_out_dt = ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16
+                        bres_kw = (_bmm_res.dram_kwargs(a_chunk, b_chunk, defer_a, defer_b, out_dtype=bres_out_dt)
                                    if (lever("trimul_bres_bh_dram") and not is_wormhole())
                                    or (lever("trimul_bres_wh_dram") and is_wormhole()) else
                                    {"tail_split": getattr(_bmm_res, "DRAM_TAIL_SPLIT", 1),
@@ -13194,7 +13239,7 @@ class TriangleMultiplication(Module):
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
                             transpose_a=defer_a, transpose_b=defer_b, b8=lever("trimul_bres_b8"),
                             abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                            rot=lambda out: cm_rot(out) or pk_rot(out), out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
+                            rot=lambda out: cm_rot(out) or pk_rot(out), out_dtype=bres_out_dt,
                             **bres_kw)
                     x_rot = x_chunk is not None and cm_rot(x_chunk)
                     x_pk_rot = x_chunk is not None and not x_rot and pk_rot(x_chunk)
@@ -13297,8 +13342,10 @@ class TriangleMultiplication(Module):
                                     tuple(COMPUTE_GRID_MAIN), g_out_fused, stream32 if t2_stream else x_in,
                                     copy=None if (not t2_stream or stream32 is x_in) else x_in,
                                     record=True,
-                                    no_gb=bool(self._t2_zero_ln_b and (not t2_stream or stream32 is x_in)
-                                               and _trimul_tail.t2_nogb_enabled(x_in))) is None):
+                                    no_gb=bool((not t2_stream or stream32 is x_in)
+                                               and ((self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in))
+                                                    or (not self._t2_zero_ln_b and self.p_out_bias is None
+                                                        and lever("t2_ln_fold_gb"))))) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk", x_pk_rot)
                             c_done += int(x_chunk.shape[1])
@@ -13663,18 +13710,24 @@ class TriangleMultiplication(Module):
                 and self.p_out_bias is None and not ops.taping()):
             t2_nogb = bool(self._t2_zero_ln_b and stream32 is x_in
                            and _trimul_tail.t2_nogb_enabled(x_in))
-            t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
+            t2_fold_gb = bool(not t2_nogb and not self._t2_zero_ln_b and stream32 is x_in
+                              and self.p_out_bias is None and lever("t2_ln_fold_gb"))
+            if t2_fold_gb:
+                t2_wp, t2_ln_b = self._t2_wb_folded()
+            else:
+                t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
+                t2_ln_b = self.out_norm_bias
             fused = None
             for pk in ((True, False) if t2m_pk() else (False,)):
                 if not pk:
                     t2m_flush()
                 for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
                     fused = _trimul_tail.fused_tail_ln(
-                        x, self.out_norm_weight, self.out_norm_bias, t2_wp, g_out_fused, stream32,
+                        x, self.out_norm_weight, t2_ln_b, t2_wp, g_out_fused, stream32,
                         _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
                         copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st,
-                        xcm=t2m_pending[0] if pk else None, no_gb=t2_nogb,
-                        rot=t2m_pk_rot() if pk else False)
+                        xcm=t2m_pending[0] if pk else None, no_gb=bool(t2_nogb or t2_fold_gb),
+                        fold_bias=t2_fold_gb, rot=t2m_pk_rot() if pk else False)
                     if fused is not None:
                         self.stats_written = st is not None
                         break
@@ -13698,8 +13751,14 @@ class TriangleMultiplication(Module):
             # and the ops below run unchanged.
             t2_nogb = bool(not t2_gate and self._t2_zero_ln_b
                            and _trimul_tail.t2_nogb_enabled(x_in))
-            t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
-            t2_args = (self.out_norm_weight, self.out_norm_bias, t2_wp,
+            t2_fold_gb = bool(not t2_gate and not t2_nogb and not self._t2_zero_ln_b
+                              and self.p_out_bias is None and lever("t2_ln_fold_gb"))
+            if t2_fold_gb:
+                t2_wp, t2_ln_b = self._t2_wb_folded()
+            else:
+                t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
+                t2_ln_b = self.out_norm_bias
+            t2_args = (self.out_norm_weight, t2_ln_b, t2_wp,
                        x_norm_in if t2_gate else g_out_fused, x_in,
                        _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN))
             t2_wg = self.g_out_weight if t2_gate else None
@@ -13707,7 +13766,8 @@ class TriangleMultiplication(Module):
             if t2m_pending is not None:
                 if t2m_pk():
                     fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, xcm=t2m_pending[0],
-                                                       no_gb=t2_nogb, rot=t2m_pk_rot())
+                                                       no_gb=bool(t2_nogb or t2_fold_gb), fold_bias=t2_fold_gb,
+                                                       rot=t2m_pk_rot())
                 else:
                     t2_moved_args = (self.out_norm_weight, self.out_norm_bias, self.out_p_weight,
                                      x_norm_in if t2_gate else g_out_fused, x_in,
@@ -13717,7 +13777,8 @@ class TriangleMultiplication(Module):
                     t2m_done()
             t2m_flush()
             if fused is None:
-                fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg, no_gb=t2_nogb)
+                fused = _trimul_tail.fused_tail_ln(x, *t2_args, wg=t2_wg,
+                                                   no_gb=bool(t2_nogb or t2_fold_gb), fold_bias=t2_fold_gb)
             if fused is not None:
                 ttnn.deallocate(x)
                 if x_norm_in is not None:      # None under T1
