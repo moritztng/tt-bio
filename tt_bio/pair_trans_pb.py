@@ -417,7 +417,7 @@ def pair_trans_pb(
     if (wh and _os.environ.get("TT_BIO_WH_PAIR_TRANS_PB") != "1") or ops.taping():
         STATS[2] += 1
         return None
-    if wh and lofi:
+    if wh and lofi and _os.environ.get("TT_BIO_WH_PTPB_LOFI") != "1":
         lofi = False
     if (z.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM
