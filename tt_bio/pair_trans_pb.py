@@ -411,10 +411,13 @@ def pair_trans_pb(
     ln_gfid=None,
 ):
     """Fused Transition(z) (+ optional APB._pair_bias)."""
-    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share
+    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
+    import os as _os
     if ops.taping():
         STATS[2] += 1
         return None
+    if is_wormhole() and lofi and _os.environ.get("TT_BIO_WH_PTPB_LOFI") != "1":
+        lofi = False
     if (z.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM
             or w12.dtype != w3.dtype or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
