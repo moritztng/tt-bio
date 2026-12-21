@@ -72,6 +72,8 @@ def head_pitch(MT) -> int:
 BIAS_HEADS = {"wormhole": True, "blackhole": True}
 #: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
 BIAS_B8 = False
+#: allow TR (transposed=True) on bfloat8_b x (bit-exact: row k -> row q preserves face exps)
+TR_B8 = False
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
@@ -348,7 +350,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         + ([("ABL_RW", "1")] if ABL & 16 else [])
         + ([("R_PACE", str(r_pace))] if r_pace else [])
         + ([("W_MCAST", "1")] if mcast else [])
-        + [("HM", "1")] * bool(hm),
+        + [("HM", "1")] * bool(hm) + [("TR_B8", "1")] * bool(tr and x.dtype == ttnn.bfloat8_b),
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
@@ -368,10 +370,10 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
-           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt, ttnn.bfloat16 if tr else x.dtype), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
+           _cb(7, core_grid, tr * 16 * kt if tr else max(2 * RB, mb + RB) * kt, x.dtype), _cb(8, core_grid, kt), _cb(9, core_grid, kt),
            _cb(10, core_grid, 1)]
     if tr:
-        cbs.append(_cb(3, core_grid, 16))   # the 32 half tiles of one channel tile
+        cbs.append(_cb(3, core_grid, 16, x.dtype))   # the 32 half tiles of one channel tile
     if c4:
         cbs.append(_cb(4, core_grid, c4, ttnn.bfloat8_b if hb8 else ttnn.bfloat16))   # bias (bfp8 under hb8), and gate unless b8g
     if hm:
@@ -409,7 +411,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     if head_dim != TILE or list(w.shape) != [K, 4 * c + TILE] or not 0 < bias_channels <= TILE:
         return _reject("weight_shape", x)
     H, MT = c // TILE, pad[-2] // TILE
-    if transposed and (not TR or shp[0] != shp[1] or shp[0] % TILE or x.dtype != ttnn.bfloat16):
+    if transposed and (not TR or shp[0] != shp[1] or shp[0] % TILE or (x.dtype != ttnn.bfloat16 and not (TR_B8 and x.dtype == ttnn.bfloat8_b))):
         return _reject("tr_shape", x)
     dev = x.device()
     lcf = _lcf(dev)
