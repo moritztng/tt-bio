@@ -228,7 +228,13 @@ void kernel_main() {
     constexpr uint32_t ROW = 16 * 2;
     constexpr uint32_t FACE = 16 * ROW;
     constexpr uint32_t SEG = R * ROW;
+    #if ZT_OUT_B8
+    constexpr uint32_t B8_MANT_FACE = R * 16;
+    constexpr uint32_t B8_Q_STRIDE = 32 + 2 * B8_MANT_FACE;
+    const uint32_t STAGE = (32 * ((Q_LOOP_GROUPS == 2) ? Sqt : Sq_chunk_t) * B8_Q_STRIDE + 1087) / 1088 * 1088;
+#else
     const uint32_t STAGE = R * ((Q_LOOP_GROUPS == 2) ? Sqt : Sq_chunk_t) * get_tile_size(cb_t_scratch);
+#endif
     volatile tt_l1_ptr uint32_t* zt_go_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_GO_SEM_ID));
     volatile tt_l1_ptr uint32_t* zt_done_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZT_DONE_SEM_ID));
@@ -257,7 +263,6 @@ void kernel_main() {
         const uint32_t off_m0 = 64 + fh * 512 + rf * 16;
         const uint32_t off_m1 = 64 + fh * 512 + 256 + rf * 16;
         const uint32_t mant_len = len * 16;
-        constexpr uint32_t B8_Q_STRIDE = 544;  // 32 B exp + 512 B mant
         const uint32_t q_end_b8 = (TAIL_ABL & 64) ? q_lo : q_hi;
         uint32_t page_b8 = base_page + q_lo * q_page_stride;
         uint32_t sq_b8 = stage + q_lo * B8_Q_STRIDE;
@@ -271,7 +276,7 @@ void kernel_main() {
                 noc_async_write_one_packet_with_trid(sq_b8 + rf, dst + off_e0, len, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 16 + rf, dst + off_e1, len, TRID_ZOUT);
                 noc_async_write_one_packet_with_trid(sq_b8 + 32, dst + off_m0, mant_len, TRID_ZOUT);
-                noc_async_write_one_packet_with_trid(sq_b8 + 32 + 256, dst + off_m1, mant_len, TRID_ZOUT);
+                noc_async_write_one_packet_with_trid(sq_b8 + 32 + B8_MANT_FACE, dst + off_m1, mant_len, TRID_ZOUT);
             }
 #else
             if (len == 16) {
@@ -281,7 +286,7 @@ void kernel_main() {
                 noc_async_write(sq_b8 + rf, dst + off_e0, len);
                 noc_async_write(sq_b8 + 16 + rf, dst + off_e1, len);
                 noc_async_write(sq_b8 + 32, dst + off_m0, mant_len);
-                noc_async_write(sq_b8 + 32 + 256, dst + off_m1, mant_len);
+                noc_async_write(sq_b8 + 32 + B8_MANT_FACE, dst + off_m1, mant_len);
             }
 #endif
         }
@@ -418,14 +423,14 @@ void kernel_main() {
                 const uint8_t* se1 = se0 + 16;
                 const uint32_t sm0 = src_tile + 64 + (fh * 2) * 256;
                 const uint32_t sm1 = sm0 + 256;
-                uint32_t d_q = stage + (m * 32 + fh * 16) * 544;
-                for (uint32_t q = 0; q < 16; ++q, d_q += 544) {
+                uint32_t d_q = stage + (m * 32 + fh * 16) * B8_Q_STRIDE;
+                for (uint32_t q = 0; q < 16; ++q, d_q += B8_Q_STRIDE) {
                     reinterpret_cast<uint8_t*>(d_q)[e_off + r] = se0[q];
                     reinterpret_cast<uint8_t*>(d_q)[16 + e_off + r] = se1[q];
                     const uint32_t* s0 = reinterpret_cast<const uint32_t*>(sm0 + q * 16);
                     const uint32_t* s1 = reinterpret_cast<const uint32_t*>(sm1 + q * 16);
                     uint32_t* d0 = reinterpret_cast<uint32_t*>(d_q + 32 + r * 16);
-                    uint32_t* d1 = reinterpret_cast<uint32_t*>(d_q + 32 + 256 + r * 16);
+                    uint32_t* d1 = reinterpret_cast<uint32_t*>(d_q + 32 + B8_MANT_FACE + r * 16);
                     d0[0] = s0[0]; d0[1] = s0[1]; d0[2] = s0[2]; d0[3] = s0[3];
                     d1[0] = s1[0]; d1[1] = s1[1]; d1[2] = s1[2]; d1[3] = s1[3];
                 }

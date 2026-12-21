@@ -349,8 +349,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         if out_t:
             t_m_tiles = St if q_loop_mode == 2 else Sq_chunk_t
             if out_t_b8:
-                # 16 rows x 32 cols in bfloat8_b = 544 B/q-row -> 32 q-rows = 16 * 1088 B per stage, x2 stages
-                extra_cbs.append((19, n_stages * R * t_m_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
+                # Per q-row: 32 B exponents (aligned to rf) + 2 faces * R rows * 16 B mantissas
+                q_stride_b = 32 + 32 * R
+                st_tiles = (32 * t_m_tiles * q_stride_b + 1087) // 1088
+                extra_cbs.append((19, n_stages * st_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
             else:
                 extra_cbs.append((19, 2 * R * t_m_tiles, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
         if not p["fp32_dest_acc"]:
