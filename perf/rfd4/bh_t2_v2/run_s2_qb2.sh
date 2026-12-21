@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# rfn-bh-t2-v2 Stage 1c focused screen + Stage 2 full-model ABBA + grade128 n=64 on qb2 (Blackhole p300c-dev).
+# rfn-bh-t2-v2 Stage 1c (128x128) + Stage 2 full-model ABBA + grade128 n=64 on qb2 (Blackhole p300c-dev).
 # Booking-safe: checks remaining window time before every leg and never overruns windows.tsv.
+# Shape-specific candidates from verified s1c_512x4 and s1c_256x32 (AICLK 1350.0 MHz):
+#   512 b4:  t2_pk_in2 + t2_z8_fpu  (m4_pk2_lnb1_z8off, 4.9489 vs 5.2282 ms, -5.34%; no rt)
+#   256 b32: t2_pk_all              (m4_pk1_lnb1,       9.7116 vs 10.9033 ms, -10.93%; no z8off/pk2/rt)
+#   128 b128: dynamically picked from s1c_128x128 among m4_pk1_lnb1 / m4_pk2_lnb1 / z8off variants
+#   grade128: CAND_512 (exercises t2_z8_fpu on 128 b16 plain T2)
 set -euo pipefail
 
-CARD="${1:-2}"
+CARD="${1:-0}"
 OWNER="${OWNER:-rfn-bh-t2-v2-s2}"
 BASE_DIR="/home/ttuser/scratch/rfn-bh-t2-v2"
 ROOT="${ROOT:-$BASE_DIR/tree_s2}"
@@ -30,7 +35,7 @@ win_bounds() {
   awk -v o="$OWNER" '$3==o {print $1, $2; exit}' /home/ttuser/spd/feed/windows.tsv 2>/dev/null || true
 }
 
-# Stage 0: card-free check_modes + export BASE_BH / CAND_512 / CAND_ALL
+# Stage 0: card-free check_modes + export BASE_BH / CAND_512 / CAND_256 / CAND_128
 echo "$(stamp) === $OWNER start host=$(hostname) card=$CARD sha=$(cat "$ROOT/TREE_SHA" 2>/dev/null || echo unknown) ==="
 "$PY" "$ROOT/perf/rfd4/wh_pair_ws/check_modes.py" | tee "$OUT/check_modes.json"
 eval "$("$PY" -c "
@@ -42,12 +47,14 @@ for name in ('t2_pk_in2', 't2_z8_fpu', 't2_pk_all'):
     assert name not in TR.BH_FAST_LEVERS
     assert name not in TR.WH_NORMAL_LEVERS
 base = sorted(TR.BH_NORMAL_LEVERS)
-c512 = sorted(TR.BH_NORMAL_LEVERS | {'t2_pk_in2', 't2_z8_fpu', 't2_retile_batch'})
-call = sorted(TR.BH_NORMAL_LEVERS | {'t2_pk_all', 't2_pk_in2', 't2_z8_fpu', 't2_retile_batch'})
+c512 = sorted(TR.BH_NORMAL_LEVERS | {'t2_pk_in2', 't2_z8_fpu'})
+c256 = sorted(TR.BH_NORMAL_LEVERS | {'t2_pk_all'})
+c128 = sorted(TR.BH_NORMAL_LEVERS | {'t2_pk_all'})
 print(f'BASE_N={len(base)}')
 print('BASE_BH=' + ','.join(base))
 print('CAND_512=' + ','.join(c512))
-print('CAND_ALL=' + ','.join(call))
+print('CAND_256=' + ','.join(c256))
+print('CAND_128=' + ','.join(c128))
 ")"
 echo "$(stamp) [stage0] BASE_N=$BASE_N (opt-in levers verified absent from defaults)"
 
@@ -94,44 +101,54 @@ room() {
   [ $(( END_CUR - $(date +%s) - 90 )) -ge "$1" ]
 }
 
-# Stage 1: Focused Stage 1c micro-screen (with fixed tt-smi AICLK sampling)
+# Stage 1: Focused Stage 1c micro-screen (skips already-done 512x4 and 256x32)
 for sh in 512x4 256x32 128x128; do
   if [ -f "$OUT/s1c_${sh}.done" ]; then
     echo "$(stamp) [skip done] s1c_${sh}"
     continue
   fi
-  if ! room 300; then
+  if ! room 360; then
     echo "$(stamp) [skip window] s1c_${sh}"
     break
   fi
   rm -f "$OUT/s1c_${sh}.jsonl"
   echo "$(stamp) [s1c] $sh start"
-  timeout -s INT -k 30 270 "$PY" "$ROOT/perf/rfd4/bh_t2_v2/screen_s1b.py" \
+  timeout -s INT -k 30 480 "$PY" "$ROOT/perf/rfd4/bh_t2_v2/screen_s1b.py" \
     --focused --shape "$sh" --reps 8 --rounds 3 --out "$OUT/s1c_${sh}.jsonl"
   touch "$OUT/s1c_${sh}.done"
   echo "$(stamp) [s1c] $sh done"
 done
 
-# Dynamically tune CAND_512 / CAND_ALL if s1c shows t2_retile_batch loses
-if [ -f "$OUT/s1c_512x4.jsonl" ]; then
-  eval "$("$PY" - "$OUT/s1c_512x4.jsonl" <<'PY'
+# Dynamically pick CAND_128 from s1c_128x128
+if [ -f "$OUT/s1c_128x128.jsonl" ]; then
+  eval "$("$PY" - "$OUT/s1c_128x128.jsonl" "$BASE_BH" <<'PY'
 import json, sys
 meds = {}
 for ln in open(sys.argv[1]):
     r = json.loads(ln)
     if r.get("kind") == "summary":
-        meds[r["arm"]] = (r["ms_1350"] or r["ms_med"], r["delta_pct_raw"])
-no_rt = meds.get("m4_pk2_lnb1_z8off", (999, 0))[0]
-rt = meds.get("m4_pk2_lnb1_z8off_rt", (999, 0))[0]
-print(f"USE_RT_512={1 if rt <= no_rt * 1.002 else 0}")
+        meds[r["arm"]] = r["ms_1350"] or r["ms_med"]
+arm_map = {
+    "m4_pk1_lnb1": ["t2_pk_all"],
+    "m4_pk2_lnb1": ["t2_pk_all", "t2_pk_in2"],
+    "m4_pk1_lnb1_z8off": ["t2_pk_all", "t2_z8_fpu"],
+    "m4_pk2_lnb1_z8off": ["t2_pk_all", "t2_pk_in2", "t2_z8_fpu"],
+    "cur_z8off": ["t2_z8_fpu"],
+}
+cands = [(meds[a], a, arm_map[a]) for a in arm_map if a in meds]
+if cands:
+    best_ms, best_arm, extra = min(cands)
+    base_ms = meds.get("cur_m2_pk2_gb", 0.0)
+    full = sorted(set(sys.argv[2].split(",")) | set(extra))
+    print(f"PICK_128_ARM={best_arm}")
+    print(f"PICK_128_MS={best_ms:.4f}")
+    print(f"BASE_128_MS={base_ms:.4f}")
+    print("CAND_128=" + ",".join(full))
 PY
 )"
-  if [ "${USE_RT_512:-1}" = "0" ]; then
-    CAND_512="$(echo "$CAND_512" | tr ',' '\n' | grep -vx 't2_retile_batch' | paste -sd,)"
-    CAND_ALL="$(echo "$CAND_ALL" | tr ',' '\n' | grep -vx 't2_retile_batch' | paste -sd,)"
-    echo "$(stamp) [pick] dropped t2_retile_batch based on s1c_512x4"
-  fi
+  echo "$(stamp) [pick] 128x128 winner=${PICK_128_ARM:-default} (${PICK_128_MS:-?} vs base ${BASE_128_MS:-?} ms)"
 fi
+echo "$(stamp) [cfg] CAND_512=t2_pk_in2,t2_z8_fpu | CAND_256=t2_pk_all | CAND_128=${PICK_128_ARM:-t2_pk_all}"
 
 FAIR_BASE=(--weights "$W" --part "$PART" --shared-box --max-foreign-cores 64 --quiet-timeout 0)
 run_fair() {
@@ -156,39 +173,41 @@ run_fair() {
   touch "$OUT/$label.done"
 }
 
-# Stage 2: 3-pair alternating D-rfn-252 ABBA on 512 b4
+C256=(--spec "$INP/pdl1-256.yaml" --batch 32 --lane-width 16 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
 C512=(--spec "$INP/pdl1-512.yaml" --batch 4 --lane-width 4 --batches 1 --max-attempts 2 --seed 1010 --heads-on-card)
+C128=(--spec "$INP/pdl1-128.yaml" --batch 128 --lane-width 64 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
+
+# Stage 2: First 2 pairs on all three shapes (guarantees clean 2v2 across all G2 shapes)
+run_fair abba256_a1 220 base "$BASE_BH"  "${C256[@]}"
+run_fair abba256_b1 220 cand "$CAND_256" "${C256[@]}"
+run_fair abba256_b2 220 cand "$CAND_256" "${C256[@]}"
+run_fair abba256_a2 220 base "$BASE_BH"  "${C256[@]}"
+
 run_fair abba512_a1 180 base "$BASE_BH"  "${C512[@]}"
 run_fair abba512_b1 180 cand "$CAND_512" "${C512[@]}"
 run_fair abba512_b2 180 cand "$CAND_512" "${C512[@]}"
 run_fair abba512_a2 180 base "$BASE_BH"  "${C512[@]}"
+
+run_fair abba128_a1 240 base "$BASE_BH"  "${C128[@]}"
+run_fair abba128_b1 240 cand "$CAND_128" "${C128[@]}"
+run_fair abba128_b2 240 cand "$CAND_128" "${C128[@]}"
+run_fair abba128_a2 240 base "$BASE_BH"  "${C128[@]}"
+
+# Stage 3: 3rd pair on 256 b32 and 512 b4
+run_fair abba256_a3 220 base "$BASE_BH"  "${C256[@]}"
+run_fair abba256_b3 220 cand "$CAND_256" "${C256[@]}"
+
 run_fair abba512_a3 180 base "$BASE_BH"  "${C512[@]}"
 run_fair abba512_b3 180 cand "$CAND_512" "${C512[@]}"
 
-# Stage 3: 3-pair alternating D-rfn-252 ABBA on 256 b32 (tests t2_pk_all + pk_in2 + z8_fpu + rt)
-C256=(--spec "$INP/pdl1-256.yaml" --batch 32 --lane-width 16 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
-run_fair abba256_a1 220 base "$BASE_BH"  "${C256[@]}"
-run_fair abba256_b1 220 cand "$CAND_ALL" "${C256[@]}"
-run_fair abba256_b2 220 cand "$CAND_ALL" "${C256[@]}"
-run_fair abba256_a2 220 base "$BASE_BH"  "${C256[@]}"
-run_fair abba256_a3 220 base "$BASE_BH"  "${C256[@]}"
-run_fair abba256_b3 220 cand "$CAND_ALL" "${C256[@]}"
-
-# Stage 4: 2-pair alternating D-rfn-252 ABBA on 128 b128
-C128=(--spec "$INP/pdl1-128.yaml" --batch 128 --lane-width 64 --batches 1 --max-attempts 2 --seed 1000 --heads-on-card)
-run_fair abba128_a1 240 base "$BASE_BH"  "${C128[@]}"
-run_fair abba128_b1 240 cand "$CAND_ALL" "${C128[@]}"
-run_fair abba128_b2 240 cand "$CAND_ALL" "${C128[@]}"
-run_fair abba128_a2 240 base "$BASE_BH"  "${C128[@]}"
-
-# Stage 5: Official grade128 n=64/arm (directly exercises t2_z8_fpu on 128 b16 plain T2)
+# Stage 4: Official grade128 n=64/arm (directly exercises t2_z8_fpu on 128 b16 plain T2)
 CG128=(--spec "$INP/pdl1-128.yaml" --batch 16 --lane-width 16 --batches 1 --max-attempts 2 --heads-on-card)
 for s in 1000 1010 1100 1110; do
   run_fair "grade128/a-$s" 140 base "$BASE_BH"  "${CG128[@]}" --seed "$s"
-  run_fair "grade128/b-$s" 140 cand "$CAND_ALL" "${CG128[@]}" --seed "$s"
+  run_fair "grade128/b-$s" 140 cand "$CAND_512" "${CG128[@]}" --seed "$s"
 done
 
-# Stage 6: CIF finiteness + ABBA summary
+# Stage 5: CIF finiteness + ABBA summary
 "$PY" - "$OUT" <<'PY' | tee "$OUT/summary.txt"
 import json, math, statistics, sys
 from pathlib import Path
@@ -202,8 +221,8 @@ def read_warm(p):
     return [r for r in (json.loads(ln) for ln in open(f)) if r.get("kind") == "warm" and r.get("phase") == "measure"]
 
 for sh, prefix, legs in (
-    ("512 b4",   "abba512", ("a1", "b1", "b2", "a2", "a3", "b3")),
     ("256 b32",  "abba256", ("a1", "b1", "b2", "a2", "a3", "b3")),
+    ("512 b4",   "abba512", ("a1", "b1", "b2", "a2", "a3", "b3")),
     ("128 b128", "abba128", ("a1", "b1", "b2", "a2")),
 ):
     a = [r for x in legs if x.startswith("a") for r in read_warm(f"{prefix}_{x}")]

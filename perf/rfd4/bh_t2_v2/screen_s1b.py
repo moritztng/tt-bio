@@ -111,12 +111,11 @@ def build_arms(n):
             ("cur_m2_pk2_gb", BASE_M2_GB, False),
             ("cur_z8off", w(BASE_M2_GB, T2_Z8_FP32=0), False),
             ("m4_pk1_lnb1", M4_PK1_LNB1, True),
+            ("m4_pk2_lnb1", M4_PK2_LNB1, True),
             ("m4_pk1_lnb0", M4_PK1_LNB0, True),
             ("m4_pk1_lnb1_z8off", w(M4_PK1_LNB1, T2_Z8_FP32=0), True),
             ("m4_pk1_lnb0_z8off", w(M4_PK1_LNB0, T2_Z8_FP32=0), True),
-            ("m4_pk2_lnb1_rt", w(M4_PK2_LNB1, T2_RETILE_BATCH=1), True),
             ("m4_pk2_lnb1_z8off", w(M4_PK2_LNB1, T2_Z8_FP32=0), True),
-            ("m4_pk2_lnb1_z8off_rt", w(M4_PK2_LNB1, T2_Z8_FP32=0, T2_RETILE_BATCH=1), True),
         ]
     if n > 256:
         cur = [("cur_m4_pk1_lnb1", M4_PK1_LNB1, True)]
@@ -160,13 +159,15 @@ def bench_shape(n, B):
     gamh = (1.1 + 0.35 * torch.randn(1, K, generator=gen)).clamp(0.31, 2.14).to(torch.bfloat16)
     beth = torch.zeros(1, K, dtype=torch.bfloat16)
 
-    x64 = x.to(torch.float64)
+    # Keep fp64 reference check fast and low-RAM on large batches (e.g. 128x128 = 805M elems)
+    pb = min(B, 4)
+    x64 = x[:pb].to(torch.float64)
     mu64 = x64.mean(dim=-1, keepdim=True)
     var64 = ((x64 - mu64) ** 2).mean(dim=-1, keepdim=True)
     xn64 = (x64 - mu64) * torch.rsqrt(var64 + 1e-5) * gamh.to(torch.float64)
-    ref64 = zh.to(torch.float64) + (xn64 @ wh.to(torch.float64)) * torch.sigmoid(gh.to(torch.float64))
+    ref64 = zh[:pb].to(torch.float64) + (xn64 @ wh.to(torch.float64)) * torch.sigmoid(gh[:pb].to(torch.float64))
     ref_rms = float(ref64.pow(2).mean().sqrt())
-    upd_ref = ref64 - zh.to(torch.float64)
+    upd_ref = ref64 - zh[:pb].to(torch.float64)
     upd_rms_ref = float(upd_ref.pow(2).mean().sqrt())
 
     xcm = up(x.permute(0, 3, 1, 2), ttnn.bfloat8_b)
@@ -207,12 +208,13 @@ def bench_shape(n, B):
             z = up(zh, ttnn.bfloat8_b)
             out = run_once(cfg, no_gb, z)
             ttnn.synchronize_device(dev)
-            got = ttnn.to_torch(out).to(torch.float64)
+            got_full = ttnn.to_torch(out)
+            finite = bool(torch.isfinite(got_full).all())
+            got = got_full[:pb].to(torch.float64)
             err = got - ref64
             rel_rms = float(err.pow(2).mean().sqrt() / ref_rms)
-            upd_rel_rms = float(((got - zh.to(torch.float64)) - upd_ref).pow(2).mean().sqrt() / upd_rms_ref)
+            upd_rel_rms = float(((got - zh[:pb].to(torch.float64)) - upd_ref).pow(2).mean().sqrt() / upd_rms_ref)
             mean_bias = float(err.mean())
-            finite = bool(torch.isfinite(got).all())
             if base_out is None:
                 base_out = got
             if name == "m4_pk1_lnb1" or (name == "cur_m4_pk1_lnb1"):
