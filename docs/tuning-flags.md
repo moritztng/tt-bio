@@ -1399,8 +1399,9 @@ digest `0588c71ed565`, and 512 b16 l2 runs at 0.07639 designs/s (207.896 s, AICL
 and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `TRAIN_DROPS`, so R4T training is
 unchanged.
 
-Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
-`TT_BIO_LEVERS=+trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
+Default on for RFD4 on Blackhole (normal and `--fast`, `BH_BRES_DRAM_LEVERS` in `BH_NORMAL_LEVERS` / `BH_FAST_LEVERS`,
+`61 -> 62` levers; in `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `WH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`):
+`trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
 `compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` (`tri_out`: `b_split_cols=6, tail_split=2,
 a_depth=2, b_pace=16, b_ovlp, b0_ovlp, m2n2`; `tri_in`: `b_split_cols=8, tail_split=3, a_depth=16, a_bulk, ta_rows=8,
 out_depth=4, out_batch, b_pace=32, a_pace=64, b_ovlp, m2n2, a_first, defer_bwait`). It splits `b` columns across NOC 0
@@ -1410,8 +1411,11 @@ and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and
 351.23 GB/s, AICLK 1218 MHz), both bit-equal (`max_abs=0.0`). In a 3-pair alternating single-chip ABBA at `512 b4`
 (`qb2:0`, AICLK 1225-1250 MHz median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (12.4027 to
 12.0262 median; +2.06% raw mean, +3.04% raw median; @1350: 11.3745 to 11.0447 mean, +2.90%, 1.0299x; 11.3336 to
-11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Wormhole, default lever sets,
-and R4T training are unchanged.
+11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Default promotion verified on
+`qb2:2`: `352 b4` normal vs `--fast` bit-identical (`62c24ae45bb4`, AICLK 1231/1237 MHz), `512 b4` default ON vs
+`-trimul_bres_bh_dram` OFF bit-identical across compile `b1` (`e3c1474a3c1f`), compile `b4` (`899085c41e82`), and warm
+(`4209babfff4c`, 50.836 to 50.397 s, AICLK 1218/1206 MHz), and `358/358` generated CIFs finite (`520,011` atoms).
+Disable with `TT_BIO_LEVERS=-trimul_bres_bh_dram`. Wormhole, shared default lever sets, and R4T training are unchanged.
 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`, `61 -> 62` levers; in
 `UNGRADED_LEVERS` and `TRAIN_DROPS`, off `BH_*`, `NORMAL_LEVERS`, and `FAST_LEVERS`): `trimul_bres_wh_dram` reuses
