@@ -249,7 +249,7 @@ def of3_edm_post(ru, xn, xnm, m, meta, xl_out, B: int, NP: int, *, alg_upd: bool
                 _cb(0, crs, bf16, 2048, mt_tr * 2048),
                 _cb(1, crs, f32, 4096, mt_tr * 4096),
                 _cb(2, crs, f32, 4096, mt_tr * 4096),
-                _cb(3, crs, f32, 4096, 128 if alg else mt_tr * 4096),
+                _cb(3, crs, f32, 4096, 4096 if alg else mt_tr * 4096),
                 _cb(4, crs, f32, 4096, 4096),
                 _cb(5, crs, f32, 4096, 4096),
                 _cb(6, crs, f32, 4096, 4096),

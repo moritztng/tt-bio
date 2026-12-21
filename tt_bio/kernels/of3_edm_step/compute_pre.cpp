@@ -100,7 +100,7 @@ void kernel_main() {
         cb_reserve_back(cb_xn, 1);
         cb_reserve_back(cb_xnm, 1);
         cb_reserve_back(cb_rl, 1);
-        mm_init_short(cb_xc, cb_rt);
+        mm_init(cb_xc, cb_rt, cb_xn);
         tile_regs_acquire();
         matmul_tiles(cb_xc, cb_rt, 0, 0, 0);
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_tr);
@@ -109,10 +109,10 @@ void kernel_main() {
         binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_m, i, 0);
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_nz);
         binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_nz, i, 0);
-        copy_dest_values(1, 0);
+        copy_dest_values(0, 1);
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_m);
         binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_m, i, 1);
-        copy_dest_values(2, 1);
+        copy_dest_values(1, 2);
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_invs);
         binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_invs, 0, 2);
         tile_regs_commit();
