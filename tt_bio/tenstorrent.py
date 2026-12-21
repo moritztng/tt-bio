@@ -23,6 +23,7 @@ from . import triatt_qkv as _triatt_qkv
 from . import triatt_ln as _triatt_ln
 from . import pair_ln as _pair_ln
 from . import pair_trans_pb as _pair_trans_pb
+from . import single_track_fuse as _single_track_fuse
 from . import pwa_heads as _pwa_heads
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
@@ -1207,7 +1208,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
            "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
@@ -1258,7 +1259,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
                              "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2",
-                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
+                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse",
                              "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
@@ -15385,6 +15386,27 @@ class AttentionPairBias(Module):
                 )
         return self._cat_w["ptpb"]
 
+    def _st_weights(self, w8: bool):
+        ck = "st_b8" if w8 else "st_bf16"
+        if ck not in self._cat_w:
+            if (self.atom_level or getattr(self, "_lp", None) is not None or getattr(self, "kq_norm", False) or getattr(self, "recentre", False)
+                    or self.dtype != ttnn.bfloat16 or CAPTURING[0]
+                    or tuple(int(d) for d in self.qkv_weight.shape) != (384, 1536)
+                    or int(self.qkv_bias.shape[-1]) != 1536):
+                return None
+            cat = self._cat_weights()
+            if cat is None or tuple(int(d) for d in cat[0].shape) != (384, 512) or tuple(int(d) for d in cat[1].shape) != (512, 384):
+                return None
+            g_w, o_w = cat
+            dt = ttnn.bfloat8_b if w8 else ttnn.bfloat16
+            def _cast(t):
+                return t if t.dtype == dt else ttnn.typecast(t, dt)
+            self._cat_w[ck] = (_cast(self.qkv_weight), _cast(self.qkv_bias), _cast(g_w), _cast(o_w))
+        return self._cat_w[ck]
+
+    def _st_qkvf_ckc(self):
+        return self.compute_kernel_config
+
     def _cat_weights(self):
         """`(g_weight, o_weight)` on the padded head lanes for the `apb_cat` lever, None when it does not
         apply. Re-laned once from the device copies the gate and output projection read (`enable_lowp`'s when
@@ -17091,6 +17113,25 @@ class Transition(Module):
     def fc3_weight(self):
         return self._fc_weights()[2]
 
+    def _st_weights(self, w8: bool):
+        ck = "st_b8" if w8 else "st_bf16"
+        if ck not in self._ws_cache:
+            if (self.dtype or _dtype()) != ttnn.bfloat16 or CAPTURING[0]:
+                return None
+            w1 = self.weights.get("fc1.weight")
+            w2 = self.weights.get("fc2.weight")
+            w3 = self.weights.get("fc3.weight")
+            if w1 is None or w2 is None or w3 is None:
+                return None
+            if tuple(int(d) for d in w1.shape) != (1536, 384) or tuple(int(d) for d in w2.shape) != (1536, 384) or tuple(int(d) for d in w3.shape) != (384, 1536):
+                return None
+            dt = ttnn.bfloat8_b if w8 else ttnn.bfloat16
+            w12_h = _single_track_fuse.interleave_w12_384(w1.t().float(), w2.t().float())
+            w12_d = ttnn.from_torch(w12_h, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)
+            w3_d = ttnn.from_torch(w3.t().float(), dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self._ws_cache[ck] = (w12_d, w3_d)
+        return self._ws_cache[ck]
+
     def _fc12_weight(self):
         """fc1|fc2 interleaved for the fc12g kernel, built on first use; None unless `swiglu_fc12g` is on (and
         silu_f32, whose PACK-thread silu the kernel runs)."""
@@ -17978,7 +18019,7 @@ class PairformerLayer(Module):
                     and lever("pair_trans_pb") and not is_wormhole()):
                 pb_w = self.attention_pair_bias._ptpb_folded()
                 if pb_w is not None:
-                    pb_l1 = (lever("apb_qkvf_bf16")
+                    pb_l1 = ((lever("apb_qkvf_bf16") or lever("single_track_fuse"))
                              and _l1_fits(_padded_bytes((1, self.attention_pair_bias.n_heads,
                                                          int(z.shape[1]), int(z.shape[2])), 2),
                                           1.5, _DIT_L1_RESERVE))
@@ -18026,6 +18067,53 @@ class PairformerLayer(Module):
             # block, so this block's part of it is the pair bias its attention would add.
             self.s_on_host.append(self.attention_pair_bias.compute_bias(_z_compute(z, wide)))
             return s, z
+        if (self.transform_s and not self.s_fp32 and not ops.taping() and not is_wormhole()
+                and lever("single_track_fuse") and trans_mask_s is None
+                and extra_attn_bias is None and attn_mask_start is None
+                and z_pb is not None and s.dtype == ttnn.bfloat16
+                and s.layout == ttnn.TILE_LAYOUT and tuple(int(d) for d in s.shape) == (1, 512, 384)
+                and getattr(self.attention_pair_bias, "_lp", None) is None and not getattr(self.attention_pair_bias, "kq_norm", False)
+                and not getattr(self.attention_pair_bias, "recentre", False)):
+            _st_w8 = env_flag("TT_BIO_ST_W8", True)
+            _st_h2 = env_flag("TT_BIO_ST_H2", True)
+            _apb_sw = self.attention_pair_bias._st_weights(_st_w8)
+            _tr_sw = self.transition_s._st_weights(_st_w8)
+            if _apb_sw is not None and _tr_sw is not None:
+                _ckey = ("st_ckc", _st_h2)
+                _st_ckc = self.__dict__.get(_ckey)
+                if _st_ckc is None:
+                    _st_ckc = ttnn.init_device_compute_kernel_config(
+                        s.device().arch(),
+                        math_fidelity=ttnn.MathFidelity.HiFi2 if _st_h2 else ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
+                    self.__dict__[_ckey] = _st_ckc
+                _wq, _bq, _wg, _wo = _apb_sw
+                _w12, _w3 = _tr_sw
+                _qg = _single_track_fuse.apb_single_qkvg_384(
+                    s, self.pre_norm_s_weight, self.pre_norm_s_bias, _wq, _bq, _wg, _st_ckc)
+                if _qg is not None:
+                    _qkv, _g = _qg
+                    _o_res = self.attention_pair_bias._qkvf(
+                        _qkv, z_pb, 512, True, None, apb_bf16=True)
+                    if _o_res is not None:
+                        ttnn.deallocate(z_pb)
+                        _o, _ = _o_res
+                        _s1 = _single_track_fuse.apb_single_gres_384(_o, _g, _wo, s, _st_ckc)
+                        ttnn.deallocate(_o)
+                        ttnn.deallocate(_g)
+                        if _s1 is not None:
+                            _layer_tap("s_apb", _s1)
+                            _s2 = _single_track_fuse.trans_single_swiglu_384(
+                                _s1, self.transition_s.norm_weight, self.transition_s.norm_bias,
+                                _w12, _w3, _s1, _st_ckc)
+                            if _s2 is not None:
+                                ttnn.deallocate(_s1)
+                                _layer_tap("s_transition", _s2)
+                                return _s2, z
+                            return _s1, z
+                        raise AssertionError("single_track_fuse: gres declined after qkvg")
+                    ttnn.deallocate(_qkv)
+                    ttnn.deallocate(_g)
         if self.transform_s:
             # An fp32 single track keeps its per-token part only through an fp32 norm: `ttnn.layer_norm` on
             # the bf16 copy loses it the same way the Transition's norm did (`fp32_layer_norm`).
