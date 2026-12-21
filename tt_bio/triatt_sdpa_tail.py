@@ -54,6 +54,7 @@ MASK_ALL = False
 # Bit-exact Blackhole switches for sdpa_tail (0/False reverts to legacy sdpa_standard / unsplit writer)
 ALIGN1_PLAIN = True
 PACK_ODD_EDGE = True
+PACK_H16_EXTRA = False  # opt-in: add 7th 8x2 group in rows 8..9 on 12x10 BH for H=16 (96->112 cores)
 QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
@@ -106,7 +107,7 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     In every rectangle, ring_pos -> (ring_pos - 1) % (H // 2) is a 1-hop -Y (or -X) step on
     NOC_1 with zero inter-cluster sharing along the ring axis.
     """
-    ckey = (grid, H, bool(PACK_ODD_EDGE))
+    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA))
     cached = _CORE_GROUPS_CACHE.get(ckey)
     if cached is not None:
         return cached
@@ -119,7 +120,10 @@ def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[in
     gx, gy = grid
     if H == 16:
         if gx >= 12 and gy >= 8:
-            return [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(6)]
+            groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(6)]
+            if PACK_H16_EXTRA and gy >= 10:
+                groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
+            return groups
         if gx < 10 or gy < 10:
             return []
         groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(5)]
