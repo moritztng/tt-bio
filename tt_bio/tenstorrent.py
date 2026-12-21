@@ -9719,7 +9719,14 @@ def capture_trace(dev, run):
             ttnn.release_trace(dev, tid)
         raise
     CAPTURING[0] -= 1
-    ttnn.end_trace_capture(dev, tid, cq_id=0)
+    try:
+        ttnn.end_trace_capture(dev, tid, cq_id=0)
+    except BaseException:
+        try:
+            ttnn.release_trace(dev, tid)
+        except Exception:
+            pass
+        raise
     return tid, out
 
 
@@ -9973,7 +9980,7 @@ def _assert_local_dispatch(dev, timeout_s=None):
 #: Wormhole bank (1073741792 B), the allocator's bank size underflows to 2**64 - 32 and the
 #: chip's first dispatch never completes. So a caller names its capture and never passes bytes.
 TRACE_REGIONS = {
-    "diffusion": {"wormhole_b0": 16 << 20, "blackhole": 27 << 20},    # boltz2 / boltzgen DiT step
+    "diffusion": {"wormhole_b0": 16 << 20, "blackhole": 64 << 20},    # boltz2 / boltzgen DiT + PF trace
     "protenix": {"wormhole_b0": 20 << 20, "blackhole": 36 << 20},     # protenix-v1/v2, opendde step
     "openfold3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},    # openfold3 / openbind step
     "rf3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},          # rf3 denoiser step, ~1,600 ops like of3's
@@ -26136,6 +26143,8 @@ class TrunkModule(TorchWrapper):
         warm[key] = warm.get(key, 0) + 1
         if warm[key] < 2:
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        if traces:
+            self._release_pf_traces(dev)
         try:
             scratch = self.__dict__.get("_pf_trace_scratch")
             if scratch is None or scratch.dev is not dev:
