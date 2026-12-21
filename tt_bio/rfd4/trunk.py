@@ -557,7 +557,69 @@ def _tok_out_mm_gres(x, w, bias, ckc, residual, res_dtype, low_dtype, packed_g):
     dual = residual.dtype == ttnn.float32 and low_dtype == ttnn.bfloat16
     if not dual and low_dtype is not None and low_dtype != residual.dtype:
         return None
-    plan = _tok_min_mm_plan(x, w, ckc)
+    plan = None
+    g_sz = x.device().compute_with_storage_grid_size()
+    gx, gy = int(g_sz.x), int(g_sz.y)
+    mmgr_opt = lever("tok_mmgres_bh_opt") and gx * gy > 80 and not dual and residual.dtype == ttnn.bfloat16
+    x_b8 = x.dtype == ttnn.bfloat8_b
+    if (mmgr_opt or (x_b8 and lever("tok_mmgate_lofi_b8") and gx * gy > 80 and not dual and residual.dtype == ttnn.bfloat16)):
+        if (x.layout == ttnn.TILE_LAYOUT and w.layout == ttnn.TILE_LAYOUT
+                and not x.is_sharded() and not w.is_sharded() and len(w.shape) == 2
+                and x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+                and w.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)):
+            x_ps = [int(d) for d in x.padded_shape]
+            w_ps = [int(d) for d in w.padded_shape]
+            if [int(d) for d in x.shape] == x_ps and [int(d) for d in w.shape] == w_ps:
+                mt, kt, nt = math.prod(x_ps[:-1]) // 32, x_ps[-1] // 32, w_ps[-1] // 32
+                if mmgr_opt:
+                    keepacc = env_flag("TT_BIO_TOK_MMGRES_KEEPACC", False)
+                    if (kt, nt) == (96, 24):
+                        if mt >= 512:
+                            cfg = (12, 16, 3, 4, 1) if keepacc else ((12, 32, 3, 2, 3) if x_b8 else (12, 16, 3, 2, 3))
+                        elif mt >= 256:
+                            cfg = (12, 16, 3, 4, 1) if keepacc else (12, 16, 3, 2, 3)
+                        else:
+                            cfg = None
+                        if cfg is not None:
+                            ckc = type(ckc)(
+                                math_fidelity=ttnn.MathFidelity.HiFi2 if keepacc else ttnn.MathFidelity.LoFi,
+                                math_approx_mode=ckc.math_approx_mode,
+                                fp32_dest_acc_en=keepacc,
+                                packer_l1_acc=ckc.packer_l1_acc,
+                            )
+                            plan = (cfg, (gx, gy), ckc)
+                    elif (kt, nt) == (24, 24):
+                        if mt >= 512:
+                            cfg = (16, 12, 3, 2, 3) if x_b8 else (16, 8, 3, 4, 1)
+                            fid = ttnn.MathFidelity.LoFi
+                            f32d = False if x_b8 else True
+                        elif mt >= 256:
+                            cfg = (8, 4, 4, 2, 2) if x_b8 else (8, 4, 4, 2, 4)
+                            fid = ttnn.MathFidelity.HiFi2 if x_b8 else ttnn.MathFidelity.LoFi
+                            f32d = True if x_b8 else False
+                        else:
+                            cfg = None
+                        if cfg is not None:
+                            ckc = type(ckc)(
+                                math_fidelity=fid,
+                                math_approx_mode=ckc.math_approx_mode,
+                                fp32_dest_acc_en=f32d,
+                                packer_l1_acc=ckc.packer_l1_acc,
+                            )
+                            plan = (cfg, (gx, gy), ckc)
+                elif x_b8 and mt >= 8:
+                    # Accept bfloat8_b input from tok_mmgate_lofi_b8 using WH block table fallback.
+                    spec = _TOK_MIN_MM_WH.get((kt, nt))
+                    if spec is not None:
+                        mb, kb, nb, sh, sw, _ = spec
+                        if mt < mb:
+                            mb = 4 if mt >= 4 else 2
+                        cap = 4 if getattr(ckc, "fp32_dest_acc_en", True) else 8
+                        if sh * sw > cap or mb % sh or nb % sw:
+                            sh, sw = _dest_subblock(mb, nb, cap)
+                        plan = ((mb, kb, nb, sh, sw), (gx, gy), ckc)
+    if plan is None:
+        plan = _tok_min_mm_plan(x, w, ckc)
     if plan is None:
         return None
     cfg, grid, ckc = plan
@@ -687,9 +749,15 @@ class AdaptiveNorm(_TokLinMixin, Module):
         if packed_gb is not None:
             from .. import rms_adaln as _RA
             all_ad_g, all_ad_b, row_base, row_stride, col_off = packed_gb
+            out_dt = None
+            if (lever("tok_adaln_b8") and mask is None and not ops.taping()
+                    and ((post_rms and lever("tok_qkvg_bh_opt")) or (not post_rms and lever("tok_mmgate_lofi_b8")))):
+                _gs = x.device().compute_with_storage_grid_size()
+                if int(_gs.x) * int(_gs.y) > 80:
+                    out_dt = ttnn.bfloat8_b
             out = _RA.rms_adaln_bcast_sep(
                 x, all_ad_g, all_ad_b, EPS, row_base=row_base, row_stride=row_stride, col_off=col_off,
-                pre_sigmoid=True, post_rms=post_rms,
+                pre_sigmoid=True, post_rms=post_rms, out_dtype=out_dt,
             )
             if out is not None:
                 return _mul_mask(out, mask)
@@ -1117,11 +1185,51 @@ class PairBiasAttention(_TokLinMixin, Module):
         ad = self.dtype if untaped_bf16 else self.attn_dtype
         # ttnn.linear(bf16, fp32, dtype=fp32) is bit-exact (0.00e+00) vs casting input to fp32 first
         # and avoids 2x input DRAM traffic plus forward/backward typecasts.
-        aq = a if (untaped_bf16 or (a.dtype == ttnn.bfloat16 and ad == ttnn.float32)) else _as(a, ad)
+        keep_b8_aq = a.dtype == ttnn.bfloat8_b and ad == ttnn.bfloat16 and lever("tok_qkvg_bh_opt") and not ops.taping()
+        aq = a if (untaped_bf16 or keep_b8_aq or (a.dtype == ttnn.bfloat16 and ad == ttnn.float32)) else _as(a, ad)
         fuse_g = GATE_FUSE_TAPED and ops.taping()
         qkvg_stride = 0
         if self.qkvg_w is not None:
-            qkvg = self._lin(aq, self.qkvg_w, bias=self.qkvg_b, dtype=ad, compute_kernel_config=cq)
+            qkvg = None
+            if (lever("tok_qkvg_bh_opt") and not ops.taping() and ad == ttnn.bfloat16
+                    and self.qkvg_w.dtype == ttnn.bfloat8_b and self.qkvg_b is not None
+                    and aq.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and aq.layout == ttnn.TILE_LAYOUT):
+                _gs = aq.device().compute_with_storage_grid_size()
+                _gx, _gy = int(_gs.x), int(_gs.y)
+                if _gx * _gy > 80:
+                    _ps = [int(d) for d in aq.padded_shape]
+                    _wps = [int(d) for d in self.qkvg_w.padded_shape]
+                    if [int(d) for d in aq.shape] == _ps and [int(d) for d in self.qkvg_w.shape] == _wps:
+                        _mt, _kt, _nt = math.prod(_ps[:-1]) // 32, _wps[0] // 32, _wps[1] // 32
+                        if (_kt, _nt) == (24, 96) and _mt >= 256:
+                            _bf16_out = env_flag("TT_BIO_TOK_QKVG_BF16_OUT", False)
+                            if _mt >= 512:
+                                _spec = ((12, 4, 10, 4, 2) if _bf16_out
+                                         else ((24, 4, 10, 4, 2) if aq.dtype == ttnn.bfloat8_b else (16, 4, 10, 4, 2)))
+                            else:
+                                _spec = (12, 6, 10, 4, 2)
+                            _key = (*_spec, _gx, _gy)
+                            _cfg = _TOK_MIN_MM_CFG_CACHE.get(_key)
+                            if _cfg is None:
+                                _cfg = _TOK_MIN_MM_CFG_CACHE[_key] = ttnn.MinimalMatmulConfig(
+                                    M_block_size=_spec[0], K_block_size=_spec[1], N_block_size=_spec[2],
+                                    subblock_h=_spec[3], subblock_w=_spec[4],
+                                    compute_with_storage_grid_size=ttnn.CoreCoord(_gx, _gy),
+                                )
+                            _qckc = type(cq)(
+                                math_fidelity=ttnn.MathFidelity.LoFi,
+                                math_approx_mode=cq.math_approx_mode,
+                                fp32_dest_acc_en=False,
+                                packer_l1_acc=cq.packer_l1_acc,
+                            )
+                            _qdt = ttnn.bfloat16 if _bf16_out else ttnn.bfloat8_b
+                            qkvg = ttnn.experimental.minimal_matmul(
+                                aq, self.qkvg_w, bias_tensor=self.qkvg_b, dtype=_qdt,
+                                compute_kernel_config=_qckc, config=_cfg,
+                            )
+                            TOK_MIN_MM_STATS[0] += 1
+            if qkvg is None:
+                qkvg = self._lin(aq, self.qkvg_w, bias=self.qkvg_b, dtype=ad, compute_kernel_config=cq)
             if aq is not a:
                 ttnn.deallocate(aq)
             ttnn.deallocate(a)
@@ -2063,15 +2171,21 @@ WH_TOKBLOCK_LEVERS = frozenset({"tok_out_mm_gres", "tok_adaln_node_norm", "tok_f
 #: p=0.967, CA RMSD median 5.13 A against a 28.38 A seed floor, 32/32 under; state/rfn/WH-TRANSITION.md). `pair_block_fast`
 #: (HiFi2 bf16, -1.116 s at b4, n=32 PASS) remains opt-in. Blackhole is graded separately.
 #: `WH_T1_LEVERS` is the T1 stack above (-0.362 s a design at 336 b4, n=32 grade PASS, state/rfn/WH-T1.md).
-#: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`;
-#: `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all three are scoped to `bfloat8_b` residual `z`
-#: on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms under
-#: `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`) and +0.3321 ms under `t2_retile_batch`+`t2_sbw4` (`bf16_guard_check`).
-WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4"})
+#: `WH_T2_LEVERS` promotes the n=32-graded Wormhole `trimul_t2pk` stack (`t2_ln_nogb`, `t2_retile_batch`, `t2_sbw4`,
+#: `t2_sig_lut2`; `t2_lofi` stays opt-in because it loses to HiFi4). On Wormhole, all four are scoped to `bfloat8_b`
+#: residual `z` on RFD4's `(kt, nt) == (8, 12)` (`trimul_tail._t2_wh_z8_lever`) because `bf16 z` regressed +0.5688 ms
+#: under `t2_ln_nogb` (screen v2, `state/rfn/WH-T2.md`), +0.3321 ms under `t2_retile_batch`+`t2_sbw4`
+#: (`bf16_guard_check`), and +0.9409 ms under `t2_sig_lut2` (`state/rfn/WH-T2-V2.md`). `t2_sig_lut2` is also scoped
+#: to `retile is not None` (`t2pk` only) because non-`t2pk` `512 b1` regressed +1.2795 s/d (+4.00%).
+WH_T2_LEVERS = frozenset({"t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2"})
+#: Wormhole T1OR promotion (rfn-wh-t1-or-v2-promote, D-rfn-357, state/rfn/WH-T1-OR-V2.md): `trimul_t1_or` with
+#: `T1_OR_WH_V2=True` (`r1_pj1_ov1_pd0_zo1`) cuts `336 b4` alternating ABBA `12.0239 -> 11.7613 s/d` (-0.2626 s/d,
+#: 1.0223x, AICLK 1000 MHz), n=32 binder grade PASS whole + chain B. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS`.
+WH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
                                      "mask_at_mix_z8", "rfd4_pair_init", "trimul_bres_wh_dram"}
-                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS)
+                    | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 
@@ -2088,9 +2202,10 @@ TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
                          "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
-                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1",
+                         "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_sig_lut2",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
-                         "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate"})
+                         "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
+                         "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8"})
 
 
 def mode_levers(training: bool = False) -> frozenset:

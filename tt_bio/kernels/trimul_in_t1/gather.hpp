@@ -44,9 +44,6 @@
 #ifndef T1_GATH_WR
 #define T1_GATH_WR 0
 #endif
-#ifndef T1_GATH_CPU
-#define T1_GATH_CPU 0   // 0=NOC, 1=CPU c-outer, 2=CPU il-outer, 3=hybrid (NOC c=0..15 + CPU c=16..31)
-#endif
 
 // T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
 // and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
@@ -145,7 +142,7 @@ struct Gather {
             constexpr uint32_t SN = (B8 && IL == 8 && WPAIR > 0) ? (SLOTS * 8) : (NB == 32 ? 32 : 2 * NB);
             cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
-#if !defined(T1_DIRECT_L1) && (T1_GATH_CPU == 0 || T1_GATH_CPU == 3) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
+#if !defined(T1_DIRECT_L1) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
             const uint64_t local_stage = get_noc_addr(stage0);
             ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, B8 ? RB8 : RB);
             ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
@@ -165,7 +162,7 @@ struct Gather {
     }
 
     void fini() {
-#if !defined(T1_DIRECT_L1) && (T1_GATH_CPU == 0 || T1_GATH_CPU == 3) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
+#if !defined(T1_DIRECT_L1) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
         if (stage0) {
             ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
             ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
@@ -308,72 +305,6 @@ struct Gather {
             }
             T1P_T(tg);
             const uint32_t mslot = stage0 + slot * 32 * (2 * FB8);
-#if T1_GATH_CPU == 1 || T1_GATH_CPU == 2
-            if constexpr (!(SKIP & 32)) {
-                auto copy4_lr = [](uint32_t sl, uint32_t sr, uint32_t dl, uint32_t dr) {
-                    const volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sl);
-                    const volatile tt_l1_ptr uint32_t* pr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sr);
-                    volatile tt_l1_ptr uint32_t* odl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dl);
-                    volatile tt_l1_ptr uint32_t* odr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dr);
-                    const uint32_t l0 = pl[0], l1 = pl[1], l2 = pl[2], l3 = pl[3];
-                    const uint32_t r0w = pr[0], r1w = pr[1], r2w = pr[2], r3w = pr[3];
-                    odl[0] = l0; odl[1] = l1; odl[2] = l2; odl[3] = l3;
-                    odr[0] = r0w; odr[1] = r1w; odr[2] = r2w; odr[3] = r3w;
-                };
-                if constexpr (T1_GATH_CPU == 1) {
-                    for (uint32_t c = 0; c < 32; ++c) {
-                        const uint32_t st = mslot + c * (2 * FB8);
-                        uint32_t s0 = src + EB + (c >> 4) * 2 * FB8 + (c & 15) * RB8;
-                        uint32_t d0 = st + hl * 8 * RB8;
-                        if (has_z_gath) {
-                            for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
-                                const uint32_t mr = face_row(mk0, r0 + il);
-                                copy4_lr((zl >> il & 1u) ? mr : s0, (zr >> il & 1u) ? mr + FB : s0 + FB8,
-                                         d0, d0 + FB8);
-                            }
-                        } else {
-                            #pragma GCC unroll 8
-                            for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8)
-                                copy4_lr(s0, s0 + FB8, d0, d0 + FB8);
-                        }
-                    }
-                } else {
-                    const uint32_t d_base = mslot + hl * 8 * RB8;
-                    for (uint32_t il = 0; il < 8; ++il) {
-                        const uint32_t st_src = src + il * TB8 + EB;
-                        const uint32_t d_il = d_base + il * RB8;
-                        if (has_z_gath) {
-                            const uint32_t mr = face_row(mk0, r0 + il);
-                            const uint32_t use_zl = (zl >> il) & 1u;
-                            const uint32_t use_zr = (zr >> il) & 1u;
-                            for (uint32_t c = 0; c < 16; ++c) {
-                                const uint32_t d0 = d_il + c * (2 * FB8);
-                                const uint32_t s0 = st_src + c * RB8;
-                                copy4_lr(use_zl ? mr : s0, use_zr ? mr + FB : s0 + FB8, d0, d0 + FB8);
-                            }
-                            for (uint32_t c = 0; c < 16; ++c) {
-                                const uint32_t d0 = d_il + (c + 16) * (2 * FB8);
-                                const uint32_t s0 = st_src + 2 * FB8 + c * RB8;
-                                copy4_lr(use_zl ? mr : s0, use_zr ? mr + FB : s0 + FB8, d0, d0 + FB8);
-                            }
-                        } else {
-                            #pragma GCC unroll 4
-                            for (uint32_t c = 0; c < 16; ++c) {
-                                const uint32_t d0 = d_il + c * (2 * FB8);
-                                const uint32_t s0 = st_src + c * RB8;
-                                copy4_lr(s0, s0 + FB8, d0, d0 + FB8);
-                            }
-                            #pragma GCC unroll 4
-                            for (uint32_t c = 0; c < 16; ++c) {
-                                const uint32_t d0 = d_il + (c + 16) * (2 * FB8);
-                                const uint32_t s0 = st_src + 2 * FB8 + c * RB8;
-                                copy4_lr(s0, s0 + FB8, d0, d0 + FB8);
-                            }
-                        }
-                    }
-                }
-            }
-#else
 #if T1_GATH_WR == 1 || T1_GATH_WR == 2
             const uint64_t local_stage = get_noc_addr(stage0);
             if constexpr (!(SKIP & 32)) {
@@ -385,8 +316,7 @@ struct Gather {
 #elif T1_GATH_WR == 0
             noc_async_read_one_packet_set_state(get_noc_addr(stage0), RB8);
 #endif
-            constexpr uint32_t NOC_C_END = (T1_GATH_CPU == 3) ? 16u : 32u;
-            for (uint32_t c = 0; c < NOC_C_END && !(SKIP & 32); ++c) {
+            for (uint32_t c = 0; c < 32 && !(SKIP & 32); ++c) {
                 const uint32_t st = mslot + c * (2 * FB8);
                 uint32_t s0 = src + EB + (c >> 4) * 2 * FB8 + (c & 15) * RB8;
                 uint32_t d0 = st + hl * 8 * RB8;
@@ -419,44 +349,6 @@ struct Gather {
                     }
                 }
             }
-#if T1_GATH_CPU == 3
-            // Hybrid: CPU copies c=16..31 concurrently with NOC copying c=0..15.
-            if constexpr (!(SKIP & 32)) {
-                for (uint32_t c = 16; c < 32; ++c) {
-                    const uint32_t st = mslot + c * (2 * FB8);
-                    uint32_t s0 = src + EB + 2 * FB8 + (c & 15) * RB8;
-                    uint32_t d0 = st + hl * 8 * RB8;
-                    if (has_z_gath) {
-                        for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
-                            const uint32_t mr = face_row(mk0, r0 + il);
-                            const volatile tt_l1_ptr uint32_t* pl =
-                                reinterpret_cast<const volatile tt_l1_ptr uint32_t*>((zl >> il & 1u) ? mr : s0);
-                            const volatile tt_l1_ptr uint32_t* pr =
-                                reinterpret_cast<const volatile tt_l1_ptr uint32_t*>((zr >> il & 1u) ? mr + FB : s0 + FB8);
-                            volatile tt_l1_ptr uint32_t* odl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
-                            volatile tt_l1_ptr uint32_t* odr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
-                            const uint32_t l0 = pl[0], l1 = pl[1], l2 = pl[2], l3 = pl[3];
-                            const uint32_t r0w = pr[0], r1w = pr[1], r2w = pr[2], r3w = pr[3];
-                            odl[0] = l0; odl[1] = l1; odl[2] = l2; odl[3] = l3;
-                            odr[0] = r0w; odr[1] = r1w; odr[2] = r2w; odr[3] = r3w;
-                        }
-                    } else {
-                        #pragma GCC unroll 8
-                        for (uint32_t il = 0; il < 8; ++il, s0 += TB8, d0 += RB8) {
-                            const volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(s0);
-                            const volatile tt_l1_ptr uint32_t* pr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(s0 + FB8);
-                            volatile tt_l1_ptr uint32_t* odl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
-                            volatile tt_l1_ptr uint32_t* odr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
-                            const uint32_t l0 = pl[0], l1 = pl[1], l2 = pl[2], l3 = pl[3];
-                            const uint32_t r0w = pr[0], r1w = pr[1], r2w = pr[2], r3w = pr[3];
-                            odl[0] = l0; odl[1] = l1; odl[2] = l2; odl[3] = l3;
-                            odr[0] = r0w; odr[1] = r1w; odr[2] = r2w; odr[3] = r3w;
-                        }
-                    }
-                }
-            }
-#endif
-#endif
             // Exponent 4x4 transpose overlapped with the in-flight local mantissa reads/writes.
             if constexpr (!(SKIP & 32)) {
                 const uint32_t hq_off = T1_PAIR4 ? hq * HB : 0u;
@@ -476,12 +368,10 @@ struct Gather {
             }
             T1P_ADD(GATH, tg);
             T1P_T(tb);
-#if T1_GATH_CPU == 1 || T1_GATH_CPU == 2
-            asm volatile("" ::: "memory");
-#elif T1_GATH_WR == 1 || T1_GATH_WR == 2
+#if T1_GATH_WR == 1 || T1_GATH_WR == 2
             if constexpr (!(SKIP & 32)) {
                 static_assert(noc_mode == DM_DEDICATED_NOC, "T1_GATH_WR requires DM_DEDICATED_NOC");
-                constexpr uint32_t nw = 2u * ((T1_GATH_CPU == 3) ? 16u : 32u) * 8u;
+                constexpr uint32_t nw = 2u * 32u * 8u;
                 noc_nonposted_writes_num_issued[noc_index] += nw;
                 noc_nonposted_writes_acked[noc_index] += nw;
                 if constexpr (T1_GATH_WR == 2) {
@@ -493,9 +383,6 @@ struct Gather {
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
-#if T1_GATH_CPU == 3
-            asm volatile("" ::: "memory");
-#endif
 #else
             noc_async_read_barrier();
 #endif

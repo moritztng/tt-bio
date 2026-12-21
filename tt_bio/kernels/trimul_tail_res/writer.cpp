@@ -72,11 +72,10 @@ void kernel_main() {
         cb_push_back(z_cb, Mb * Nt);
     }
 #endif
-    for (uint32_t b = 0; b < nblocks; ++b) {
-        const uint32_t m = first_row(b);
+    auto write_block = [&](uint32_t m, uint32_t b, uint32_t next_m, bool has_next) {
 #ifdef T2_ZW
-        const bool more = b + 1 < nblocks;
-        if (more) read_z(first_row(b + 1));
+        const bool more = has_next;
+        if (more) read_z(next_m);
 #endif
         cb_wait_front(out_cb, Mb * Nt);
         uint32_t r = get_read_ptr(out_cb);
@@ -132,6 +131,26 @@ void kernel_main() {
 #ifdef T2_RES32
         cb_pop_front(copy_cb, Mb * Nt);
 #endif
+    };
+#if defined(T2_RETILE) && defined(T2_RETILE_TAIL)
+    const uint32_t tu = get_arg_val<uint32_t>(2);
+    const uint32_t t_row0 = get_arg_val<uint32_t>(3);
+    const uint32_t t_nb = get_arg_val<uint32_t>(4);
+    auto tail_row = [&](uint32_t b) { return ((tu / St) * 32 + t_row0 + b * Mb) * St + tu % St; };
+    for (uint32_t b = 0; b < nblocks; ++b) {
+        const bool has_n = (b + 1 < nblocks) || (t_nb > 0);
+        const uint32_t nm = (b + 1 < nblocks) ? first_row(b + 1) : (t_nb > 0 ? tail_row(0) : 0);
+        write_block(first_row(b), b, nm, has_n);
     }
+    for (uint32_t b = 0; b < t_nb; ++b) {
+        const bool has_n = b + 1 < t_nb;
+        write_block(tail_row(b), b, has_n ? tail_row(b + 1) : 0, has_n);
+    }
+#else
+    for (uint32_t b = 0; b < nblocks; ++b) {
+        const bool has_n = b + 1 < nblocks;
+        write_block(first_row(b), b, has_n ? first_row(b + 1) : 0, has_n);
+    }
+#endif
     noc_async_write_barrier();
 }

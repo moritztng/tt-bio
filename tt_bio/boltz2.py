@@ -146,6 +146,10 @@ LEVERS_FAST = frozenset({"acc_off", "transition_b8", "opm_b8",
 # 44-fold normal grade (g1whn_c512_v2, 11 complexes x 4 seeds): PASS, dockq +0.0068 [+0.0019, +0.0124], lddt_ca +0.0057
 # [+0.0041, +0.0072], plddt +0.0034 [+0.0022, +0.0047], iptm -0.0540 [-0.1223, +0.0038], docking 24/44 -> 24/44,
 # top-pose median 1.446 A (floor 1.907 A), 0/11 complexes exceed own A/A median.
+# Isolated dit_fc123g at samples=1 (g1wh_fc123g_n_s1, 44 folds, quad_delta -0.331 s / -2.4% on 512 x 1; declines cleanly
+# at samples=5 on WH because 930-964 KB > 900 KB): PASS, dockq +0.0022 [-0.0022, +0.0071], lddt_ca +0.0003
+# [-0.0004, +0.0009], plddt +0.0002 [-0.0003, +0.0008], iptm +0.0014 [-0.0187, +0.0250], docking 24/44 -> 24/44,
+# top-pose median 0.772 A (floor 2.035 A).
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
                                     "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
@@ -157,7 +161,7 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
                                     "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                                     "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
                                     "atom_mod", "atom_trans_gres", "triatt_sdpa_tail", "triatt_sdpa_f32s",
-                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups"}
+                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups", "dit_fc123g"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
