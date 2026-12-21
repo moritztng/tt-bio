@@ -1520,7 +1520,27 @@ passes for whole complex (Rg KS `d=0.09375`, `p=0.9409`, `13.8135` vs `13.8166 A
 `0.6172 A` seed floor, paired CA RMSD median `0.019 A` vs `1.695 A` floor, `64/64` under) and chain B (Rg KS
 `d=0.09375`, `p=0.9440`, `6.0682` vs `6.0675 A`, delta `+0.0006 A`, paired CA RMSD median `0.026 A` vs
 `0.339 A` floor, `64/64` under; `0` outliers/clash/non-finite, `63/64` base vs `64/64` cand unique; `516/516`
-generated CIFs finite across `v5` and `v4 abba512`, `903,217` atoms). The
+generated CIFs finite across `v5` and `v4 abba512`, `903,217` atoms).
+
+Opt-in `trimul_t1_or` (`TT_BIO_LEVERS=+trimul_t1_or`; listed in `LEVERS`, `UNGRADED_LEVERS`, and
+`TRAIN_DROPS`, off in every default set including `BH_NORMAL_LEVERS`, `BH_FAST_LEVERS`, `WH_NORMAL_LEVERS`,
+and `WH_FAST_LEVERS`). Fuses `outer_residual` (`z + pi * pj`) into `tri_out`'s T1 prologue
+(`tt_bio/kernels/trimul_in_t1/{reader,compute,writer}.cpp` under `#if T1OR`, `tt_bio/trimul_tail.py`
+`fused_in_ln_or`, `tt_bio/rfd4/trunk.py` `PairUpdate.run`), dropping the standalone `z` DRAM round-trip and
+`stats` handoff on unmasked `bfloat8_b`/`bfloat16` pair streams with `pair_write_res` + `pair_tail`.
+`_t1_or_select_cfg` auto-selects `rb=2, pj_dbl=0, xc_bfp8=0` on Blackhole (`1,205,760 B` inside the `0.85`
+L1 gate of `1,242,496 B`). On `qb2` card 0 (`p300c-dev`, Stage 4, merged `origin/main@4708b1f426`),
+alternating single-chip ABBA improves `design_s` across all three G2 shapes at `1225-1268 MHz` median
+AICLK with identical digests across repeated legs per arm: `512 b4` `48.959 -> 47.933 s` raw (`+2.10%`),
+`44.969 -> 43.706 s @1350` (`+2.81%`, `1.0289x`); `256 b32` `98.066 -> 94.986 s` raw (`+3.14%`),
+`91.453 -> 88.582 s @1350` (`+3.14%`, `1.0324x`); `128 b128` `106.511 -> 103.610 s` raw (`+2.72%`),
+`98.621 -> 95.935 s @1350` (`+2.72%`, `1.0280x`). Official `grade128` `n=64`/arm binder grade passes for
+whole complex (Rg KS `d=0.1875`, `p=0.2134`, `13.8124` vs `13.8166 A`, delta `-0.0042 A` inside `0.6172 A`
+seed floor, bond/clash `p=1.0`, paired Kabsch CA RMSD median `1.011 A` vs `15.057 A` seed floor, `64/64`
+under) and chain B (Rg KS `d=0.1875`, `p=0.2091`, `6.0840` vs `6.0675 A`, delta `+0.0165 A`, bond/clash
+`p=1.0`, paired CA RMSD median `0.561 A` vs `4.558 A` seed floor, `64/64` under; `63/64` base vs `64/64`
+cand unique; `1,588/1,588` generated CIFs finite across Stage 4, `2,002,293` atoms, zero non-finite). On
+Wormhole `336 b4` the same lever reached `-0.228..-0.234 s/d`, below the Wormhole `0.25 s/d` bar. The
 512-token trunk goes from 23.84 to 23.17 s a design (1.029x, 1350 MHz, paired), 384 1.024x and 256 1.032x; the
 designed chain moves 2.45 A median against a 37.7 A seed-to-seed spread and the binder grade passes.
 The pair stream is stored in block-fp8 between sublayers (`pair_bfp8z`, RFD4's set only): every kernel that writes it
