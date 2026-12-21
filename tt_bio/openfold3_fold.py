@@ -169,7 +169,15 @@ FAST_LEVERS = NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul
 # OpenFold3 top pose median 0.398 A (floor 1.010 A), CA-lDDT +0.0005 [-0.0012, +0.0025], docking 20 -> 21/44;
 # OpenBind-0 0.633 A (floor 0.813 A), CA-lDDT -0.0004 [-0.0017, +0.0007], docking 27 -> 27/44. 512-token page fold on a
 # Galaxy chip at 1000 MHz, off/on/on/off processes (pnw): OpenFold3 25.20 -> 20.02 s, OpenBind-0 25.27 -> 20.03 s.
-WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {"trimul_bres"}
+# conf_dev_s + ref_memo join Wormhole normal on the 11-set normal grade (wh_n_g2, .103, 44 paired folds per model,
+# 0 failed/non-finite, 2026-12-20, AICLK median 1000 MHz), PASS on both: OpenFold3 CA-lDDT -0.0002 [-0.0012, +0.0008],
+# pLDDT -0.0005 [-0.0010, +0.0000], DockQ +0.0012 [-0.0105, +0.0118], docking 23 -> 23/44, top pose median 0.463 A
+# (floor 1.185 A; reproducible median 0.097 A); OpenBind-0 CA-lDDT +0.0005 [-0.0001, +0.0013], pLDDT -0.0006
+# [-0.0016, +0.0002], DockQ +0.0068 [+0.0005, +0.0146], docking 25 -> 27/44, top pose median 0.527 A (floor 1.466 A;
+# reproducible median 0.091 A). Both levers are already in WH_FAST_LEVERS (wh_f_g2, 9ba376a168). 512-token page fold on
+# .103 at 1000 MHz (wh_n_ab7, warm medians): OpenFold3 15.299 -> 14.695 s (-3.95%), OpenBind-0 17.072 -> 16.600 s
+# (-2.76%). Warm 5-sample medians on those 11 complexes (wh_n_g2): OpenFold3 -5.39%, OpenBind-0 -3.95%.
+WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {"trimul_bres", "conf_dev_s", "ref_memo"}
 # Per-model additions to the normal set, each with the grade the other model failed. OpenFold3 takes the bf16 DiT in
 # normal mode; OpenBind-0 failed its Wormhole grade and keeps the fp32 DiT on both parts.
 # Wormhole, the stack dit_s16, diffusion_bf16, dit_fuse, dit_l1 on top of WH_NORMAL_LEVERS, 11-set normal grade, paired
