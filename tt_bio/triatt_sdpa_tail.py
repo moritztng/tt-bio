@@ -63,6 +63,7 @@ OUT_T_B8 = os.environ.get("TT_BIO_TRIATT_OUT_T_B8", "0") == "1"  # Opt-in: allow
 TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0
+ZT_SPLIT_B8 = False  # opt-in: enable ZT_SPLIT (NCRISC+NOC_0 z^T share) when out_t_b8=True
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
 ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes
@@ -323,8 +324,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
     if out_t_b8 and B % 16 != 0:
         return None
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8)
-    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8)
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8 or bool(ZT_SPLIT_B8))
+    zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zin_early = bool(ZIN_EARLY) and (not wh)
     kv_trid = bool(KV_TRID) and (not wh)
     read_pace = 0 if wh else int(READ_PACE)
@@ -355,7 +356,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         if out_t:
             t_m_tiles = St if q_loop_mode == 2 else Sq_chunk_t
             if out_t_b8:
-                extra_cbs.append((19, 2 * R * t_m_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
+                # Per q-row: 32 B exponents (aligned to rf) + 2 faces * R rows * 16 B mantissas
+                q_stride_b = 32 + 32 * R
+                st_tiles = (32 * t_m_tiles * q_stride_b + 1087) // 1088
+                extra_cbs.append((19, 2 * st_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
             else:
                 extra_cbs.append((19, 2 * R * t_m_tiles, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
         if not p["fp32_dest_acc"]:
@@ -381,12 +385,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if any(t.memory_config().buffer_type == ttnn.BufferType.L1 for t in (q, k, v, g, mask)):
         lcf = ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
         budget = min(budget, min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
-    if out_t_b8:
+    if out_t_b8 and not zt_var_blk:
         r_choices = (16,)
     elif ZT_R_OVERRIDE in (1, 2, 4, 8, 16):
         r_choices = (ZT_R_OVERRIDE,)
     elif zt_var_blk:
-        r_choices = (4, 2, 1) if q_loop_mode == 2 else (8, 4, 2)
+        r_choices = (4, 2, 1) if q_loop_mode == 2 else ((16, 8, 4, 2) if out_t_b8 else (8, 4, 2))
     else:
         r_choices = zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
@@ -430,7 +434,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ])
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_align = 16 if out_t_b8 else (1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (R if out_t else 8))
+    b_align = 1 if (zt_var_blk or (not out_t and ALIGN1_PLAIN)) else (16 if out_t_b8 else (R if out_t else 8))
     b_ranges = _split_mult(B, batch_pf, b_align)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
@@ -515,6 +519,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
     if use_zt_split:
         reader_defs["ZT_SPLIT"] = "1"
+        if out_t_b8:
+            reader_defs["ZT_OUT_B8"] = "1"
         if zt_var_blk:
             reader_defs["ZT_VAR_BLK"] = "1"
         if TAIL_ABL:
@@ -687,7 +693,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            Q_CHUNK_OVERRIDE, bool(Q_LOOP_GROUPS), int(Q_LOOP_ORDER), bool(MASK_ALL), bool(GATE_PACK_THREAD_EN), bool(ALIGN1_PLAIN), int(QK_SEED_SRCB),
            int(SUBEXP_SPLIT), bool(SUBEXP_XSGATE), bool(QK_TILEWISE_MAX),
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
-           int(ZT_NCRISC_TILES), bool(ZIN_PREFETCH), int(READ_PACE),
+           int(ZT_NCRISC_TILES), bool(ZT_SPLIT_B8), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
            bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), struct.pack("f", float(scale)))
     if key not in _CACHE:
