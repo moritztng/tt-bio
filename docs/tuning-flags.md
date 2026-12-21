@@ -1375,6 +1375,20 @@ digest `0588c71ed565`, and 512 b16 l2 runs at 0.07639 designs/s (207.896 s, AICL
 and bond checks (`512 b4` `rg_delta` -0.0719 A). `pair_block_lofi_h2` lives in `TRAIN_DROPS`, so R4T training is
 unchanged.
 
+Opt-in for RFD4 on Blackhole (off by default, not in any default lever set, in `UNGRADED_LEVERS` and `TRAIN_DROPS`):
+`TT_BIO_LEVERS=+trimul_bres_bh_dram` enables the balanced-NOC split-B `bmm_res` kernels (`reader_bs.cpp`,
+`compute_bs.cpp`, `writer_bs.cpp`) for `[4, 256, 512, 512]` `bfloat8_b` (`tri_out`: `b_split_cols=6, tail_split=2,
+a_depth=2, b_pace=16, b_ovlp, b0_ovlp, m2n2`; `tri_in`: `b_split_cols=8, tail_split=3, a_depth=16, a_bulk, ta_rows=8,
+out_depth=4, out_batch, b_pace=32, a_pace=64, b_ovlp, m2n2, a_first, defer_bwait`). It splits `b` columns across NOC 0
+and NOC 1, uses 2x2 output subblocks, overlaps `b` reads with output writes, and partitions the 16-row tail evenly
+(`6+6+4` under `tail_split=3`). On `qb2` card 0 (`p300c-dev`), standalone `512 b4` calls drop from 2.5514 to
+2.2407 ms (`tri_out`, 335.36 to 381.86 GB/s, AICLK 1168 MHz) and 2.8283 to 2.4361 ms (`tri_in`, 302.53 to
+351.23 GB/s, AICLK 1218 MHz), both bit-equal (`max_abs=0.0`). In a 3-pair alternating single-chip ABBA at `512 b4`
+(`qb2:0`, AICLK 1225-1250 MHz median), warm `design_s` drops from 12.3474 to 12.0932 s/design mean (12.4027 to
+12.0262 median; +2.06% raw mean, +3.04% raw median; @1350: 11.3745 to 11.0447 mean, +2.90%, 1.0299x; 11.3336 to
+11.0196 median, +2.77%) with identical digests across all 6 warm legs (`dd62fed92c0e`). Wormhole, default lever sets,
+and R4T training are unchanged.
+
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_NORMAL_LEVERS` / `WH_FAST_LEVERS`): `pair_block_lofi_h2` runs
 the pair transition's fused LayerNorm and pair-bias path at HiFi2 with bf16 temporaries (keeping `mean` in fp32),
 fused `var+rstd`, in-place `cb_out` aliasing, and minimal srcA/srcB reconfigs on top of `pair_block_lofi`. `NORMAL_LEVERS`
