@@ -939,12 +939,16 @@ def _finishes_on_host(cfg: dict[str, Any]) -> bool:
 
 
 # Unified cross-fold batching limits: (max_token_bucket, max_batch).
-# Wormhole tiers target 12 GiB DRAM/chip; Blackhole tiers target 32 GiB.
-# OpenDDE's key is its structural-token bucket Nw (~2x residue count), so Nw<=1024 covers 512 aa.
+# Wormhole tiers target 12 GiB DRAM/chip and only enable buckets measured >= B=1 on .110;
+# Blackhole tiers target 32 GiB.
+# - protenix (incl. mol1) WH stops at 256: mol1 measured 1.054x at 256 B=4, 0.961x at 512 B=4,
+#   and 0.958x at 768 B=2 (dev_z_budget=B forces z_trunk off-device at NT=512).
+# - opendde WH stops at Nw<=512 (~256 aa): opendde-v2 measured 1.006x at 256 B=4, 0.973x at
+#   512 (Nw=1024, B=2; opendde.py disables keep_z_device when dev_z_budget > 1).
 WORKER_BATCH_TIERS: dict[str, tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {
     "openfold3": (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
-    "protenix":  (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
-    "opendde":   (((512, 4), (768, 2), (1024, 2)), ((512, 6), (768, 4), (1024, 2))),
+    "protenix":  (((256, 4),), ((512, 6), (768, 4), (1024, 2))),
+    "opendde":   (((512, 4),), ((512, 6), (768, 4), (1024, 2))),
     "esmfold2":  (((512, 4), (768, 2)), ((512, 6), (768, 4), (1024, 2))),
     "boltz2":    (((512, 4), (768, 2)), ((512, 8), (768, 4), (1024, 2))),
 }
