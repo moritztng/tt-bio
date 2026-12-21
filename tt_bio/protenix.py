@@ -4589,11 +4589,12 @@ class Protenix:
             z_trunk = hostlane.done(None)
         elif (ch.device_confidence_enabled() and NT >= 128
               and z_tt.dtype == ttnn.bfloat16
-              and z_tt.volume() * 2 * dev_z_budget
-              <= _T.concat_host_bytes() // (8 if dev_z_budget == 1 else 4)):
+              and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes()):
             # Keep trunk z on device across the seam: build resident bf16 z_base (and
             # distogram logits if requested) directly from z_tt before _diffusion_pair_cond
             # consumes and deallocates z_tt, avoiding the full (Np, Np, C_Z) PCIe round trip.
+            # Safe under fold_many (dev_z_budget > 1) because z_tt is freed before the next
+            # member starts and fold_many parks z_base via place_by_reserve when DRAM tightens.
             z_base = hostlane.done(ch.z_base_from_device(s_inputs, z_tt, NT))
             if want_distogram:
                 pre_dist = hostlane.done(self.distogram_logits_device(z_tt, NT))
