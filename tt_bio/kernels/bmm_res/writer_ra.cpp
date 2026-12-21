@@ -177,11 +177,27 @@ void kernel_main() {
 #endif
     };
 
+#ifdef BRES_A_BAND
+    constexpr uint32_t MB = BRES_A_BAND;
+    for (uint32_t c = first; c < first + count; ++c) {
+        for (uint32_t r_off = 0; r_off < MT; r_off += MB) {
+            const uint32_t mb_eff = (MT - r_off < MB) ? (MT - r_off) : MB;
+            run_unit(c, 0, NT, r_off, mb_eff);
+        }
+    }
+    if (tail_rc > 0) {
+        for (uint32_t r_off = 0; r_off < tail_rc; r_off += MB) {
+            const uint32_t mb_eff = (tail_rc - r_off < MB) ? (tail_rc - r_off) : MB;
+            run_unit(tail_c, tail_n0, tail_nb, tail_r0 + r_off, mb_eff);
+        }
+    }
+#else
     for (uint32_t c = first; c < first + count; ++c) {
         run_unit(c, 0, NT, 0, MT);
     }
     if (tail_rc > 0) {
         run_unit(tail_c, tail_n0, tail_nb, tail_r0, tail_rc);
     }
+#endif
     noc_async_write_barrier();
 }

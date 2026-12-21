@@ -492,34 +492,40 @@ def _tail_split_res_a(C, avail, mt, nt, rh, tail_split, tail_n_split):
 
 
 def _plan_res_a(mt, kt, a_bytes, b_bytes, out_bytes, transpose_a, budget, b_depth=2, out_depth=None,
-                ag_raw=None, a_raw_tiles=None, ta_b8=False):
-    """Return (out_depth, ag_raw, a_raw_tiles, cb_bytes) if the a-resident kernel fits ``budget``, else None."""
+                ag_raw=None, a_raw_tiles=None, ta_b8=False, a_band=0):
+    """Return (out_depth, ag_raw, a_raw_tiles, cb_bytes, mb) if the a-resident kernel fits ``budget``, else None."""
     rh = 4 if mt % 4 == 0 else (2 if mt % 2 == 0 else 1)
     bf16 = MG.tile_bytes(ttnn.bfloat16)
-    a_cb_bytes = mt * kt * (bf16 if (transpose_a and not ta_b8) else a_bytes)
+    mb_cands = (int(a_band),) if (isinstance(a_band, int) and a_band > 0) else (
+        tuple(m for m in (mt, mt // 2, mt // 4) if m > 0 and mt % m == 0 and m % rh == 0)
+        if a_band == "auto" else (mt,))
     b_cb_bytes = b_depth * kt * b_bytes
     od_cands = tuple(d for d in (out_depth, 4, 2, 1) if d is not None and d <= out_depth) if out_depth is not None else (2, 1)
-    if not transpose_a:
-        for od in od_cands:
-            tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes
-            if tot <= budget:
-                return od, 1, 0, tot
-        return None
-    raw_cands = ((a_raw_tiles, ag_raw or a_raw_tiles),) if a_raw_tiles is not None else (
-        (4, ag_raw or 2), (2, ag_raw or 2), (1, 1))
-    for rt, ag in raw_cands:
-        if kt % ag != 0 or ag > rt or ag > 4:
+    for mb in mb_cands:
+        if mb <= 0 or mb > mt or mb % rh != 0:
             continue
-        for od in od_cands:
-            tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes + rt * a_bytes
-            if tot <= budget:
-                return od, ag, rt, tot
+        a_cb_bytes = mb * kt * (bf16 if (transpose_a and not ta_b8) else a_bytes)
+        if not transpose_a:
+            for od in od_cands:
+                tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes
+                if tot <= budget:
+                    return od, 1, 0, tot, mb
+            continue
+        raw_cands = ((a_raw_tiles, ag_raw or a_raw_tiles),) if a_raw_tiles is not None else (
+            (4, ag_raw or 2), (2, ag_raw or 2), (1, 1))
+        for rt, ag in raw_cands:
+            if kt % ag != 0 or ag > rt or ag > 4:
+                continue
+            for od in od_cands:
+                tot = a_cb_bytes + b_cb_bytes + od * rh * out_bytes + rt * a_bytes
+                if tot <= budget:
+                    return od, ag, rt, tot, mb
     return None
 
 
 def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, rot=False,
                  tail_split=1, tail_n_split=1, l1_rot=True, b_depth=2, out_depth=2,
-                 a_chunk_rows=4, ag_raw=2, a_raw_tiles=4, a_pace=4, b_pace=0, ta_b8=False):
+                 a_chunk_rows=4, ag_raw=2, a_raw_tiles=4, a_pace=4, b_pace=0, ta_b8=False, a_band=0):
     g = a.device().compute_with_storage_grid_size()
     rh = 4 if mt % 4 == 0 else (2 if mt % 2 == 0 else 1)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
@@ -576,12 +582,14 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
            + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
            + list(ttnn.TensorAccessorArgs(a).get_compile_time_args()))
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
-    r_defs = [("BRES_NO_B", "1")] * bool(abl & 8)
+    mb = int(a_band) if (a_band and 0 < int(a_band) < mt) else mt
+    mb_def = [("BRES_A_BAND", str(mb))] if mb < mt else []
+    r_defs = [("BRES_NO_B", "1")] * bool(abl & 8) + ([("BRES_A_BAND", str(mb)), ("BRES_MT", str(mt))] if mb < mt else [])
     import os as _os
     w_trid = (_os.environ["BR_W_TRID"] == "1" if "BR_W_TRID" in _os.environ else W_TRID) and out_depth >= 2
     w_defs = ([("BRES_NO_WRITE", "1")] * bool(abl & 2) + [("BRES_NO_A", "1")] * bool(abl & 4)
               + [("BRES_ROT", "1")] * bool(rot) + [("BRES_L1_ROT", "1")] * bool(l1_rot)
-              + ([("BRES_W_TRID", "1"), ("BRES_W_TRID_OD", str(out_depth))] if w_trid else []))
+              + ([("BRES_W_TRID", "1"), ("BRES_W_TRID_OD", str(out_depth))] if w_trid else []) + mb_def)
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader_ra.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0],
                                    defines=r_defs, config=ttnn.ReaderConfigDescriptor())
@@ -592,10 +600,10 @@ def _build_res_a(a, b, out, C, mt, kt, nt, ta, tb, fidelity, max_cores, abl=0, r
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_ra.cpp"), source_type=path, core_ranges=grid,
         compile_time_args=[mt, kt, nt, int(ta), int(tb), rh, a_chunk_rows, ag_raw, same_ab], runtime_args=cp,
-        defines=[("BRES_NO_MM", "1")] if abl & 1 else [],
+        defines=([("BRES_NO_MM", "1")] if abl & 1 else []) + mb_def,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True))
     a_cb_dtype = ttnn.bfloat16 if (ta and not ta_b8) else a.dtype
-    cbs = [cb(A_CB, mt * kt, a_cb_dtype), cb(B_CB, b_depth * kt, b.dtype), cb(OUT_CB, out_depth * rh, out.dtype)]
+    cbs = [cb(A_CB, mb * kt, a_cb_dtype), cb(B_CB, b_depth * kt, b.dtype), cb(OUT_CB, out_depth * rh, out.dtype)]
     if ta:
         cbs.append(cb(A_RAW_CB, a_raw_tiles, a.dtype))
     return [reader, writer, compute], cbs
