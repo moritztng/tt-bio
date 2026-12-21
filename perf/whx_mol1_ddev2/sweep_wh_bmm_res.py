@@ -52,7 +52,7 @@ def _sweep_shape(dev, B, C, M, K, dtype, ckc):
         ("b8_wtrid", {"b_split_cols": 8, "tail_split": 8, "a_depth": 2, "m2n2": True, "b_ovlp": True, "b0_ovlp": True, "w_trid": True}),
     ]
 
-    for ta, tb in ((False, True), (True, False)):
+    for ta, tb in ((False, True), (True, False), (True, True)):
         ref_tt = BR.matmul(a_tt, b_tt, transpose_a=ta, transpose_b=tb,
                            compute_kernel_config=ckc, tail_split=8)
         ttnn.synchronize_device(dev)

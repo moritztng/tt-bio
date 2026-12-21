@@ -204,8 +204,31 @@ def _wh_dram_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: Wormhole Mol-1 / OpenDDE v2 512 b1 bf16 tri_out (ta=False, tb=True, 8x9=72 cores) split-B config from
+#: sweep-bmm-v2 (`.103`, AICLK 1000 MHz, max_abs=0.0 vs tail_split=8):
+#:   [1, 320, 512, 512] tri_out: 2.9843 -> 2.4742 ms (-17.09%); tri_in stays on tail_split=8 (3.1146/3.1157 ms)
+#:   [1, 448, 512, 512] tri_out: 4.2676 -> 3.4030 ms (-20.26%); tri_in stays on tail_split=8 (4.4214/4.4974 ms)
+#:   [1, 512, 512, 512] tri_out: 4.7900 -> 3.8278 ms (-20.09%); tri_in stays on tail_split=8 (5.0695/5.1071 ms)
+def _wh_dram_wide_512_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a or not transpose_b:
+        return {}
+    return {
+        "b_split_cols": 8,
+        "tail_split": 8,
+        "a_depth": 2,
+        "m2n2": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "b_pace": 4,
+        "a_pace": 16,
+    }
+
+
 WH_DRAM_CFG_BF16: dict = {
     (1, 256, 512, 512): _wh_dram_512_b1_bf16,
+    (1, 320, 512, 512): _wh_dram_wide_512_b1_bf16,
+    (1, 448, 512, 512): _wh_dram_wide_512_b1_bf16,
+    (1, 512, 512, 512): _wh_dram_wide_512_b1_bf16,
 }
 
 

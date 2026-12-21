@@ -784,7 +784,7 @@ WH_FAST_S2 = frozenset({"apb_sdpa", "apb_qkvf", "trimul_t2_psig", "dit_fc123g", 
 # folds, 2026-12-10: top-pose median 0.386 A vs 0.60 A bar / 1.659 A A/A floor, DockQ -0.0005 [-0.0064, +0.0061],
 # CA-lDDT +0.0001 [-0.0004, +0.0007], pLDDT +0.0001, ipTM +0.0047, docking 26/44 -> 26/44).
 WH_PVD_F = frozenset({"triatt_sdpa_tail", "trimul_t1g8"})
-WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
+WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "trimul_t1_c512", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
                   | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8
                   | WH_FAST_S2 | WH_PVD_F)
