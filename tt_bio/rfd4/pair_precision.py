@@ -733,11 +733,13 @@ def _make_trimul_multiply_hook(orig_multiply):
         stream32=None,
         stats=None,
         stats_out=None,
+        outer_res=None,
     ):
         pol = _ACTIVE_POLICY
         if (
             pol is None
             or fused_residual is not None
+            or outer_res is not None
             or (
                 pol.trimul_bmm == "off"
                 and pol.trimul_proj_bfp8 == "off"
@@ -746,7 +748,7 @@ def _make_trimul_multiply_hook(orig_multiply):
                 and not pol.bfp8_pair_lofi
             )
         ):
-            return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out)
+            return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out, outer_res)
         if not _trimul_eligible_fast(self, x_in, mask, add_to_input, stream32, stats, stats_out):
             return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out)
 

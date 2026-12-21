@@ -1609,22 +1609,30 @@ class PairUpdate(_TokLinMixin, Module):
         if own_xs:
             xs = _as(x, self.dtype)
         rd = z.dtype if self.residual_dtype == ttnn.bfloat8_b else self.residual_dtype   # `Trunk.pair_dtype`
-        both, stats = None, None
+        both, stats, pending_or = None, None, None
         from . import pair_opm_fused as _popm
         if _popm.can_fuse(z, rd, self.dtype, self.pair_write, mask, taping=ops.taping()):
             both = _popm.pair_opm_residual(z, *self._factors(xs, mask), mode=self.pair_write)
         elif (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
                 and (z.dtype == ttnn.float32 or lever("pair_bf16z"))):
             # no padded token: the Hadamard product is formed and added to the pair stream in one program;
-            # `trimul_t1_stats`: it also writes the row statistics of zb that tri_out's T1 LayerNorm would compute
+            # `trimul_t1_or`: fuse outer_residual into tri_out's T1 prologue (skips z's DRAM round-trip + stats);
+            # `trimul_t1_stats`: else outer_residual writes the row statistics of zb that tri_out's T1 reads
             pi, pj = self._factors(xs, mask)
-            both = outer_residual.outer_residual(z, pi, pj, stats_eps=1e-5 if lever("trimul_t1_stats") else None)
+            _unmasked = pair_mask is None or pair_mask_c is None
+            _whole = int(z.shape[0]) == 1 or lever("pair_batch")
+            if (lever("trimul_t1_or") and lever("pair_tail") and _unmasked and _whole
+                    and z.dtype in (ttnn.bfloat8_b, ttnn.bfloat16) and not ops.taping()):
+                pending_or = (pi, pj)
+                zb = z
+            else:
+                both = outer_residual.outer_residual(z, pi, pj, stats_eps=1e-5 if lever("trimul_t1_stats") else None)
         if both is not None:
             if len(both) == 3:
                 z, zb, stats = both
             else:
                 z, zb = both
-        else:
+        elif pending_or is None:
             write, write_masked = self._write(xs, mask)
             z, zb = _residual(z, write, rd, None if write_masked else pair_mask_c,
                               low=self.dtype)
@@ -1664,7 +1672,38 @@ class PairUpdate(_TokLinMixin, Module):
                         B, n = int(z.shape[0]), int(z.shape[1])
                         st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
                                                                 ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)
-                    u = tri(zb, pair_mask, stream32=z, stats=stats, stats_out=st_out)
+                    if tri is self.tri_out and pending_or is not None:
+                        u = tri(zb, pair_mask, stream32=z, stats=None, stats_out=st_out, outer_res=pending_or)
+                        if tri.took_outer_res:
+                            z_new = tri.outer_res_z
+                            tri.outer_res_z = None
+                            ttnn.deallocate(pending_or[0])
+                            ttnn.deallocate(pending_or[1])
+                            pending_or = None
+                            z = zb = z_new
+                        else:
+                            # T1OR declined cleanly before allocating: run standalone outer_residual and retry tri_out.
+                            if st_out is not None:
+                                ttnn.deallocate(st_out)
+                                st_out = None
+                            pi, pj = pending_or
+                            pending_or = None
+                            both = outer_residual.outer_residual(z, pi, pj, stats_eps=1e-5 if lever("trimul_t1_stats") else None)
+                            if both is not None:
+                                if len(both) == 3:
+                                    z, zb, stats = both
+                                else:
+                                    z, zb = both
+                            else:
+                                write, write_masked = self._write(xs, mask)
+                                z, zb = _residual(z, write, rd, None if write_masked else pair_mask_c, low=self.dtype)
+                            if zb is z and lever("trimul_t1_stats2"):
+                                B, n = int(z.shape[0]), int(z.shape[1])
+                                st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
+                                                                        ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)
+                            u = tri(zb, pair_mask, stream32=z, stats=stats, stats_out=st_out)
+                    else:
+                        u = tri(zb, pair_mask, stream32=z, stats=stats, stats_out=st_out)
                     if stats is not None:
                         ttnn.deallocate(stats)   # read by this call alone: z moves on
                         stats = None
@@ -2024,7 +2063,7 @@ RECYCLE_SERVE = ""
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
