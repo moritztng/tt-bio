@@ -8,8 +8,8 @@ from tt_bio import tenstorrent as T, trimul_tail as TT
 from tt_bio.rfd4 import trunk as R
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2")
-OPT_IN_ONLY = ("t2_lofi", "t2_wh_h3_m4")
+PROMOTED_WH = ("t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4")
+OPT_IN_ONLY = ("t2_lofi",)
 NEW_LEVERS = PROMOTED_WH + OPT_IN_ONLY
 
 
@@ -23,7 +23,7 @@ def test_wh_t2_levers_isolation_and_promotion():
         assert name not in T.FAST_LEVERS
         assert name not in R.NORMAL_LEVERS
         assert name not in R.FAST_LEVERS
-    for name in ("t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_lofi"):
+    for name in ("t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4", "t2_lofi"):
         assert name not in R.BH_NORMAL_LEVERS
         assert name not in R.BH_FAST_LEVERS
     assert "t2_ln_nogb" in R.BH_NORMAL_LEVERS
