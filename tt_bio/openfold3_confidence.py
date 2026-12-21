@@ -378,7 +378,8 @@ class OF3ConfidenceHead:
         where the host path uploaded the whole 128-channel pair. ``ttnn.embedding`` only takes a
         bf16 table, so the fp32 table goes up as a bf16 head and the bf16 of its remainder, looked
         up separately and summed in fp32: 16 mantissa bits, well under the final bf16 rounding."""
-        bf16_fast = os.environ.get("TT_BIO_OF3_CONF_Z_BF16") == "1"
+        cde_fuse = os.environ.get("TT_BIO_OF3_CONF_DIST_FUSE") == "1"
+        bf16_fast = os.environ.get("TT_BIO_OF3_CONF_Z_BF16") == "1" or cde_fuse
         acc_dt = ttnn.bfloat16 if bf16_fast else ttnn.float32
         N = int(si_input.shape[0])
         if "z_ij_d" not in shared:
@@ -400,6 +401,33 @@ class OF3ConfidenceHead:
                                 up(lj.reshape(1, 1, N, _C_Z), layout=ttnn.TILE_LAYOUT),
                                 tables_d)
         li_d, lj_d, tables_d = shared["z_ij_d"]
+        if cde_fuse and use_zij_trunk_embedding and _NO_BIN == 39 and _C_Z == 128 and N > 0 and N % 32 == 0:
+            from .of3_cond_fuse import conf_dist_embed_add
+            from .tenstorrent import is_wormhole
+            if not is_wormhole():
+                cde_cache = getattr(self, "_cde_cache", None)
+                if cde_cache is None:
+                    pe = "pairformer_embedding."
+                    tab = torch.cat([self._g(pe + "linear_distance.weight").t().float(),
+                                     torch.zeros(1, _C_Z)])
+                    tab_d = ttnn.from_torch(tab.reshape(1, -1).contiguous(), dtype=ttnn.bfloat16,
+                                            layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                    lo_up = torch.zeros(1, 128, dtype=torch.float32)
+                    lo_up[0, :_NO_BIN] = self._squared_bins.float()
+                    lo_up[0, 64:64 + _NO_BIN] = self._upper.float()
+                    lo_up_d = ttnn.from_torch(lo_up, dtype=ttnn.float32,
+                                              layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                    cde_cache = (tab_d, lo_up_d)
+                    self._cde_cache = cde_cache
+                tab_d, lo_up_d = cde_cache
+                xp = torch.zeros(1, N * 4, dtype=torch.float32)
+                xp.view(N, 4)[:, :3] = repr_x_pred.detach().float().cpu()
+                x_d = ttnn.from_torch(xp, dtype=ttnn.float32,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
+                z_out = conf_dist_embed_add(x_d, tab_d, lo_up_d, shared["zij_trunk_d"], li_d, lj_d, no_bin=_NO_BIN)
+                ttnn.deallocate(x_d)
+                if z_out is not None:
+                    return z_out
         k = self._distance_bins(repr_x_pred).reshape(1, N * N).to(torch.int32)
         k_d = ttnn.from_torch(k, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev)
         if bf16_fast:
