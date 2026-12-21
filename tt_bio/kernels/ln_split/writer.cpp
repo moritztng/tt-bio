@@ -66,7 +66,20 @@ void kernel_main() {
     }
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
-#if defined(LN_FAST) && LN_FAST
+#if defined(LN_G1_FAST) && LN_G1_FAST
+    const uint32_t ob = get_tile_size(out_cb);
+    for (uint32_t t0 = 0; t0 < KC; t0 += 4) {
+        const uint32_t n = KC - t0 < 4 ? KC - t0 : 4;
+        cb_wait_front(out_cb, n);
+        uint32_t rp = get_read_ptr(out_cb);
+        for (uint32_t j = 0; j < n; ++j, rp += ob) {
+            noc_async_write_page(r * KT + k0 + t0 + j, o, rp);
+        }
+        noc_async_writes_flushed();
+        cb_pop_front(out_cb, n);
+    }
+    noc_async_write_barrier();
+#elif defined(LN_FAST) && LN_FAST
     const uint32_t ob = get_tile_size(out_cb);
     cb_wait_front(out_cb, KC);
     uint32_t rp = get_read_ptr(out_cb);

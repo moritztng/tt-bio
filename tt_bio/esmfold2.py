@@ -397,7 +397,10 @@ class AdaLN(Module):
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, terms[0], terms[1], sig_w=isinstance(terms[0], _SigColWin),
                                   memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None,
-                                  fast=l1_tok or (lever("dit_act_l1_tok") and not is_wormhole()))
+                                  fast=l1_tok or (lever("dit_act_l1_tok") and not is_wormhole()),
+                                  g1_fast=lever("ef2_adaln_g1_fast") and not is_wormhole(),
+                                  fast_sig=lever("ef2_adaln_fsig") and not is_wormhole(),
+                                  rfid_lofi=lever("ef2_adaln_lofi") and not is_wormhole())
             if out is not None:
                 return out
         ck = self.compute_kernel_config
