@@ -36,7 +36,8 @@ KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_rope_qkv
 TILE = 32
 GRAN = 4
 _NUM_CBS = 64
-_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096}
+_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
+_BW_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096}
 _L1_BUDGET = 1_300_000
 
 #: Master switch for fused RFD4 QKV/RoPE head-split + output head-merge kernels.
@@ -223,8 +224,9 @@ def eligible_qkv_fwd(
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return False
     tensors = (q,) if packed else (q, k, v)
+    allowed_q = _BYTES if (packed and cos is None) else _BW_BYTES
     for t in tensors:
-        if (t.dtype not in _BYTES or t.layout != ttnn.TILE_LAYOUT
+        if (t.dtype not in allowed_q or t.layout != ttnn.TILE_LAYOUT
                 or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
             return False
     shape = [int(d) for d in q.shape]
@@ -453,7 +455,7 @@ def eligible_qkv_bw(
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return False
     for t in (dq_h, dk_h, dv_h):
-        if (t.dtype not in _BYTES or t.layout != ttnn.TILE_LAYOUT
+        if (t.dtype not in _BW_BYTES or t.layout != ttnn.TILE_LAYOUT
                 or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
             return False
     shape = [int(d) for d in dq_h.shape]
@@ -799,7 +801,7 @@ def qkv_heads_bw_raw(
 def eligible_merge_gate_fwd(o, g=None, *, out_dtype=None, g_row_stride: int = 0, g_col_off: int = 0) -> bool:
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return False
-    if (o.dtype not in _BYTES or o.layout != ttnn.TILE_LAYOUT
+    if (o.dtype not in _BW_BYTES or o.layout != ttnn.TILE_LAYOUT
             or o.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
         return False
     osh = [int(d) for d in o.shape]
@@ -825,7 +827,7 @@ def eligible_merge_gate_fwd(o, g=None, *, out_dtype=None, g_row_stride: int = 0,
                 or [int(d) for d in g.padded_shape] != exp_g):
             return False
     od = out_dtype or (g.dtype if g is not None else o.dtype)
-    return od in _BYTES
+    return od in _BW_BYTES
 
 
 def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool, g_row_stride: int = 0, g_col_off: int = 0):
@@ -917,7 +919,7 @@ def eligible_merge_gate_bw(d_gated, o, g) -> bool:
     if not ROPE_QKV_FUSED or _exact_fp32_active():
         return False
     for t in (d_gated, o, g):
-        if (t.dtype not in _BYTES or t.layout != ttnn.TILE_LAYOUT
+        if (t.dtype not in _BW_BYTES or t.layout != ttnn.TILE_LAYOUT
                 or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
             return False
     osh = [int(d) for d in o.shape]

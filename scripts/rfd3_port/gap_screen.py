@@ -288,6 +288,7 @@ from tt_bio import sdpa_generic as _SG
 rec["sdpa_calls"] = {"atom": M.ATOM_SDPA_CALLS[0], "css": M.CSS_CALLS[0], "dense": M.DIT_SDPA_CALLS[0],
                      "dense_gen": M.DIT_SDPA_GEN_CALLS[0], "kv_res": list(_SG.KV_RESIDENT_BUILDS)}
 rec["dit_swiglu"] = {"served": M.DIT_SWIGLU_CALLS[0], "declined": M.DIT_SWIGLU_CALLS[1]}
+rec["dit_mmg"] = {"served": M.DIT_MMG_CALLS[0], "declined": M.DIT_MMG_CALLS[1]}
 rec["pf_dpb_calls"] = {"served": M.PF_DPB_CALLS[0], "declined": M.PF_DPB_CALLS[1]}
 (OUT / ("%s.json" % ARM)).write_text(json.dumps(rec, indent=1))
 print("wrote", OUT / ("%s.json" % ARM))

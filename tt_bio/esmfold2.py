@@ -300,6 +300,10 @@ class PairUpdateBlock(Module):
         return out
 
 
+T2CM_STATS = False
+WS_STATS = False
+
+
 class FoldingTrunkModel(Module):
     """ModuleList of PairUpdateBlocks over the pair representation z."""
 
@@ -321,8 +325,8 @@ class FoldingTrunkModel(Module):
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
             ttnn.deallocate(z_in)
-        want_t2s = os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
-        want_wss = os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
+        want_t2s = T2CM_STATS or os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
+        want_wss = WS_STATS or os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
         stats_buf = None
         if (mask is None and len(z.shape) == 4 and int(z.shape[0]) == 1
                 and int(z.shape[1]) == int(z.shape[2]) and int(z.shape[1]) % 32 == 0
@@ -626,11 +630,22 @@ class AttentionPairBias(Module):
 
     def _out(self, ctx, g_pad, s, gres=None):
         """Gate + out_proj in the padded head layout, then project back to d_model; times the s gate."""
+        self.gres_hit = False
+        if (gres is not None and not is_wormhole() and lever("dit_gres_ingate")
+                and (lever("dit_gres_10x12") or lever("dit_gres_96"))
+                and ctx.dtype == ttnn.bfloat16 and g_pad.dtype == ttnn.bfloat16):
+            out_mc = gres[2] if len(gres) > 2 else None
+            out = dit_gres_mm(ctx, self.out_w_padded, gres[1], gres[0], self.compute_kernel_config, True,
+                              memory_config=out_mc, in_gate=g_pad, in_gate_presig=True)
+            if out is not None:
+                ttnn.deallocate(ctx)
+                ttnn.deallocate(g_pad)
+                self.gres_hit = True
+                return out
         mc_mul = ctx.memory_config() if ctx.memory_config() == ttnn.L1_MEMORY_CONFIG else None
         ctx = (ttnn.multiply(ctx, g_pad, memory_config=mc_mul) if mc_mul is not None
                else ttnn.multiply(ctx, g_pad))
         ttnn.deallocate(g_pad)
-        self.gres_hit = False
         if gres is not None:
             out_mc = gres[2] if len(gres) > 2 else None
             out = dit_gres_mm(ctx, self.out_w_padded, gres[1], gres[0], self.compute_kernel_config, True,
@@ -705,7 +720,8 @@ class ConditionedTransitionBlock(Module):
             if w2 is not None:
                 out_mc = gres[2] if len(gres) > 2 else None
                 g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
-                out = _dit_mcast.fc12g_b2a_8x12(
+                _fc_fn = _dit_mcast.fc12g_b2a_10x12 if lever("dit_fc12g_b2a_120") else _dit_mcast.fc12g_b2a_8x12
+                out = _fc_fn(
                     x, w2, self.out_w, g_arg, gres[0], ck,
                     memory_config=out_mc,
                     exact_partials=not lever("dit_fc12g_f32"),
@@ -713,6 +729,15 @@ class ConditionedTransitionBlock(Module):
                     sig_gate=isinstance(gres[1], _SigColWin),
                     sig_bf16=isinstance(gres[1], _SigBf16ColWin),
                     two_prod=True)
+                if out is None and _fc_fn is _dit_mcast.fc12g_b2a_10x12:
+                    out = _dit_mcast.fc12g_b2a_8x12(
+                        x, w2, self.out_w, g_arg, gres[0], ck,
+                        memory_config=out_mc,
+                        exact_partials=not lever("dit_fc12g_f32"),
+                        mul_fpu=lever("dit_fc12g_fpu"),
+                        sig_gate=isinstance(gres[1], _SigColWin),
+                        sig_bf16=isinstance(gres[1], _SigBf16ColWin),
+                        two_prod=True)
                 if out is not None:
                     ttnn.deallocate(x)
                     self.gres_hit = True
@@ -1421,7 +1446,7 @@ class SWAAttention(Module):
                 layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self._wd)
         return self._qkvg_w
 
-    def __call__(self, x, cos, sin, attn_mask, valid=None, res_x=None, res_gate=None):
+    def __call__(self, x, cos, sin, attn_mask, valid=None, res_x=None, res_gate=None, adaln=None):
         ck = self.compute_kernel_config
         lin = self._lin
         d = int(x.shape[-1])
@@ -1439,19 +1464,36 @@ class SWAAttention(Module):
             else:
                 q, k, v = self._split_heads(lin(x, self.qkv_w), self.n_heads)
         else:
-            qkv = lin(x, self.qkv_w)
+            _atom_l1 = (ttnn.L1_MEMORY_CONFIG
+                        if (lever("ef2_atom_l1")
+                            and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
+                        else None)
+            _attn_in_own = False
             fused_qkr = None
-            if (lever("ef2_atom_qknorm_rope")
-                    and head_dim == 32 and isinstance(attn_mask, SWAWindow)
-                    and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
-                from . import atom_rope as _ar
-                _atom_l1 = (ttnn.L1_MEMORY_CONFIG
-                            if (lever("ef2_atom_l1")
-                                and _l1_fits(4 * _padded_bytes(tuple(x.shape), 2), 1.0, _DIT_L1_RESERVE))
-                            else None)
-                fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
+            if (adaln is not None and head_dim == 32 and isinstance(attn_mask, SWAWindow)
+                    and attn_mask.nb * attn_mask.NQ == int(x.shape[1])):
+                from . import atom_adaln_qkv_rope as _aqr
+                _res_aqr = _aqr.atom_adaln_qkv_rope(
+                    x, adaln[0], adaln[1], self.qkv_w, cos, sin,
+                    self.n_heads, lead_rows=attn_mask.lead, ckc=ck, memory_config=_atom_l1)
+                if _res_aqr is not None:
+                    x, q, kf, vf = _res_aqr
+                    _attn_in_own = True
+                    fused_qkr = (q, kf, vf)
+                    qkv = None
+            if fused_qkr is None:
+                if adaln is not None:
+                    x = adaln[2](x, adaln[0], adaln[1])
+                    _attn_in_own = True
+                qkv = lin(x, self.qkv_w)
+                if (lever("ef2_atom_qknorm_rope")
+                        and head_dim == 32 and isinstance(attn_mask, SWAWindow)
+                        and attn_mask.nb * attn_mask.NQ == int(qkv.shape[1])):
+                    from . import atom_rope as _ar
+                    fused_qkr = _ar.atom_qknorm_rope(qkv, cos, sin, self.n_heads, lead_rows=attn_mask.lead, memory_config=_atom_l1)
             if fused_qkr is not None:
-                ttnn.deallocate(qkv)
+                if qkv is not None:
+                    ttnn.deallocate(qkv)
                 q, kf, vf = fused_qkr
                 ctx = attn_mask.attend_framed(q, kf, vf, head_dim**-0.5,
                                               memory_config=q.memory_config() if lever("ef2_atom_l1") else None)
@@ -1463,6 +1505,8 @@ class SWAAttention(Module):
                     fused_out = _ao.atom_out_res(res_x, x, res_gate, valid, ctx, self.gate_w, self.out_w, ckc=ck, memory_config=_ao_mc)
                     if fused_out is not None:
                         ttnn.deallocate(ctx)
+                        if _attn_in_own:
+                            ttnn.deallocate(x)
                         return (fused_out, True)
                 ctx = self._merge_heads(ctx)
                 if valid is not None:
@@ -1472,6 +1516,8 @@ class SWAAttention(Module):
                 ttnn.deallocate(gate)
                 out = lin(ctx, self.out_w)
                 ttnn.deallocate(ctx)
+                if _attn_in_own:
+                    ttnn.deallocate(x)
                 return out
             q, k, v = self._split_heads(qkv, self.n_heads)
         q, k = _rms_norm(q, ck), _rms_norm(k, ck)
@@ -1498,6 +1544,8 @@ class SWAAttention(Module):
         ttnn.deallocate(gate)
         out = lin(ctx, self.out_w)
         ttnn.deallocate(ctx)
+        if _attn_in_own:
+            ttnn.deallocate(x)
         return out
 
 
@@ -1568,9 +1616,13 @@ class SWAAtomBlock(Module):
             self._mod_src = c_l
             self._mod_pre1 = want_pre1
 
-        attn_in = self._modulate(x, ca, sa, pre1=want_pre1)
-        attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
-        ttnn.deallocate(attn_in)
+        if want_pre1 and lever("ef2_atom_adaln_qkv_rope") and not lever("ef2_atom_qkvg"):
+            attn_out = self.attn(x, cos, sin, attn_mask, valid, res_x=x, res_gate=ga,
+                                 adaln=(ca, sa, lambda _x, _c, _s: self._modulate(_x, _c, _s, pre1=True)))
+        else:
+            attn_in = self._modulate(x, ca, sa, pre1=want_pre1)
+            attn_out = self.attn(attn_in, cos, sin, attn_mask, valid, res_x=x, res_gate=ga)
+            ttnn.deallocate(attn_in)
         if isinstance(attn_out, tuple):
             if x is not c_l:
                 ttnn.deallocate(x)
@@ -2089,11 +2141,36 @@ class InputsEmbedder(TorchWrapper):
         valid = atom_mask.reshape(B, Na, 1).float()
         # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
         Lp = L + pad_amount(L, PAD_MULTIPLE)
-        oh = F.one_hot(atom_to_token.long(), Lp).float() * atom_mask.float().unsqueeze(-1)
-        scatter_m = (oh / oh.sum(1, keepdim=True).clamp(min=1)).transpose(1, 2)
         ft = self._from_torch
-        a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
-                                band, ft(scatter_m.float()), valid=ft(valid))
+        if os.environ.get("TT_BIO_ESMFOLD2_IE_SPARSE", "0") == "1" and lever("ef2_atom_sparse_bmm"):
+            from . import sparse_bmm as _sbmm
+            sc_dtype = torch.bfloat16 if _DTYPE == ttnn.bfloat16 else torch.float32
+            sc_b = torch.zeros((B, Lp, Na), dtype=sc_dtype)
+            ti_raw = atom_to_token.long()
+            rm_raw = atom_mask.float()
+            for _b in range(B):
+                nz = rm_raw[_b] != 0
+                if bool(nz.any()):
+                    ti_v = ti_raw[_b][nz]
+                    a_v = torch.arange(Na, dtype=torch.long)[nz]
+                    counts = torch.bincount(ti_v, minlength=Lp).clamp(min=1).float()
+                    sc_b[_b, ti_v, a_v] = (rm_raw[_b][nz] / counts[ti_v]).to(sc_dtype)
+            sp_buf, sc_kspan = _sbmm.window_starts_from_tok_idx(ti_raw, rm_raw, Lp, Na)
+            sp_tt = (ttnn.from_torch(sp_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                     device=self.tt_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                     if sp_buf is not None else None)
+            sc_tt = ttnn.from_torch(sc_b, device=self.tt_device, layout=ttnn.TILE_LAYOUT, dtype=_DTYPE)
+            a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
+                                    band, sc_tt, valid=ft(valid),
+                                    scatter_starts=sp_tt, scatter_kspan=sc_kspan)
+            ttnn.deallocate(sc_tt)
+            if sp_tt is not None:
+                ttnn.deallocate(sp_tt)
+        else:
+            oh = F.one_hot(atom_to_token.long(), Lp).float() * atom_mask.float().unsqueeze(-1)
+            scatter_m = (oh / oh.sum(1, keepdim=True).clamp(min=1)).transpose(1, 2)
+            a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
+                                    band, ft(scatter_m.float()), valid=ft(valid))
         band.deallocate() if isinstance(band, SWAWindow) else ttnn.deallocate(band)
         a = self._to_torch(a)[:, :L]  # [B,L,384]
         return torch.cat([a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1)
@@ -2935,7 +3012,15 @@ class StructureHead(TorchWrapper):
         if multiplicity > 1:
             rep = lambda v: (ttnn.repeat(v, [multiplicity] + [1] * (len(v.shape) - 1))
                              if isinstance(v, ttnn.Tensor) else v)
-            dmm._ctx = {k: (v if k == "scatter_starts" else rep(v)) for k, v in self._base.items()}
+            # sparse_bmm broadcasts W_B=1 against B>1 using the B=1 scatter_starts table;
+            # repeating scatter_m without repeating scatter_starts causes reader.cpp to read
+            # starts[b*MT + m] out of bounds on samples b >= 1.
+            keep_b1 = {"scatter_starts"}
+            if (lever("ef2_atom_sparse_bmm")
+                    and self._base.get("scatter_starts") is not None
+                    and self._base.get("scatter_kspan", 0) > 0):
+                keep_b1.add("scatter_m")
+            dmm._ctx = {k: (v if k in keep_b1 else rep(v)) for k, v in self._base.items()}
             ref_mask = ref_mask.repeat(multiplicity, 1)
 
         def denoise(x_noisy, t_hat):
@@ -3324,6 +3409,188 @@ class StructureHead(TorchWrapper):
                         except Exception:
                             pass
 
+    def _sample_edm_device_fused(self, B, Na, ref_mask_b, steps, seeds, *,
+                                 s_max=160.0, s_min=0.0004, p=7.0, gamma_0=0.8, gamma_min=1.0,
+                                 noise_scale=1.003, step_scale=1.5, max_inference_sigma=256.0,
+                                 persist_slot=None):
+        """Fused C++ device-side EDM loop (`edm_step_pre` -> `dmm.step` -> `edm_step_post` in 1 trace)."""
+        import numpy as np
+        from .edm_step import edm_step_pre, edm_step_post
+        dev, dmm, sigma = self.tt_device, self.module, self.sigma_data
+        f32, bf16 = ttnn.float32, ttnn.bfloat16
+        nt_a = Na // 32
+        schedule = karras_schedule(steps, sigma, s_min, s_max, p)
+        if max_inference_sigma is not None:
+            schedule = schedule[schedule <= float(max_inference_sigma)]
+            schedule = F.pad(schedule, (1, 0), value=float(max_inference_sigma))
+        gammas = torch.where(schedule > gamma_min, torch.full_like(schedule, gamma_0), torch.zeros_like(schedule))
+        sched_l = schedule.tolist()
+        gammas_l = gammas.tolist()
+        n_steps = len(sched_l) - 1
+        lam, eta = noise_scale, step_scale
+        gens = [torch.Generator().manual_seed(int(s)) for s in seeds]
+        def _randn_b(shape):
+            return torch.cat([torch.randn((1, *shape[1:]), generator=g) for g in gens], dim=0)
+        def _rot_b():
+            return torch.cat([_random_rotations(1, g) for g in gens], dim=0)
+        x0 = (sched_l[0] * _randn_b((B, Na, 3)).float()).reshape(B, nt_a, 96).contiguous()
+        am = ref_mask_b.float()
+        mk_rm = am.reshape(B, nt_a, 32).contiguous()
+        wu_rm = (am * am).reshape(B, nt_a, 32).contiguous()
+        m_inv_np = (1.0 / am.sum(1).clamp(min=1.0)).float().numpy()
+        w_inv_np = (1.0 / (am * am).sum(1).clamp(min=1e-8)).float().numpy()
+        n_dim = int(self._fw.shape[0])
+        sigma2 = sigma * sigma
+        ht_rm = lambda t: ttnn.from_torch(t.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32)
+        ht_n_tl = lambda t: ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, dtype=bf16)
+        n_host_cache = {}
+        def _n_host(t_val):
+            h = n_host_cache.get(t_val)
+            if h is None:
+                tn = 0.25 * math.log(max(t_val / sigma, 1e-20))
+                row = torch.cos((2.0 * math.pi) * (tn * self._fw + self._fb)).float()
+                h = ht_n_tl(row.unsqueeze(0).expand(B, -1))
+                n_host_cache[t_val] = h
+            return h
+        meta_np = np.zeros((B, 32), dtype=np.float32)
+        meta_np[:, 26] = m_inv_np
+        meta_np[:, 27] = w_inv_np
+        meta_t = torch.from_numpy(meta_np)
+        edm = persist_slot.get("edm") if persist_slot is not None else None
+        reuse_edm = edm is not None and edm.get("fused") and edm.get("tid") is not None
+        if reuse_edm:
+            buf_xd, buf_xc, buf_mu_gt = edm["buf_xd"], edm["buf_xc"], edm["buf_mu_gt"]
+            mask_d, wu_d, buf_xn, buf_rin = edm["mask_d"], edm["wu_d"], edm["buf_xn"], edm["buf_rin"]
+            st_nz, st_n, st_meta, H_out, tid = edm["st_nz"], edm["st_n"], edm["st_meta"], edm["H_out"], edm["tid"]
+            ttnn.copy_host_to_device_tensor(ht_rm(x0), buf_xd)
+            ttnn.copy_host_to_device_tensor(ht_rm(x0), buf_xc)
+            ttnn.copy_host_to_device_tensor(ht_rm(torch.zeros((B, 4), dtype=torch.float32)), buf_mu_gt)
+            ttnn.copy_host_to_device_tensor(ht_rm(mk_rm), mask_d)
+            ttnn.copy_host_to_device_tensor(ht_rm(wu_rm), wu_d)
+            own_edm = False
+        else:
+            up_rm = lambda t: ttnn.to_device(ht_rm(t), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            buf_xd = up_rm(x0)
+            buf_xc = up_rm(x0)
+            buf_mu_gt = up_rm(torch.zeros((B, 4), dtype=torch.float32))
+            mask_d = up_rm(mk_rm)
+            wu_d = up_rm(wu_rm)
+            buf_xn = up_rm(torch.zeros((B, nt_a, 96), dtype=torch.float32))
+            buf_rin = ttnn.to_device(ht_n_tl(torch.zeros((B, Na, 6), dtype=torch.bfloat16)), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            st_nz = up_rm(torch.zeros((B, nt_a, 96), dtype=torch.float32))
+            st_n = ttnn.to_device(ht_n_tl(torch.zeros((B, n_dim), dtype=torch.bfloat16)), dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            st_meta = up_rm(meta_t)
+            H_out = up_rm(torch.zeros((B, 16), dtype=torch.float32))
+            tid = None
+            own_edm = True
+
+        def _stage(r_raw, t_tr, noise, n_host, alpha_prev, eps, inv_denom, c_skip, c_out, RT_np, do_align, fin=False):
+            meta_np[:, 0:9] = r_raw.numpy().reshape(B, 9)
+            meta_np[:, 9:12] = t_tr.numpy().reshape(B, 3)
+            if RT_np is not None:
+                meta_np[:, 12:21] = RT_np.reshape(B, 9)
+            else:
+                meta_np[:, 12:21] = 0.0
+            meta_np[:, 21] = alpha_prev
+            meta_np[:, 22] = eps
+            meta_np[:, 23] = inv_denom
+            meta_np[:, 24] = c_skip
+            meta_np[:, 25] = c_out
+            meta_np[:, 28] = 1.0 if do_align else 0.0
+            meta_np[:, 29] = 1.0 if fin else 0.0
+            ttnn.copy_host_to_device_tensor(ht_rm(meta_t), st_meta)
+            if not fin:
+                ttnn.copy_host_to_device_tensor(ht_rm(noise.float().reshape(B, nt_a, 96)), st_nz)
+                ttnn.copy_host_to_device_tensor(n_host, st_n)
+
+        def _edm_body_fused():
+            edm_step_pre(buf_xc, buf_xd, buf_mu_gt, mask_d, st_nz, st_meta, buf_xn, buf_rin, B, Na)
+            r_up = dmm.step(st_n, buf_rin)
+            edm_step_post(r_up, buf_xn, wu_d, st_meta, buf_xd, buf_xc, buf_mu_gt, H_out, B, Na)
+            ttnn.deallocate(r_up)
+            return H_out
+
+        def _kabsch_RT(H_np):
+            U, _, Vh = np.linalg.svd(H_np)
+            UVh = U @ Vh
+            det = np.linalg.det(UVh)
+            U[:, :, 2] *= det[:, None]
+            return np.ascontiguousarray((U @ Vh).transpose(0, 2, 1), dtype=np.float32)
+
+        def _draw_rng():
+            return (_rot_b(), _randn_b((B, 1, 3)), _randn_b((B, Na, 3)))
+
+        alpha_prev = 0.0
+        RT_np = None
+        next_rng = _draw_rng() if n_steps > 0 else None
+        try:
+            with serial_host():
+                for i in range(n_steps):
+                    report_progress("diffusion", i, n_steps)
+                    s_tm_v, s_t_v, g_v = sched_l[i], sched_l[i + 1], gammas_l[i + 1]
+                    t_hat = s_tm_v * (1.0 + g_v)
+                    eps = lam * math.sqrt(max(t_hat * t_hat - s_tm_v * s_tm_v, 0.0))
+                    t2 = t_hat * t_hat
+                    denom = math.sqrt(t2 + sigma2)
+                    inv_denom = 1.0 / denom
+                    inv_s2t2 = 1.0 / (sigma2 + t2)
+                    c_skip = sigma2 * inv_s2t2
+                    c_out = (sigma * t_hat) / denom
+                    r_raw, t_tr, noise = next_rng
+                    next_rng = None
+                    _stage(r_raw, t_tr, noise, _n_host(t_hat), alpha_prev, eps, inv_denom, c_skip, c_out, RT_np, do_align=(i > 0))
+                    if tid is None:
+                        if i == 0:
+                            _edm_body_fused()
+                            if i + 1 < n_steps:
+                                next_rng = _draw_rng()
+                            H_np = ttnn.to_torch(H_out).float().numpy()[:, :9].reshape(B, 3, 3)
+                        else:
+                            ttnn.synchronize_device(dev)
+                            tid, _ = capture_trace(dev, _edm_body_fused)
+                            ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                            if i + 1 < n_steps:
+                                next_rng = _draw_rng()
+                            H_np = ttnn.to_torch(H_out).float().numpy()[:, :9].reshape(B, 3, 3)
+                    else:
+                        ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                        if i + 1 < n_steps:
+                            next_rng = _draw_rng()
+                        H_np = ttnn.to_torch(H_out).float().numpy()[:, :9].reshape(B, 3, 3)
+                    RT_np = _kabsch_RT(H_np)
+                    alpha_prev = eta * (s_t_v - t_hat) / t_hat
+                # Final align in-place into buf_xn via edm_step_pre(finalize_only=1)
+                meta_np[:, 12:21] = RT_np.reshape(B, 9)
+                meta_np[:, 21] = alpha_prev
+                meta_np[:, 28] = 1.0
+                meta_np[:, 29] = 1.0
+                ttnn.copy_host_to_device_tensor(ht_rm(meta_t), st_meta)
+                edm_step_pre(buf_xc, buf_xd, buf_mu_gt, mask_d, st_nz, st_meta, buf_xn, buf_rin, B, Na)
+                coords = ttnn.to_torch(buf_xn).float().reshape(B, Na, 3)
+            if persist_slot is not None and tid is not None:
+                persist_slot["edm"] = dict(
+                    fused=True, tid=tid, H_out=H_out,
+                    buf_xd=buf_xd, buf_xc=buf_xc, buf_mu_gt=buf_mu_gt,
+                    mask_d=mask_d, wu_d=wu_d, buf_xn=buf_xn, buf_rin=buf_rin,
+                    st_nz=st_nz, st_n=st_n, st_meta=st_meta,
+                    bufs=[H_out, buf_xd, buf_xc, buf_mu_gt, mask_d, wu_d, buf_xn, buf_rin,
+                          st_nz, st_n, st_meta],
+                )
+                own_edm = False
+            return coords
+        finally:
+            if own_edm:
+                ttnn.synchronize_device(dev)
+                if tid is not None:
+                    ttnn.release_trace(dev, tid)
+                for v in [H_out, buf_xd, buf_xc, buf_mu_gt, mask_d, wu_d, buf_xn, buf_rin,
+                          st_nz, st_n, st_meta]:
+                    if v is not None:
+                        try:
+                            ttnn.deallocate(v)
+                        except Exception:
+                            pass
+
     def prepare_item(self, z_trunk, s_inputs, relpos, ref_pos, ref_charge, ref_mask, ref_element,
                      ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None, free_z=True):
         """Build one fold's step-invariant pair conditioning on-device immediately (freeing z_trunk/relpos)
@@ -3440,10 +3707,11 @@ class StructureHead(TorchWrapper):
             from . import sparse_bmm as _sbmm
             sp_buf, scatter_kspan = _sbmm.window_starts_from_tok_idx(
                 torch.cat(ti_raw_l, dim=0), torch.cat(rm_pad_l, dim=0), L, Na)
-        use_edm_dev = bool(lever("ef2_edm_device") and not is_wormhole() and _DUMP is None and trace_region_size() > 0)
+        use_edm_fused = bool(lever("ef2_edm_fused") and not is_wormhole() and _DUMP is None and trace_region_size() > 0)
+        use_edm_dev = bool((use_edm_fused or lever("ef2_edm_device")) and not is_wormhole() and _DUMP is None and trace_region_size() > 0)
         use_persist = bool(lever("ef2_persist_trace") and not is_wormhole() and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
         slot_key = (B, L, Na, need_km, bool(lever("ef2_step_rm")), int(scatter_kspan),
-                    use_gather_emb, use_sparse_bmm, use_edm_dev)
+                    use_gather_emb, use_sparse_bmm, use_edm_dev, use_edm_fused)
         pers = getattr(self, "_persist", None)
         persist_hit = bool(use_persist and pers is not None and pers["key"] == slot_key)
         if not persist_hit and pers is not None:
@@ -3581,7 +3849,13 @@ class StructureHead(TorchWrapper):
 
         kept = False
         try:
-            if use_edm_dev:
+            if use_edm_fused:
+                coords = self._sample_edm_device_fused(B, Na, ref_mask_b, steps, seeds,
+                                                       persist_slot=pers if use_persist else None)
+                if use_persist and pers is not None and pers.get("edm") is not None and self._persist_caches_ready():
+                    self._persist = pers
+                    kept = True
+            elif use_edm_dev:
                 coords = self._sample_edm_device(B, Na, ref_mask_b, steps, seeds,
                                                  persist_slot=pers if use_persist else None)
                 if use_persist and pers is not None and pers.get("edm") is not None and self._persist_caches_ready():

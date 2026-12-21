@@ -146,6 +146,18 @@ LEVERS_FAST = frozenset({"acc_off", "transition_b8", "opm_b8",
 # 44-fold normal grade (g1whn_c512_v2, 11 complexes x 4 seeds): PASS, dockq +0.0068 [+0.0019, +0.0124], lddt_ca +0.0057
 # [+0.0041, +0.0072], plddt +0.0034 [+0.0022, +0.0047], iptm -0.0540 [-0.1223, +0.0038], docking 24/44 -> 24/44,
 # top-pose median 1.446 A (floor 1.907 A), 0/11 complexes exceed own A/A median.
+# Isolated dit_fc123g at samples=1 (g1wh_fc123g_n_s1, 44 folds, quad_delta -0.331 s / -2.4% on 512 x 1; declines cleanly
+# at samples=5 on WH because 930-964 KB > 900 KB): PASS, dockq +0.0022 [-0.0022, +0.0071], lddt_ca +0.0003
+# [-0.0004, +0.0009], plddt +0.0002 [-0.0003, +0.0008], iptm +0.0014 [-0.0187, +0.0250], docking 24/44 -> 24/44,
+# top-pose median 0.772 A (floor 2.035 A).
+# MEGA + triatt_tail_wh_noc (whx-boltz2-rfd4, 2026-12-21): 9-lever stack (atom_dit_fuse, opm_fused, dit_gres,
+# dit_gres_m2, dit_gres_n3, dit_act_l1_tok, dit_cond_l1_b1, dit_fc12g_b2a_96, pair_trans_pb) passed all 4 Wormhole
+# 44-fold accuracy panels (0 hangs across 176 folds, docking 24/44 both in every panel):
+#   S11 fast:   PASS, dockq -0.0004, lddt_ca -0.0008, plddt +0.0007, iptm -0.0074, top pose 0.956 A (floor 1.339 A)
+#   S11 normal: PASS, dockq -0.0060, lddt_ca -0.0001, plddt +0.0017, iptm -0.0061, top pose 1.312 A (floor 1.578 A)
+#   S512 fast:  PASS, dockq -0.0006, lddt_ca -0.0005, plddt +0.0004, iptm +0.0084, top pose 1.255 A (floor 2.217 A)
+#   S512 norm:  PASS, dockq +0.0078, lddt_ca +0.0006, plddt +0.0016, iptm +0.0167, top pose 1.562 A (floor 1.993 A)
+# cdk2x2_512 traced (AICLK 1000 MHz): MEGA fast 12.706 -> 10.772 s (-1.816 s); bit-exact triatt_tail_wh_noc -0.085 s.
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
                                     "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
@@ -157,7 +169,10 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
                                     "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                                     "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
                                     "atom_mod", "atom_trans_gres", "triatt_sdpa_tail", "triatt_sdpa_f32s",
-                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups"}
+                                    "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups", "dit_fc123g",
+                                    "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
+                                    "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
+                                    "triatt_tail_wh_noc"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -201,7 +216,10 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1
                                 "trimul_skip_ones_mask", "trimul_t1_psig", "trimul_t2_psig", "trimul_t1_hrr",
                                 "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc",
                                 "atom_mod", "atom_trans_gres", "trimul_t1_fgate", "trimul_t1_fgmask",
-                                "trimul_ln_fused", "dit_fc123g"}
+                                "trimul_ln_fused", "dit_fc123g",
+                                "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
+                                "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
+                                "triatt_tail_wh_noc"}
 # pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
 # contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
 # one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to
@@ -5190,6 +5208,7 @@ class AtomDiffusion(Module):
         steering_args=None,
         progress_fn=None,
         dump_fn=None,
+        member_seeds=None,
         **network_condition_kwargs,
     ):
         if steering_args is not None and (
@@ -5257,7 +5276,28 @@ class AtomDiffusion(Module):
         _sds = os.environ.get("TT_BIO_SHARED_DRAW_SEED")
         if _sds:
             torch.manual_seed(int(_sds))
-        atom_coords = init_sigma * torch.randn(shape, device=self.device)
+        _per_member = None
+        if member_seeds is not None:
+            assert len(member_seeds) == rows, (
+                f"member_seeds {len(member_seeds)} != rows {rows}")
+            _states = []
+            for _sd in member_seeds:
+                torch.manual_seed(int(_sds) if _sds else (0 if _sd is None else int(_sd)))
+                _states.append(torch.get_rng_state())
+
+            def _per_member(fn):
+                outs = []
+                for _b in range(rows):
+                    torch.set_rng_state(_states[_b])
+                    outs.append(fn())
+                    _states[_b] = torch.get_rng_state()
+                return outs
+
+            _row_shape = (1, *shape[1:])
+            atom_coords = init_sigma * torch.cat(
+                _per_member(lambda: torch.randn(_row_shape, device=self.device)), 0)
+        else:
+            atom_coords = init_sigma * torch.randn(shape, device=self.device)
         # Optional trajectory hook, off by default: dump_fn(step, coords, denoised) sees the
         # sampler's real coordinates (step -1 is the initial noise). It reads, never writes, so
         # the fold is bit-identical with or without it; an exception from it aborts the fold.
@@ -5343,9 +5383,18 @@ class AtomDiffusion(Module):
                     random_R, random_tr, eps = pf
                     _prefetched[0] = None
                 else:
-                    random_R, random_tr = compute_random_augmentation(
-                        rows, device=atom_coords.device, dtype=atom_coords.dtype
-                    )
+                    if _per_member is not None:
+                        _aug = _per_member(
+                            lambda: compute_random_augmentation(
+                                1, device=atom_coords.device, dtype=atom_coords.dtype
+                            )
+                        )
+                        random_R = torch.cat([a[0] for a in _aug], 0)
+                        random_tr = torch.cat([a[1] for a in _aug], 0)
+                    else:
+                        random_R, random_tr = compute_random_augmentation(
+                            rows, device=atom_coords.device, dtype=atom_coords.dtype
+                        )
                     eps = None
                 atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
                 atom_coords = rotate_points(atom_coords, random_R) + random_tr
@@ -5356,7 +5405,12 @@ class AtomDiffusion(Module):
                     scaled_guidance_update = torch.bmm(scaled_guidance_update, random_R)
 
             if eps is None:
-                eps = sqrt(noise_var) * torch.randn(shape, device=self.device)
+                if _per_member is not None:
+                    _row_shape = (1, *shape[1:])
+                    eps = sqrt(noise_var) * torch.cat(
+                        _per_member(lambda: torch.randn(_row_shape, device=self.device)), 0)
+                else:
+                    eps = sqrt(noise_var) * torch.randn(shape, device=self.device)
             atom_coords_noisy = atom_coords + eps
 
             # Overlap next step's CPU RNG draws (random augmentation + Gaussian noise) with this
@@ -5370,8 +5424,20 @@ class AtomDiffusion(Module):
 
                 def _during(_nv=_n_nv, _dev=atom_coords.device, _dt=atom_coords.dtype):
                     with serial_host():
-                        _r, _tr = compute_random_augmentation(rows, device=_dev, dtype=_dt)
-                    _e = sqrt(_nv) * torch.randn(shape, device=self.device)
+                        if _per_member is not None:
+                            _aug = _per_member(
+                                lambda: compute_random_augmentation(1, device=_dev, dtype=_dt)
+                            )
+                            _r = torch.cat([a[0] for a in _aug], 0)
+                            _tr = torch.cat([a[1] for a in _aug], 0)
+                        else:
+                            _r, _tr = compute_random_augmentation(rows, device=_dev, dtype=_dt)
+                    if _per_member is not None:
+                        _row_shape = (1, *shape[1:])
+                        _e = sqrt(_nv) * torch.cat(
+                            _per_member(lambda: torch.randn(_row_shape, device=self.device)), 0)
+                    else:
+                        _e = sqrt(_nv) * torch.randn(shape, device=self.device)
                     _prefetched[0] = (_r, _tr, _e)
 
             with torch.no_grad():
@@ -7073,6 +7139,7 @@ class Boltz2(nn.Module):
         num_sampling_steps: Optional[int] = None,
         need_z: bool = True,
         need_pdistogram: bool = True,
+        member_seeds: Optional[list] = None,
     ) -> list:
         """Several folds, one sample each, with ONE diffusion rollout for all of them.
 
@@ -7126,13 +7193,14 @@ class Boltz2(nn.Module):
         # against a 3.4 ms host bubble, state/bzg/DIFFPIPE.md), so splitting anything narrower loses time.
         half = len(kws) // 2
         with torch.autocast("cuda", enabled=False):
-            if tenstorrent.lever("diff_lanes") and len(kws) % 2 == 0 and half >= 8 and self.structure_module._diffusion_trace:
+            if (member_seeds is None and tenstorrent.lever("diff_lanes")
+                    and len(kws) % 2 == 0 and half >= 8 and self.structure_module._diffusion_trace):
                 lanes = self.structure_module.sample_lanes(
                     [stacked(kws[:half]), stacked(kws[half:])], num_sampling_steps=k0.get("num_sampling_steps"),
                     progress_fn=k0.get("progress_fn"))
                 out = {n: (torch.cat([o[n] for o in lanes]) if lanes[0][n] is not None else None) for n in lanes[0]}
             else:
-                out = self.structure_module.sample(**stacked(kws))
+                out = self.structure_module.sample(**stacked(kws), member_seeds=member_seeds)
         results = []
         for b, run in enumerate(runs):
             # Each fold's confidence head starts from a clean cache, as it does after `forward`'s reset.
@@ -7724,14 +7792,15 @@ class Boltz2(nn.Module):
             else:
                 raise e
 
-    def predict_many(self, batches: list) -> list:
+    def predict_many(self, batches: list, member_seeds: Optional[list] = None) -> list:
         """`predict_step` for several one-sample folds whose diffusion runs as one batch (`forward_many`)."""
         assert self.predict_args["diffusion_samples"] == 1, "predict_many folds one sample per input"
         need_z = bool(self.predict_args.get("need_z", False))
         need_pdistogram = "pdistogram" in self.predict_args.get("keys_dict_out", ())
         outs = self.forward_many(batches, recycling_steps=self.predict_args["recycling_steps"],
                                  num_sampling_steps=self.predict_args["sampling_steps"],
-                                 need_z=need_z, need_pdistogram=need_pdistogram)
+                                 need_z=need_z, need_pdistogram=need_pdistogram,
+                                 member_seeds=member_seeds)
         return [self._pred_dict(b, o) for b, o in zip(batches, outs)]
 
     def _pred_dict(self, batch: dict[str, Tensor], out: dict) -> dict:

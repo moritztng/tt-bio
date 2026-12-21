@@ -263,11 +263,16 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # OpenFold3 -1.58% (-1.13% to -2.61%), OpenBind-0 -1.76% (-0.60% to -2.50%). 512-token page fold on .103 at 981-1000 MHz
 # (wh_a142_ab, warm medians): OpenFold3 12.842 -> 11.650 s (-9.28%), OpenBind-0 12.818 -> 11.600 s (-9.50%).
 # Without ws_ln+ws_ln_t1l1 (f1) OpenFold3 failed (9HL2 DockQ -0.578, docking 23 -> 19/44).
+# pair_trans_pb (wh_f_g5 f2, 44 paired folds each, 0 failed): OpenFold3 PASS (DockQ +0.0079 [-0.0127, +0.0395],
+# CA-lDDT +0.0003, pose med 0.642 A vs 1.470 A floor, docking 20 -> 21/44); OpenBind-0 PASS (DockQ +0.0129
+# [+0.0025, +0.0254], CA-lDDT +0.0014, pose med 0.424 A vs 1.003 A floor, docking 25 -> 27/44). On wh_host_pb_ab
+# (1000 MHz, 3 warm folds): OpenFold3 fast 11.632 -> 11.329 s (-2.60%), OpenBind-0 fast 11.558 -> 11.495 s (-0.55%).
 WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
     "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1",
     "conf_dev_s", "triatt_k1", "ref_memo",
     "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_bias", "triatt_head_groups",
-    "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1"}
+    "trimul_skip_ones_mask", "trimul_x8", "pair_x8t", "adaln_mod", "trimul_t1b8", "ws_ln", "ws_ln_t1l1",
+    "pair_trans_pb"}
 # OpenFold3 on Blackhole serves its own sets on top of the shared ones (OpenBind-0 keeps the shared ones): the
 # Boltz-2 Blackhole trunk levers (tri-attention tail, trimul x8, opm_b8) with trimul_x8 replacing trimul_t2cm, plus
 # ref_memo (one reference conformer per residue type). Normal adds the pair-transition group too; --fast leaves that
@@ -326,6 +331,35 @@ _OF3_BH_FAST_KNOBS = (
     ("openfold3_host_prep", "DEV_LQ", True),
     ("openfold3_fold", "SASA_PN", 200),
 )
+_OF3_WH_FAST_KNOBS = (
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("bmm_res", "W_TRID", True),
+    ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_host_prep", "COMPACT_APC", True),
+    ("openfold3_host_prep", "DEV_LQ", True),
+    ("openfold3_fold", "SASA_PN", 200),
+)
+# whx-of3-esmf dit64_ptpb (S11+S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed/non-finite, 1000 MHz on .110;
+# state/whx/grade-of3-s512-dit64_ptpb.md and grade-of3-s11-dit64_ptpb.md):
+# S512 -18.68% (31.809 -> 26.141 s, docking 24 -> 24/44, 0.900 A vs 2.278 A floor);
+# S11 -6.58% (pLDDT +0.0034, ipTM +0.0021, 9TY2 reproducible median 0.198 A vs 0.6 A kill bar).
+# Scoped to openfold3 (openbind keeps shared WH_FAST_LEVERS until graded separately).
+_OF3_WH_FAST_DIT64 = frozenset({
+    "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig",
+    "dit_cond_l1", "dit_sig_cons", "adaln_at", "atom_dit_fuse",
+})
+WH_MODEL_LEVERS = {"openfold3": (
+    WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
+    WH_FAST_LEVERS | _OF3_WH_FAST_DIT64)}
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
@@ -726,7 +760,8 @@ class OpenFold3(Module):
         model's own Blackhole pair ``BH_MODEL_LEVERS[model]`` when it has one, and nothing
         else, the older bfp8 trunk is off inside the scope. ``model``: the family id the weights belong to (openfold3, openbind)."""
         if _T.is_wormhole():
-            normal, fast = WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS
+            normal, fast = WH_MODEL_LEVERS.get(
+                model, (WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS))
         else:
             normal, fast = BH_MODEL_LEVERS.get(
                 model, (NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()), FAST_LEVERS))
@@ -735,24 +770,38 @@ class OpenFold3(Module):
         self._bh_fast_knobs = (
             not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
         )
+        _wh_k_env = os.environ.get("TT_BIO_OF3_WH_KNOBS")
+        self._wh_fast_knobs = (
+            _T.is_wormhole() and model == "openfold3"
+            and (_wh_k_env == "1" if _wh_k_env is not None else _OF3_WH_FAST_DIT64 <= self._levers)
+        )
         with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
 
     @contextlib.contextmanager
     def bh_fast_scope(self):
-        """Apply verified OF3 Blackhole --fast module knobs for the duration of a build/fold."""
-        if not getattr(self, "_bh_fast_knobs", False):
+        """Apply verified OF3 Blackhole --fast (or opt-in WH) module knobs for the duration of a build/fold."""
+        if getattr(self, "_bh_fast_knobs", False):
+            knobs = _OF3_BH_FAST_KNOBS
+            nb_upd = _OF3_T1_NB_8
+        elif getattr(self, "_wh_fast_knobs", False):
+            knobs = _OF3_WH_FAST_KNOBS
+            nb_upd = _OF3_T1_NB_8 if os.environ.get("TT_BIO_OF3_WH_NB8") == "1" else None
+        else:
             yield
             return
         saved = []
-        for mod_name, attr, value in _OF3_BH_FAST_KNOBS:
+        for mod_name, attr, value in knobs:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
             saved.append((mod, attr, getattr(mod, attr)))
+            if attr == "T1_GATH_WR" and os.environ.get("TT_BIO_OF3_WH_T1_GWR"):
+                value = int(os.environ["TT_BIO_OF3_WH_T1_GWR"])
             setattr(mod, attr, value)
-        tt_mod = importlib.import_module("tt_bio.trimul_tail")
-        prev_nb = tt_mod.T1_NB
-        saved.append((tt_mod, "T1_NB", prev_nb))
-        tt_mod.T1_NB = {**dict(prev_nb), **_OF3_T1_NB_8}
+        if nb_upd is not None:
+            tt_mod = importlib.import_module("tt_bio.trimul_tail")
+            prev_nb = tt_mod.T1_NB
+            saved.append((tt_mod, "T1_NB", prev_nb))
+            tt_mod.T1_NB = {**dict(prev_nb), **nb_upd}
         try:
             yield
         finally:
