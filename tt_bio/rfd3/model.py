@@ -490,6 +490,10 @@ _DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False) if os.environ.get("RFD3_DIT_SWI
 DIT_SWIGLU_CALLS = [0, 0]
 _DIT_MMG = env_flag("RFD3_DIT_MMG", False)
 DIT_MMG_CALLS = [0, 0]
+_DIT_MCAST_T = env_flag("RFD3_DIT_MCAST_T", False)
+DIT_MCAST_T_CALLS = [0, 0]
+_DIT_MCAST_O = env_flag("RFD3_DIT_MCAST_O", False)
+DIT_MCAST_O_CALLS = [0, 0]
 _ATOM_SDPA_MP = env_flag("RFD3_ATOM_SDPA_MP", False)
 
 
@@ -2871,6 +2875,17 @@ class RFD3AtomBlock(Module):
         self.t_bias_w = self.torch_to_tt(t + "ada_ln.to_bias.weight", dtype=dt)
         self.t_fc1 = self.torch_to_tt(t + "linear_1.weight", dtype=dt)
         self.t_fc2 = self.torch_to_tt(t + "linear_2.weight", dtype=dt)
+        if _DIT_MCAST_T and dt == ttnn.bfloat16 and tuple(self.weights[t + "linear_1.weight"].shape) == (1536, 768):
+            from .. import dit_mcast as _DM
+            self.t_fc_mcast = self.torch_to_tt(
+                t + "linear_1.weight", dtype=dt,
+                transform=lambda w1: _DM.interleave_w2_8x12(
+                    w1.t().contiguous(),
+                    self.weights[t + "linear_2.weight"].t().contiguous(),
+                ),
+            )
+        else:
+            self.t_fc_mcast = None
         if _DIT_MMG and dt == ttnn.bfloat16:
             from .. import mm_gate as _MG
             self.t_fc_mmg = self.torch_to_tt(
@@ -3078,17 +3093,37 @@ class RFD3AtomBlock(Module):
             q_compute, c, self.a_ln_s, self.a_gain_w, self.a_gain_b, self.a_bias_w
         )
         n_key = align_tile(length)
+        o_fused = False
         if (self.pad_w is not None and sparse_qk is None and dt == ttnn.bfloat16
                 and (sdpa_mask is not None
                      or 2 * self.n_head * n_key * n_key <= _ATOM_SDPA_MAX_MASK_BYTES)):
-            out = self._dense_sdpa_padded(norm, p, additive_mask, pair_bias, sdpa_mask, batch, length)
+            out = self._dense_sdpa_padded(
+                norm, p, additive_mask, pair_bias, sdpa_mask, batch, length,
+                hoist=hoist, resid=q,
+            )
+            if isinstance(out, tuple):
+                q, o_fused = out
         else:
             out = self._attention(norm, p, additive_mask, sparse_qk, bias_cache, pair_bias, sdpa_mask,
                                   batch, length)
         if hoist is not None:
-            q = self._residual_at(q, out, hoist, 0)
-            ttnn.deallocate(out)
+            if not o_fused:
+                q = self._residual_at(q, out, hoist, 0)
+                ttnn.deallocate(out)
             norm = self._adaln_at(q, hoist, 1)
+            if self.t_fc_mcast is not None and length == n_key:
+                from .. import dit_mcast as _DM
+                w_dim = self.head_dim * self.n_head
+                gate_win = (hoist[2], (2 * self.idx + 1) * w_dim, w_dim, None)
+                q2 = _DM.fc12g_b2a_10x12(
+                    norm, self.t_fc_mcast, self.t_fc3, gate_win, q, ckc,
+                    exact_partials=True, sig_gate=False, two_prod=True,
+                )
+                if q2 is not None:
+                    DIT_MCAST_T_CALLS[0] += 1
+                    ttnn.deallocate(norm)
+                    return q2
+                DIT_MCAST_T_CALLS[1] += 1
             update = self._transition(norm)
             q2 = self._residual_at(q, update, hoist, 1)
             ttnn.deallocate(update)
@@ -3354,7 +3389,8 @@ class RFD3AtomBlock(Module):
         )
         return out
 
-    def _dense_sdpa_padded(self, norm, p, additive_mask, pair_bias, sdpa_mask, batch, length):
+    def _dense_sdpa_padded(self, norm, p, additive_mask, pair_bias, sdpa_mask, batch, length,
+                           hoist=None, resid=None):
         """The DiT's dense SDPA with its 48-wide heads padded to 64 in the weights (`pad_w`).
 
         q/k/v/g come out of their projections already head-major-padded, so one
@@ -3407,6 +3443,20 @@ class RFD3AtomBlock(Module):
         if length != n_key:
             o = ttnn.slice(o, [0, 0, 0, 0], [batch, 1, length, hp])
         o = ttnn.reshape(o, (batch, length, hp))
+        if _DIT_MCAST_O and hoist is not None and resid is not None and length == n_key:
+            from .. import dit_mcast as _DM
+            w_dim = self.head_dim * self.n_head
+            gate_win = (hoist[2], (2 * self.idx) * w_dim, w_dim, None)
+            q_next = _DM.matmul_gate_add_10x12(
+                o, w["o"], gate_win, resid, ckc,
+                sig_gate=False, in_gate=gg, in_gate_presig=False,
+            )
+            if q_next is not None:
+                DIT_MCAST_O_CALLS[0] += 1
+                ttnn.deallocate(o)
+                ttnn.deallocate(gg)
+                return q_next, True
+            DIT_MCAST_O_CALLS[1] += 1
         return _tuned_linear(_gated(o, gg), w["o"], **lin)
 
     def _dense_heads(self, norm, batch, length, hp):
