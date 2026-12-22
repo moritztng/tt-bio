@@ -579,6 +579,11 @@ void kernel_main() {
                 reconfig_data_format_srca(CB_Z);
                 copy_tile_to_dst_init_short(CB_Z);
                 for (uint32_t i = 0; i < G; ++i) copy_tile(CB_Z, t0 + i, G + i);
+#if defined(ARCH_WORMHOLE)
+                // tt-metal#36411: llk_unpack_A_init leaves RISCV_DEBUG_REG_DBG_FEATURE_DISABLE bit 11 set on TRISC0.
+                UNPACK(tensix_sync());
+                UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
                 add_binary_tile_init();
                 for (uint32_t i = 0; i < G; ++i) add_binary_tile(i, G + i, i);
 #else

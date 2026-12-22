@@ -13352,8 +13352,10 @@ class TriangleMultiplication(Module):
                                         or not x8(out_mc) or not self._x8t_out(add_to_input, stream32)):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
-                    # `trimul_bres_t2_fuse` (opt-in BH-only): fuse bmm_res -> L1 scatter -> retile -> t2pk.
-                    if (lever("trimul_bres_t2_fuse") and not is_wormhole()
+                    # `trimul_bres_t2_fuse` (opt-in; WH requires TT_BIO_WH_BRES_T2_FUSE=1):
+                    # fuse bmm_res -> L1 scatter -> retile -> t2pk.
+                    if (lever("trimul_bres_t2_fuse")
+                            and (not is_wormhole() or env_flag("TT_BIO_WH_BRES_T2_FUSE", False))
                             and c_done == 0 and int(a_chunk.shape[1]) == self._hidden and n_pairs // group == 1
                             and stream32 is x_in and g_out_fused is not None
                             and not x_normed and not add_to_input
