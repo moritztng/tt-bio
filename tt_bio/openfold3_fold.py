@@ -331,6 +331,43 @@ _OF3_BH_FAST_KNOBS = (
     ("openfold3_host_prep", "DEV_LQ", True),
     ("openfold3_fold", "SASA_PN", 200),
 )
+_OF3_WH_FAST_KNOBS = (
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("bmm_res", "W_TRID", True),
+    ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_host_prep", "COMPACT_APC", True),
+    ("openfold3_host_prep", "DEV_LQ", True),
+    ("openfold3_fold", "SASA_PN", 200),
+)
+# whx-of3-esmf dit64_ptpb (S11+S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed/non-finite, 1000 MHz on .110;
+# state/whx/grade-of3-s512-dit64_ptpb.md and grade-of3-s11-dit64_ptpb.md):
+# S512 -18.68% (31.809 -> 26.141 s, docking 24 -> 24/44, 0.900 A vs 2.278 A floor);
+# S11 -6.58% (pLDDT +0.0034, ipTM +0.0021, 9TY2 reproducible median 0.198 A vs 0.6 A kill bar).
+# openbind dit64 (wh_ob_dit64_g1 S11 + wh_ob_dit64_g512 S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed,
+# .103 1000 MHz; wh_ob_dit64_ab: 11.240 -> 10.501 s, -6.57%):
+# S11: CA-lDDT +0.0000, pLDDT -0.0001, ipTM +0.0002, docking 26 -> 26/44, pose med 0.160 A vs 1.055 A floor.
+# S512: CA-lDDT -0.0004, pLDDT +0.0001, ipTM -0.0007, docking 29 -> 29/44, pose med 0.369 A vs 0.483 A floor.
+_OF3_WH_FAST_DIT64 = frozenset({
+    "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig",
+    "dit_cond_l1", "dit_sig_cons", "adaln_at", "atom_dit_fuse",
+})
+WH_MODEL_LEVERS = {
+    "openfold3": (
+        WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
+    "openbind": (
+        WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
+}
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
@@ -883,7 +920,8 @@ class OpenFold3(Module):
         model's own Blackhole pair ``BH_MODEL_LEVERS[model]`` when it has one, and nothing
         else, the older bfp8 trunk is off inside the scope. ``model``: the family id the weights belong to (openfold3, openbind)."""
         if _T.is_wormhole():
-            normal, fast = WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS
+            normal, fast = WH_MODEL_LEVERS.get(
+                model, (WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS.get(model, frozenset()), WH_FAST_LEVERS))
         else:
             normal, fast = BH_MODEL_LEVERS.get(
                 model, (NORMAL_LEVERS | NORMAL_MODEL_LEVERS.get(model, frozenset()), FAST_LEVERS))
@@ -892,24 +930,40 @@ class OpenFold3(Module):
         self._bh_fast_knobs = (
             not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
         )
+        _wh_k_env = os.environ.get("TT_BIO_OF3_WH_KNOBS")
+        self._wh_fast_knobs = (
+            _T.is_wormhole() and model == "openfold3"
+            and (_wh_k_env == "1" if _wh_k_env is not None else _OF3_WH_FAST_DIT64 <= self._levers)
+        )
         with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
 
     @contextlib.contextmanager
     def bh_fast_scope(self):
-        """Apply verified OF3 Blackhole --fast module knobs for the duration of a build/fold."""
-        if not getattr(self, "_bh_fast_knobs", False):
+        """Apply verified OF3 Blackhole --fast (or opt-in WH) module knobs for the duration of a build/fold."""
+        if getattr(self, "_bh_fast_knobs", False):
+            knobs = _OF3_BH_FAST_KNOBS
+            nb_upd = _OF3_T1_NB_8
+        elif getattr(self, "_wh_fast_knobs", False):
+            knobs = _OF3_WH_FAST_KNOBS
+            # Promoted default-on for WH --fast: S512 44/44 + S11 220/220 bit-identical
+            # (0.000 A max dev); ab49a75053 WH 512 -4.4% (9.957 vs 10.417 s), 768 -8.3% (22.218 s).
+            nb_upd = _OF3_T1_NB_8 if os.environ.get("TT_BIO_OF3_WH_NB8") != "0" else None
+        else:
             yield
             return
         saved = []
-        for mod_name, attr, value in _OF3_BH_FAST_KNOBS:
+        for mod_name, attr, value in knobs:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
             saved.append((mod, attr, getattr(mod, attr)))
+            if attr == "T1_GATH_WR" and os.environ.get("TT_BIO_OF3_WH_T1_GWR"):
+                value = int(os.environ["TT_BIO_OF3_WH_T1_GWR"])
             setattr(mod, attr, value)
-        tt_mod = importlib.import_module("tt_bio.trimul_tail")
-        prev_nb = tt_mod.T1_NB
-        saved.append((tt_mod, "T1_NB", prev_nb))
-        tt_mod.T1_NB = {**dict(prev_nb), **_OF3_T1_NB_8}
+        if nb_upd is not None:
+            tt_mod = importlib.import_module("tt_bio.trimul_tail")
+            prev_nb = tt_mod.T1_NB
+            saved.append((tt_mod, "T1_NB", prev_nb))
+            tt_mod.T1_NB = {**dict(prev_nb), **nb_upd}
         try:
             yield
         finally:
@@ -1255,8 +1309,8 @@ class OpenFold3(Module):
                 for sample in samples
             ]
             if "z_ij_d" in shared:
-                li_d, lj_d, tables_d = shared["z_ij_d"]
-                for t in (li_d, lj_d, *tables_d):
+                li_d, lj_d, _tables_d = shared["z_ij_d"]
+                for t in (li_d, lj_d):
                     ttnn.deallocate(t)
             best_index = max(range(len(samples)), key=lambda i: confidence[i]["ranking_score"])
             dram_peak(f"confidence done [samples={len(samples)}]")

@@ -26,11 +26,21 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<28>();
     constexpr auto g_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto r_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+#ifdef MM_GRES_IN_GATE
+    constexpr auto ig_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
+#endif
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t g_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t r_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t g_col_off = get_common_arg_val<uint32_t>(3);
+#ifdef MM_GRES_IN_GATE
+    const uint32_t ig_addr = get_common_arg_val<uint32_t>(4);
+    const auto ig = TensorAccessor(ig_args, ig_addr);
+    constexpr uint32_t cb_o_raw = tt::CBIndex::c_7;
+    constexpr uint32_t cb_g_raw = tt::CBIndex::c_8;
+    constexpr uint32_t cb_xg = tt::CBIndex::c_9;
+#endif
 
     const uint32_t mx = my_x[0], my = my_y[0];
     uint32_t lx = 0, ly = 0;
@@ -62,6 +72,11 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* sem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     volatile tt_l1_ptr uint32_t* sem_valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
     const uint32_t valid_addr = get_semaphore(1);
+#ifdef MM_GRES_IN_GATE
+    volatile tt_l1_ptr uint32_t* sem_one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4));
+    const uint32_t one_addr = get_semaphore(4);
+    *sem_one = 1;
+#endif
 
     const uint32_t ry = phys_y[r_idx];
     const uint64_t mcast_base = (role == 1)
@@ -91,7 +106,58 @@ void kernel_main() {
         cb_push_back(cb_gate, 4);
 #endif
 
+#ifdef MM_GRES_IN_GATE
+        // Parallel-row preload: all NB cores in each row fetch their own x & ig slice simultaneously!
+        if (c_idx < NB) {
+            const uint32_t k0 = c_idx * KB;
+            cb_reserve_back(cb_o_raw, blk_tiles);
+            cb_reserve_back(cb_g_raw, blk_tiles);
+            const uint32_t po = get_write_ptr(cb_o_raw);
+            const uint32_t pg = get_write_ptr(cb_g_raw);
+            uint32_t po0 = po, po1 = po + KB * tb_x;
+            uint32_t pg0 = pg, pg1 = pg + KB * tb_x;
+            uint32_t base0 = row0 * KT + k0, base1 = row1 * KT + k0;
+            for (uint32_t k = 0; k < KB; ++k) {
+                noc_async_read_page(base0 + k, x, po0); po0 += tb_x;
+                noc_async_read_page(base1 + k, x, po1); po1 += tb_x;
+                noc_async_read_page(base0 + k, ig, pg0); pg0 += tb_x;
+                noc_async_read_page(base1 + k, ig, pg1); pg1 += tb_x;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_o_raw, blk_tiles);
+            cb_push_back(cb_g_raw, blk_tiles);
+        }
+#endif
         for (uint32_t b = 0; b < NB; ++b) {
+#ifdef MM_GRES_IN_GATE
+            cb_reserve_back(cb_in0, blk_tiles);
+            if (c_idx == b) {
+                cb_wait_front(cb_xg, blk_tiles);
+                const uint32_t src_ptr = get_read_ptr(cb_xg);
+                const uint32_t dst_ptr = get_write_ptr(cb_in0);
+                noc_semaphore_wait(sem_ready, ND);
+                noc_semaphore_set(sem_ready, 0);
+                noc_async_write(src_ptr, get_noc_addr(mx, my, dst_ptr), blk_bytes);
+                if (b > 0) {
+                    const uint64_t mc_l = get_noc_multicast_addr(phys_x[b - 1], ry, phys_x[0], ry, 0);
+                    noc_async_write_multicast(src_ptr, mc_l | dst_ptr, blk_bytes, b, true);
+                    noc_semaphore_set_multicast(one_addr, mc_l | valid_addr, b, false);
+                }
+                if (b + 1 < W_BAND) {
+                    if (b > 0) noc_async_writes_flushed();
+                    const uint64_t mc_r = get_noc_multicast_addr(phys_x[W_BAND - 1], ry, phys_x[b + 1], ry, 0);
+                    noc_async_write_multicast(src_ptr, mc_r | dst_ptr, blk_bytes, W_BAND - 1 - b, true);
+                    noc_semaphore_set_multicast(one_addr, mc_r | valid_addr, W_BAND - 1 - b, false);
+                }
+                noc_async_write_barrier();
+                cb_pop_front(cb_xg, blk_tiles);
+            } else {
+                noc_semaphore_set(sem_valid, 0);
+                noc_semaphore_inc(get_noc_addr(phys_x[b], ry, get_semaphore(0)), 1);
+                noc_semaphore_wait(sem_valid, 1);
+            }
+            cb_push_back(cb_in0, blk_tiles);
+#else
             cb_reserve_back(cb_in0, blk_tiles);
             if (role != 0) {
                 const uint32_t k0 = b * KB;
@@ -115,6 +181,7 @@ void kernel_main() {
                 noc_semaphore_wait(sem_valid, 1);
             }
             cb_push_back(cb_in0, blk_tiles);
+#endif
 
             if (b + 1 == NB) {
 #ifndef MM_GRES_SIG

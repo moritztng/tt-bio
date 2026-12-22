@@ -35,6 +35,7 @@ SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when z/w12/w3 are bf16)
 W8 = False          # True -> pack C=128 pair_trans_pb weights as bfloat8_b in tenstorrent.py
 ACT8 = 0            # bitmask: bit0=cb_x in bfp8, bit1=cb_hid in bfp8 (true bfp8 x bfp8 LoFi on BH)
+INTER_BF16 = 0      # 1 -> bf16 LN/fc3 intermediates even under bfp8 z/w (saves L1 + unlocks fc3_sep=1)
 BFP8_PRECISE = None # None -> True when z_out is bfp8
 W1_HALF = 1         # 1=w1 pre-scaled by 0.5 (4-instr/row pipelined SFPLUTFP32 SiLU)
 FAST_RSQRT = 1      # 1=10-bit approx + 1 Newton step (~20-bit fp32), 0=23-bit SQRT body,
@@ -58,6 +59,28 @@ _CACHE: dict = {}
 STATS = [0, 0, 0]     # (trans_only served, trans_pb served, declined)
 TRACE_CFG = 0         # 1 -> record every launch's derived configuration in LAST (diagnostic only)
 LAST: dict = {}
+
+# Verified Blackhole S=512 C_Z=256 C_H=1024 bfp8 config (1350 MHz: 1.2588 ms, pcc=0.999101, mae=0.03373).
+# Always keep rb >= cmp_batch (rb < cmp_batch produces NaN/Inf in reader/compute staging).
+C256_B8_CFG = dict(
+    cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2,
+    b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=2, sq_bf16=1, all_bf16=0, inter_bf16=1,
+    act8=3, bfp8_precise=True,
+    gate_fid="LoFi", fc1_fid="LoFi", fc2_fid="LoFi", fc3_fid="LoFi", mean_fid="HiFi2",
+    ln_fid="HiFi2", ln_rfid="HiFi2", ln_qfid="HiFi2", ln_cfid="HiFi2", ln_gfid="HiFi2",
+)
+
+
+# Verified Wormhole S=512 C_Z=256 C_H=1024 bfp8-weights HiFi2 config (ln1p=4 exact row-reduce mean + centered
+# variance, act8=0 bf16 activations, j_chunk=8: fixes ln1p=2 cancellation at non-zero mean, mu=5 max_abs
+# 3435.15 -> 0.0388, and runs faster: 4.916 ms med / 4.675 ms min vs ln2_a1 5.006 / 4.826 ms).
+C256_WH_CFG = dict(
+    cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True,
+    b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=1,
+    act8=0, bfp8_precise=True,
+    gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi2", mean_fid="HiFi2",
+    ln_fid="HiFi2", ln_rfid="HiFi2", ln_qfid="HiFi2", ln_cfid="HiFi2", ln_gfid="HiFi2",
+)
 
 
 def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16, half_w1: bool = True):
@@ -147,7 +170,7 @@ def _fid_name(fid) -> str:
 
 def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int, rb: int, wb: int,
               b_mode: int, fc3_sep: int, ln1p: int, sq_bf16: int, all_bf16: int, pb_fold: int, do_resid: bool,
-              zdtype=ttnn.bfloat16, act8: int = 0) -> int:
+              zdtype=ttnn.bfloat16, act8: int = 0, inter_bf16: int = 0) -> int:
     tb_bf = MG.tile_bytes(ttnn.bfloat16)
     tb_fp = MG.tile_bytes(ttnn.float32)
     tb_z = MG.tile_bytes(zdtype)
@@ -162,7 +185,7 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
     bf = gate_tiles + fc2_tiles + 2 * kt + 1
     fp = 1 if need_eps else 0
-    if all_bf16:
+    if all_bf16 or inter_bf16:
         bf += 3 * mb + (mb * kt if need_xc else 0) + mb * kt + (mb * ct if (do_resid and fc3_sep) else 0)
     else:
         fp += 3 * mb + (mb * kt if need_xc else 0) + (0 if sq_bf16 else mb * kt) + (mb * ct if (do_resid and fc3_sep) else 0)
@@ -195,7 +218,13 @@ def _hm_step(pb_out, hm: int, m: int) -> int:
 def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, mt, hm,
            mb, j_chunk, rb, wb, r_pace, mcast, u_stride, b_mode, fc3_sep, mm2x2_fc3,
            ln1p, sq_bf16, all_bf16, z_b8, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
-           pb_fid, mean_fid, pb_fold, do_resid, act8, bfp8_precise):
+           pb_fid, mean_fid, pb_fold, do_resid, act8, bfp8_precise,
+           inter_bf16=0, ln_fid=None, ln_rfid=None, ln_qfid=None, ln_cfid=None, ln_gfid=None):
+    ln_fid = ln_fid or LN_FIDELITY
+    ln_rfid = ln_rfid or LN_RFID
+    ln_qfid = ln_qfid or LN_QFID or ln_fid
+    ln_cfid = ln_cfid or LN_CFID or ln_fid
+    ln_gfid = ln_gfid or LN_GFID or ln_fid
     m = 1
     for d in list(z.padded_shape)[:-1]:
         m *= int(d)
@@ -290,11 +319,11 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("DO_RESID", "1" if do_resid else "0"),
         ("HM", "1" if hm else "0"),
         ("STAGE_MASK", str(STAGE_MASK)),
-        ("LN_FIDELITY", f"MathFidelity::{LN_FIDELITY}"),
-        ("LN_RFID", f"MathFidelity::{LN_RFID}"),
-        ("LN_QFID", f"MathFidelity::{LN_QFID or LN_FIDELITY}"),
-        ("LN_CFID", f"MathFidelity::{LN_CFID or LN_FIDELITY}"),
-        ("LN_GFID", f"MathFidelity::{LN_GFID or LN_FIDELITY}"),
+        ("LN_FIDELITY", f"MathFidelity::{ln_fid}"),
+        ("LN_RFID", f"MathFidelity::{ln_rfid}"),
+        ("LN_QFID", f"MathFidelity::{ln_qfid}"),
+        ("LN_CFID", f"MathFidelity::{ln_cfid}"),
+        ("LN_GFID", f"MathFidelity::{ln_gfid}"),
     ]
     if ABL:
         cdefs += [("ABL", str(ABL))]
@@ -317,8 +346,8 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
     need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
-    inter_dt = ttnn.bfloat16 if all_bf16 else ttnn.float32
-    tmp_dt = ttnn.bfloat16 if (all_bf16 or sq_bf16) else ttnn.float32
+    inter_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16) else ttnn.float32
+    tmp_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16 or sq_bf16) else ttnn.float32
 
     x_dt = ttnn.bfloat8_b if (act8 & 1) else ttnn.bfloat16
     hid_dt = ttnn.bfloat8_b if (act8 & 2) else ttnn.bfloat16
@@ -370,12 +399,41 @@ def pair_trans_pb(
     pb=None,
     pb_l1: bool = True,
     lofi: bool = False,
+    *,
+    cmp_batch=None,
+    j_chunk=None,
+    rb=None,
+    wb=None,
+    r_pace=None,
+    w_mcast=None,
+    b_mode=None,
+    fc3_sep=None,
+    mm2x2_fc3=None,
+    ln1p=None,
+    sq_bf16=None,
+    all_bf16=None,
+    inter_bf16=None,
+    act8=None,
+    bfp8_precise=None,
+    gate_fid=None,
+    fc1_fid=None,
+    fc2_fid=None,
+    fc3_fid=None,
+    mean_fid=None,
+    ln_fid=None,
+    ln_rfid=None,
+    ln_qfid=None,
+    ln_cfid=None,
+    ln_gfid=None,
 ):
     """Fused Transition(z) (+ optional APB._pair_bias)."""
     from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
-    if is_wormhole() or ops.taping():
+    import os as _os
+    if ops.taping():
         STATS[2] += 1
         return None
+    if is_wormhole() and lofi and _os.environ.get("TT_BIO_WH_PTPB_LOFI") != "1":
+        lofi = False
     if (z.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM
             or w12.dtype != w3.dtype or w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
@@ -398,9 +456,10 @@ def pair_trans_pb(
     mt = 1
     pb_out = None
     pb_args = None
+    act8 = int(ACT8 if act8 is None else act8)
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
-        if kt != 4:
+        if kt != 4 or z.dtype != ttnn.bfloat16 or w12.dtype != ttnn.bfloat16 or act8 != 0:
             STATS[2] += 1
             return None
         if len(pb) == 2:
@@ -419,43 +478,50 @@ def pair_trans_pb(
         hm = int(wpb.shape[-1])
         mt = shp[1] // TILE
 
-    mb = max(1, min(4, int(CMP_BATCH)))
-    j_chunk = min(nh, max(4, int(J_CHUNK)))
+    mb = max(1, min(4, int(CMP_BATCH if cmp_batch is None else cmp_batch)))
+    j_chunk = min(nh, max(4, int(J_CHUNK if j_chunk is None else j_chunk)))
     if nh % j_chunk != 0:
         j_chunk = 4
-    rb = max(1, int(RB))
-    wb = max(1, int(WB))
-    r_pace = int(R_PACE)
-    mcast = bool(W_MCAST) and grid[0] * grid[1] > 1
+    rb = max(mb, int(RB if rb is None else rb))
+    wb = max(1, int(WB if wb is None else wb))
+    r_pace = int(R_PACE if r_pace is None else r_pace)
+    mcast = bool(W_MCAST if w_mcast is None else w_mcast) and grid[0] * grid[1] > 1
     u_stride = _u_stride(2 * mt * mt, int(HM_U_STRIDE)) if hm else 1
-    b_mode = int(B_MODE)
-    fc3_sep = int(FC3_SEP)
-    mm2x2_fc3 = int(MM2X2_FC3)
-    ln1p = int(LN1P)
-    sq_bf16 = int(SQ_BF16)
-    act8 = int(ACT8)
+    b_mode = int(B_MODE if b_mode is None else b_mode)
+    fc3_sep = int(FC3_SEP if fc3_sep is None else fc3_sep)
+    mm2x2_fc3 = int(MM2X2_FC3 if mm2x2_fc3 is None else mm2x2_fc3)
+    ln1p = int(LN1P if ln1p is None else ln1p)
+    sq_bf16 = int(SQ_BF16 if sq_bf16 is None else sq_bf16)
+    inter_bf16_i = int(INTER_BF16 if inter_bf16 is None else inter_bf16)
     z_b8 = int(z.dtype == ttnn.bfloat8_b)
-    all_bf16 = int(ALL_BF16) if (
+    req_all_bf16 = ALL_BF16 if all_bf16 is None else all_bf16
+    all_bf16 = int(req_all_bf16) if (
         z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
         and w12.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
         and ln1p != 0 and (hm == 0 or pb_fold == 1)
     ) else 0
-    bfp8_precise = (z.dtype == ttnn.bfloat8_b) if BFP8_PRECISE is None else bool(BFP8_PRECISE)
+    req_precise = BFP8_PRECISE if bfp8_precise is None else bfp8_precise
+    bfp8_precise = (z.dtype == ttnn.bfloat8_b) if req_precise is None else bool(req_precise)
     w1_half = int(W1_HALF)
     fast_rsqrt = int(FAST_RSQRT)
     base_fid = _fid_name(fidelity)
     fc_default = "LoFi" if lofi else base_fid
-    gate_fid = _fid_name(GATE_FID)
-    fc1_fid = _fid_name(FC1_FID or fc_default)
-    fc2_fid = _fid_name(FC2_FID or fc_default)
-    fc3_fid = _fid_name(FC3_FID or fc_default)
+    gate_fid = _fid_name(GATE_FID if gate_fid is None else gate_fid)
+    fc1_fid = _fid_name((FC1_FID if fc1_fid is None else fc1_fid) or fc_default)
+    fc2_fid = _fid_name((FC2_FID if fc2_fid is None else fc2_fid) or fc_default)
+    fc3_fid = _fid_name((FC3_FID if fc3_fid is None else fc3_fid) or fc_default)
     pb_fid = _fid_name(PB_FID)
-    mean_fid = _fid_name(MEAN_FID)
+    mean_fid = _fid_name(MEAN_FID if mean_fid is None else mean_fid)
+    ln_fid_n = _fid_name(LN_FIDELITY if ln_fid is None else ln_fid)
+    ln_rfid_n = _fid_name(LN_RFID if ln_rfid is None else ln_rfid)
+    ln_qfid_n = _fid_name((LN_QFID if ln_qfid is None else ln_qfid) or ln_fid_n)
+    ln_cfid_n = _fid_name((LN_CFID if ln_cfid is None else ln_cfid) or ln_fid_n)
+    ln_gfid_n = _fid_name((LN_GFID if ln_gfid is None else ln_gfid) or ln_fid_n)
 
     cb_req = _cb_bytes(
         kt, nh, ct, w12.dtype, mb, j_chunk, hm, rb, wb,
         b_mode, fc3_sep, ln1p, sq_bf16, all_bf16, pb_fold, resid,
-        zdtype=z.dtype, act8=act8,
+        zdtype=z.dtype, act8=act8, inter_bf16=inter_bf16_i,
     )
     if hm:
         pb_shape = ttnn.Shape([1, hm, mt * TILE, mt * TILE])
@@ -488,7 +554,7 @@ def pair_trans_pb(
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
         b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
         gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
-        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL, STAGE_MASK,
+        inter_bf16_i, ln_fid_n, ln_rfid_n, ln_qfid_n, ln_cfid_n, ln_gfid_n, ABL, STAGE_MASK,
     )
     entry = _CACHE.get(key)
     entry_was_built = entry is None
@@ -498,6 +564,8 @@ def pair_trans_pb(
             kt, nh, ct, mt, hm, mb, j_chunk, rb, wb, r_pace, mcast, u_stride,
             b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, z_b8, w1_half, fast_rsqrt,
             gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid, act8, bfp8_precise,
+            inter_bf16=inter_bf16_i,
+            ln_fid=ln_fid_n, ln_rfid=ln_rfid_n, ln_qfid=ln_qfid_n, ln_cfid=ln_cfid_n, ln_gfid=ln_gfid_n,
         )
     addrs = (
         z.buffer_address(), w12.buffer_address(), w3.buffer_address(),

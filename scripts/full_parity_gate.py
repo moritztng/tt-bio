@@ -721,6 +721,9 @@ LEGS += [
         note="DiffDock-L 10-pose ensembles vs upstream's at four seeds on 2 PoseBusters "
              "complexes (10 and 31 heavy atoms), each complex's median under its own upstream "
              "seed floor; crystal RMSD reported beside it"),
+    Leg("cellgemma", "cellgemma", "cellgemma_parity", "", seeds=(0,),
+        note="CellGemma ttnn vs torch reference (non-multiple-of-32 prefill, intermediates, "
+             "KV-cached decode, DEG parser; tests/test_cellgemma_parity.py)"),
 ]
 
 LEGS_BY_ID = {l.id: l for l in LEGS}
@@ -1695,6 +1698,7 @@ DELEGATED_KINDS = {
     "rfd4_trunk": lambda rg: rg.run_rfd4_trunk(keep=False),
     "bc2_grad": lambda rg: rg.run_bc2_stack(keep=False),
     "diffdock_pose": lambda rg: rg.run_diffdock_pose(keep=False),
+    "cellgemma_parity": lambda rg: rg.run_cellgemma_parity(keep=False),
 }
 
 
@@ -2075,6 +2079,14 @@ def _rfd4_trunk_verdict(report: dict) -> tuple[str, str]:
     return ("PASS" if report.get("gate") else "GAP"), detail
 
 
+def _cellgemma_parity_verdict(report: dict) -> tuple[str, str]:
+    if report.get("tests") is None:
+        return "ERROR", str(report.get("error") or "no test counts")
+    passed = report["tests"] - report["failed"] - report["skipped"]
+    detail = f"{passed}/{report['tests']} cellgemma parity tests pass, {report['skipped']} skipped"
+    return ("PASS" if report.get("gate") else "GAP"), detail
+
+
 def _bc2_grad_verdict(report: dict) -> tuple[str, str]:
     if report.get("rel_l2") is None:
         return "ERROR", str(report.get("error") or "no device_vs_f64 reading")
@@ -2333,6 +2345,8 @@ def extract_verdict(leg: Leg, report: dict | None) -> tuple[str, str]:
         return _bc2_grad_verdict(report)
     if leg.kind == "diffdock_pose":
         return _diffdock_pose_verdict(report)
+    if leg.kind == "cellgemma_parity":
+        return _cellgemma_parity_verdict(report)
     if leg.kind == "pxdesign":
         return _pxdesign_featurizer_verdict(report)
     if leg.kind in ("rfd3", "af2ig"):

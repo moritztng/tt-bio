@@ -217,6 +217,8 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
         config=ttnn.WriterConfigDescriptor(),
     )
     fid, approx, _, full = ckc
+    from .tenstorrent import is_wormhole
+    rfid = "HiFi3" if (is_wormhole() and LN_RFID == "HiFi2") else LN_RFID
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"),
         source_type=src,
@@ -226,7 +228,7 @@ def _build(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm, mb, bblk, rb,
             ("CMP_BATCH", str(mb)),
             ("BBLK", str(bblk)),
             ("LN_FIDELITY", f"MathFidelity::{LN_FIDELITY}"),
-            ("LN_RFID", f"MathFidelity::{LN_RFID}"),
+            ("LN_RFID", f"MathFidelity::{rfid}"),
             ("LN_QFID", f"MathFidelity::{LN_QFID or LN_FIDELITY}"),
             ("LN_CFID", f"MathFidelity::{LN_CFID or LN_FIDELITY}"),
             ("LN_GFID", f"MathFidelity::{LN_GFID or LN_FIDELITY}"),
@@ -272,6 +274,7 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
     if hm_fold:
         w, beta = _folded_wb(gamma, beta, w, kt, hm)
     dev = x.device()
+    from .tenstorrent import is_wormhole
     if _cb_bytes(kt, nw, mb, hm, rb, wb) > _lcf(dev):
         STATS[2] += 1
         ttnn.deallocate(out)
@@ -286,7 +289,7 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
         kt, nw, mt, hm, hm_fold, tuple(grid),
         tuple(str(a) for a in ckc),
         float(eps), mb, bblk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
-        LN_FIDELITY, LN_RFID, LN_QFID, LN_CFID, LN_GFID, ABL,
+        LN_FIDELITY, LN_RFID, is_wormhole(), LN_QFID, LN_CFID, LN_GFID, ABL,
     )
     entry = _CACHE.get(key)
     if entry is None:
@@ -315,9 +318,9 @@ def _launch(x, w, gamma, beta, out, grid, ckc, eps, kt, nw, mt, hm):
 
 
 def pair_ln(x, gamma, beta, grid, eps=1e-5, memory_config=ttnn.L1_MEMORY_CONFIG, ckc=None):
-    """Fast Blackhole LayerNorm `x -> out` (same shape, bf16 TILE), or None if declined."""
-    from .tenstorrent import _l1_bank_share, is_wormhole
-    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=14):
+    """Fast pair LayerNorm `x -> out` (same shape, bf16 TILE), or None if declined."""
+    from .tenstorrent import _l1_bank_share
+    if not _check_common(x, gamma, beta, max_kt=14):
         STATS[2] += 1
         return None
     kt = int(x.shape[-1]) // TILE
@@ -341,8 +344,8 @@ def pair_ln_proj_hm(
     `x`: `[S, S, K]` (3D) or `[1, S, S, K]` (4D), bf16 TILE, `S % 32 == 0`, `K <= 448`.
     `w`: `[K, H]` bf16 TILE DRAM, `1 <= H <= 32`. Returns None if declined.
     """
-    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share, is_wormhole
-    if is_wormhole() or not _check_common(x, gamma, beta, max_kt=14):
+    from .tenstorrent import _PAIR_L1_CONSUMER_RESERVE, _l1_bank_share
+    if not _check_common(x, gamma, beta, max_kt=14):
         STATS[2] += 1
         return None
     if w.dtype != ttnn.bfloat16 or w.layout != ttnn.TILE_LAYOUT:

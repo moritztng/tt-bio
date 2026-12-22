@@ -662,15 +662,19 @@ class OF3Trunk(Module):
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
         tr = traces.get(key)
         if tr is not None:
+            if pair_mask is not None:
+                ttnn.copy(pair_mask, tr["pm"])
+            if attn_mask is not None:
+                ttnn.copy(attn_mask, tr["am"])
             for ci, (a, b) in enumerate(spans):
                 st = tr["spans"][ci]
-                ttnn.copy(s, st["s"])
-                ttnn.copy(z, st["z"])
+                ttnn.copy(s, tr["s"])
+                ttnn.copy(z, tr["z"])
                 if not (same_masks and os.environ.get("TT_BIO_OF3_PF_TRACE_SKIP_MASK", "0") == "1"):
-                    if pair_mask is not None:
-                        ttnn.copy(pair_mask, st["pm"])
-                    if attn_mask is not None:
-                        ttnn.copy(attn_mask, st["am"])
+                    if pair_mask is not None and tr.get("pm") is not None:
+                        ttnn.copy(pair_mask, tr["pm"])
+                    if attn_mask is not None and tr.get("am") is not None:
+                        ttnn.copy(attn_mask, tr["am"])
                 ttnn.execute_trace(dev, st["tid"], cq_id=0, blocking=False)
                 s, z = st["out"]
             if clone_out:
@@ -695,24 +699,27 @@ class OF3Trunk(Module):
             scratch = self.__dict__.get("_pf_trace_scratch")
             if scratch is None or scratch.dev is not dev:
                 scratch = self._pf_trace_scratch = TraceScratch(dev)
+            # Share one pristine input set across spans so chunked traces do not
+            # duplicate s/z/pm/am K times on 12 GiB Wormhole DRAM.
+            s_buf = ttnn.clone(s)
+            z_buf = ttnn.clone(z)
+            pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
+            am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+            span_entries = []
             # Run eager once per span to measure DRAM rise and advance (s, z).
             s_cur, z_cur = s, z
             max_rise = 0
             for (a, b) in spans:
-                s_buf = ttnn.clone(s_cur)
-                z_buf = ttnn.clone(z_cur)
-                pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
-                am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
                 blks = self.pairformer.blocks[a:b]
                 fn = call_fn if call_fn is not None else (
                     lambda s_, z_, pm_, am_, bl=blks: self._run_pf_slice(bl, s_, z_, pm_, am_)
                 )
-                def _probe(fn=fn, sb=s_buf, zb=z_buf, pb=pm_buf, ab=am_buf):
+                def _probe(fn=fn, sb=s_cur, zb=z_cur, pb=pm_buf, ab=am_buf):
                     return fn(ttnn.clone(sb), ttnn.clone(zb), pb, ab)
                 ttnn.synchronize_device(dev)
                 out_p, rise = dram_rise(dev, _probe)
                 max_rise = max(max_rise, rise)
-                span_entries.append(dict(a=a, b=b, fn=fn, s=s_buf, z=z_buf, pm=pm_buf, am=am_buf))
+                span_entries.append(dict(a=a, b=b, fn=fn))
                 s_cur, z_cur = out_p
             # Re-measure / capture all spans inside one TraceScratch hole.
             need = max_rise + max_rise // 4 + scratch.CHUNK
@@ -723,19 +730,17 @@ class OF3Trunk(Module):
             runs = []
             for ci, e in enumerate(span_entries):
                 def _cap(ci=ci, e=e):
-                    s_in = ttnn.clone(e["s"])
-                    z_in = ttnn.clone(e["z"])
-                    held[ci]["out"] = e["fn"](s_in, z_in, e["pm"], e["am"])
+                    s_in = ttnn.clone(s_buf)
+                    z_in = ttnn.clone(z_buf)
+                    held[ci]["out"] = e["fn"](s_in, z_in, pm_buf, am_buf)
                 runs.append(_cap)
             def _settle():
                 pass
             tids = scratch.capture(need, max(need, 6 * need // 4), runs, settle=_settle)
             if tids is None:
                 raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for pf_trace")
-            saved = []
-            for ci, e in enumerate(span_entries):
-                saved.append(dict(tid=tids[ci], s=e["s"], z=e["z"], pm=e["pm"], am=e["am"], out=held[ci]["out"]))
-            traces[key] = dict(spans=saved)
+            saved = [dict(tid=tids[ci], out=held[ci]["out"]) for ci in range(len(span_entries))]
+            traces[key] = dict(spans=saved, s=s_buf, z=z_buf, pm=pm_buf, am=am_buf)
             print(f"[pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
             return s_cur, z_cur
         except Exception as exc:

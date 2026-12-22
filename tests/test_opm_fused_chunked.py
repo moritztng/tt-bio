@@ -22,8 +22,10 @@ def test_opm_fused_chunked_lever_and_l1_budget(monkeypatch):
             assert OF._chunked_l1_bytes(*cfg, kt, has_resid) <= OF._L1_BUDGET
 
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
-    assert OF.eligible_chunked(None, None, None, None, None, 512, 512, 448) == "wormhole"
+    assert OF._l1_budget() == OF._WH_L1_BUDGET
+    assert OF.eligible_chunked(None, None, None, None, None, 512, 512, 448) == "nodev"
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert OF._l1_budget() == OF._L1_BUDGET
     assert OF.eligible_chunked(None, None, None, None, None, 512, 512, 448) == "nodev"
 
     class _Dummy:

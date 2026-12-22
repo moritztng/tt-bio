@@ -598,7 +598,25 @@ MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | 
 # Protenix-v2 grades into its --fast sets, triangle attention cost Mol-1 0.04-0.05 ipTM on both chips and flipped 9W8A
 # seed 103 off its interface on Wormhole, and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1
 # takes none of it. Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md and state/pvd-wh-mol1.md.
-MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
+# Wormhole fast g11 pack (36 levers ported from Blackhole 2.5x Mol-1 to Wormhole 8x8/7x8 grids, graded PASS on both
+# S11 and S512, 44/44 paired folds each, 0 failed/non-finite, UF-EV-A5-GWH02, state/whx/MOL1-DDEV2.md):
+# - S11: top-pose median 0.262 A (A/A 0.752 A, 0/11 > own A/A, repro 4/11 0.049 A vs 0.6 A), docking 32/44 vs 32/44,
+#   DockQ +0.0023 [-0.0003, +0.0052], CA-lDDT +0.0000 [-0.0002, +0.0003], TM +0.0008, pLDDT +0.0003, ipTM +0.0052.
+# - S512: top-pose median 0.308 A (A/A 1.359 A, repro 3/11 0.074 A vs 0.6 A), docking 32/44 vs 32/44,
+#   DockQ -0.0073 [-0.0181, +0.0002], CA-lDDT -0.0010 [-0.0036, +0.0018], TM +0.0021, pLDDT -0.0007.
+# 9TH6_512 --fast (AICLK med 1000 MHz, s=5): 164.60 -> 130.91 s (1.26x vs origin/main --fast, 1.41x vs normal 184.15 s).
+MOL1_WH_G11 = frozenset({
+    "apb_ln", "apb_qkvf_bf16",
+    "dit_act_l1", "dit_act_l1_tok", "dit_bias8",
+    "dit_cond_l1", "dit_cond_l1_b1", "dit_cond_sh8", "dit_ew_f32",
+    "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_gres_64", "dit_qkvf_h2",
+    "dit_qkvg_64", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_w8",
+    "opm_fused_chunked", "opm_prologue", "pz_device", "relp_gather",
+    "triatt_k1", "triatt_ln", "triatt_sdpa_tail", "triatt_tail_wh_noc",
+    "trimul_bres_wh_dram", "trimul_t1_or",
+    "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
+})
+MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11
 # Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
 # kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
 # S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,
@@ -2057,12 +2075,12 @@ class DiffusionModule(_KeyedWeights):
                 self._dit[-1][1].enable_recentre()
             if self._dit_lp is not None:
                 self._dit[-1][1].enable_lowp(self._dit_lp)
-            elif (not _T.is_wormhole() and _T.lever("dit_gres_96")
+            elif (_T.lever("dit_gres_64" if _T.is_wormhole() else "dit_gres_96")
                   and self._dit_dtype == ttnn.bfloat16):
                 _ac = self._dit[-1][1]._ckc
                 if not bool(getattr(_ac, "fp32_dest_acc_en", False)):
-                    # matmul_gate_add_8x12v3 requires fp32 DST accumulation; restore it here so
-                    # acc_off does not silently disable dit_gres_96 on Blackhole bf16 token DiTs.
+                    # matmul_gate_add_{8x8,8x12v3} require fp32 DST accumulation; restore it here so
+                    # acc_off does not silently disable them on bf16 token DiTs.
                     self._dit[-1][1]._ckc = ttnn.init_device_compute_kernel_config(
                         self.dev.arch(), math_fidelity=getattr(_ac, "math_fidelity", ttnn.MathFidelity.HiFi4),
                         math_approx_mode=bool(getattr(_ac, "math_approx_mode", False)),
@@ -2087,17 +2105,20 @@ class DiffusionModule(_KeyedWeights):
         fc12g_96 = (not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
                     and lp is None and self._dit_dtype == ttnn.bfloat16
                     and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9)
+        fc12g_64 = (_T.is_wormhole() and _T.lever("dit_fc12g_b2a_64")
+                    and lp is None and self._dit_dtype == ttnn.bfloat16
+                    and _T.COMPUTE_GRID_MAIN[0] >= 8 and _T.COMPUTE_GRID_MAIN[1] >= 8)
         for _, _, _, A, Cc in self._dit:
             if not shoist:
                 for pre in (A + "linear_a_last.", Cc + "linear_s."):
                     wtt(pre + "weight"); wtt(pre + "bias", False)
             for k in ("linear_nobias_a1.weight", "linear_nobias_a2.weight", "linear_nobias_b.weight"):
                 self._w_tt_lp(Cc + k) if lp else wtt(Cc + k)
-            if (fc12g_96
+            if ((fc12g_96 or fc12g_64)
                     and tuple(self._w[Cc + "linear_nobias_a1.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_a2.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_b.weight"].shape) == (768, 1536)):
-                self._dit_w2_12(Cc, self._dit_dtype)
+                self._dit_w2_12(Cc, self._dit_dtype) if fc12g_96 else self._dit_w2_8(Cc, ttnn.bfloat8_b)
 
 
     def _up_dit(self, t):
@@ -2145,7 +2166,7 @@ class DiffusionModule(_KeyedWeights):
                               (self._w_tt_dit(bkey, False, self.dtype) if bkey else None),
                               epsilon=1e-5, compute_kernel_config=self._dit_ckc)
 
-    def _atom_cond(self, cond):
+    def _atom_cond(self, cond, compute_terms=True):
         """Hoist the t-INDEPENDENT diffusion conditioning out of the per-step denoise.
         The single-conditioning base, the atom-encoder single c_la, and the windowed
         atom-pair p (+ small_mlp) depend ONLY on the trunk outputs -- not on x_noisy or
@@ -2185,7 +2206,8 @@ class DiffusionModule(_KeyedWeights):
         mtf = cond["mask_trunked"].float()
         cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf)
         cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf)
-        self._atom_terms(cond)
+        if compute_terms:
+            self._atom_terms(cond)
 
     def _atom_terms(self, cond):
         """Both atom transformers' conditioning terms (AtomTransformer.cond_terms) from c_la,
@@ -2248,7 +2270,7 @@ class DiffusionModule(_KeyedWeights):
 
         # 3) token DiT (fp32 host; precision-limited on-device, see class docstring)
         # per-block pair bias depends only on pair_z (fixed across steps) -> precomputed once
-        if self.device_dit and cond.get("dit_z") is not None:
+        if self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None):
             if "dit_block_biases" not in cond:   # precompute per-block pair biases ONCE per fold
                 cond["dit_block_biases"] = self._dit_block_biases(
                     cond["dit_z"], cond.get("structural_pair_attn_bias"))
@@ -2393,9 +2415,11 @@ class DiffusionModule(_KeyedWeights):
 
     def rollout_ok(self, cond, M):
         """Whether `rollout_device` can run this fold: the traced path's own conditions (device DiT,
-        biases resident), one chunk of one target."""
+        biases resident), one chunk (single-target or merged multi-target batch)."""
         self._atom_cond(cond)
-        if not (self.device_dit and cond.get("dit_z") is not None) or "_members" in cond:
+        if (not (self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None))
+                or ("_members" in cond and not cond.get("_same_n_real", False)
+                    and "n_real_atoms_list" not in cond)):
             return False
         if "dit_block_biases" not in cond:
             cond["dit_block_biases"] = self._dit_block_biases(
@@ -2445,8 +2469,13 @@ class DiffusionModule(_KeyedWeights):
             return (cached[0], cached[1], host(R), host(tr), eps_h)
 
         x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
+        nr_list = cond.get("n_real_atoms_list")
         mrow_h = torch.zeros(M, 1, N)
-        mrow_h[:, :, :N_real] = 1.0 / N_real
+        if nr_list is not None and len(nr_list) == M:
+            for b_i, nr_b in enumerate(nr_list):
+                mrow_h[b_i, :, :int(nr_b)] = 1.0 / int(nr_b)
+        else:
+            mrow_h[:, :, :N_real] = 1.0 / N_real
         mrow = up(mrow_h)
         first = inputs(0)
         st_sc = [ttnn.to_device(v, dev) for v in first[0]]
@@ -2534,7 +2563,7 @@ class DiffusionModule(_KeyedWeights):
         parked on the host, or for a chunk whose M differs from the captured one (the short
         tail of a chunked step), so a step never recaptures."""
         self._atom_cond(cond)
-        if not (self.device_dit and cond.get("dit_z") is not None):
+        if not (self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None)):
             return self.denoise(x_noisy, t_hat, cond)
         if "dit_block_biases" not in cond:
             cond["dit_block_biases"] = self._dit_block_biases(
@@ -2680,6 +2709,22 @@ class DiffusionModule(_KeyedWeights):
             cache[key] = v
         return v
 
+    def _dit_w2_8(self, prefix, dtype=ttnn.bfloat8_b):
+        """Interleaved 2-product SwiGLU weights [768, 3072] for 8x8 WH dit_mcast.fc12g_b2a_8x8."""
+        cache = self.__dict__.setdefault("_wc_dit_fc12_8x8", _T.LazyWeights())
+        key = (prefix, dtype)
+        v = cache.get(key)
+        if v is None:
+            from . import dit_mcast
+            w_a1 = self._w[prefix + "linear_nobias_a1.weight"].t().float()
+            w_a2 = self._w[prefix + "linear_nobias_a2.weight"].t().float()
+            packed = dit_mcast.interleave_w2_8x8(w_a1, w_a2)
+            v = ttnn.from_torch(
+                packed.to(torch.bfloat16) if dtype == ttnn.bfloat16 else packed,
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=dtype)
+            cache[key] = v
+        return v
+
     def _dit_block_biases(self, z_dev, extra_attn_bias=None):
         """Per-block DiT attention pair biases, computed ONCE per fold from z_dev=LN(pair_z).
         Each block's bias is a pure function of pair_z (fixed across all sampling steps), so
@@ -2749,9 +2794,27 @@ class DiffusionModule(_KeyedWeights):
                 if b_pad is not b_p:
                     ttnn.deallocate(b_p)
                     b_p = b_pad
+            # dit_bias8: cast fused bf16 biases to bfp8 when unpadded keys stay 16-aligned (matches tenstorrent.py).
+            use_b8 = (
+                _T.lever("dit_bias8")
+                and b_p.dtype == ttnn.bfloat16
+                and (to == NT or NT % 16 == 0)
+                and raw_nt % 16 == 0
+            )
+            if use_b8:
+                b_8 = ttnn.typecast(b_p, ttnn.bfloat8_b)
+                ttnn.deallocate(b_p)
+                b_p = b_8
             biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
             ttnn.deallocate(b_p)
         else:
+            raw_nt = int(z_dev.shape[-2])
+            use_b8 = (
+                _T.lever("dit_bias8")
+                and self._dit_dtype == ttnn.bfloat16
+                and (to == NT or NT % 16 == 0)
+                and raw_nt % 16 == 0
+            )
             biases = []
             for (_, apb, _, _, _) in self._dit:
                 b = apb.compute_bias(z_dev)
@@ -2760,7 +2823,15 @@ class DiffusionModule(_KeyedWeights):
                 fb = apb.finish_bias(b)
                 if fb is not b:
                     ttnn.deallocate(b)
-                biases.append(place(_T.pad_dit_bias(fb, NT, to), reserve))
+                bp = _T.pad_dit_bias(fb, NT, to)
+                if use_b8 and bp.dtype == ttnn.bfloat16:
+                    b8 = ttnn.typecast(bp, ttnn.bfloat8_b)
+                    if bp is not fb:
+                        ttnn.deallocate(bp)
+                    else:
+                        ttnn.deallocate(fb)
+                    bp = b8
+                biases.append(place(bp, reserve))
             # z_dev's only reader was this loop, and the room it frees takes parked biases back.
             ttnn.deallocate(z_dev)
         if not fits:
@@ -2839,33 +2910,48 @@ class DiffusionModule(_KeyedWeights):
                   gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
             fused_fc12 = None
-            if (gres and lp is None and not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
+            _use_fc12_96 = (not _T.is_wormhole() and _T.lever("dit_fc12g_b2a_96")
+                            and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9)
+            _use_fc12_64 = (_T.is_wormhole() and _T.lever("dit_fc12g_b2a_64")
+                            and _T.COMPUTE_GRID_MAIN[0] >= 8 and _T.COMPUTE_GRID_MAIN[1] >= 8)
+            if (gres and lp is None and (_use_fc12_96 or _use_fc12_64)
                     and an2.dtype == ttnn.bfloat16 and ao.dtype == ttnn.bfloat16
-                    and _T.COMPUTE_GRID_MAIN[0] >= 11 and _T.COMPUTE_GRID_MAIN[1] >= 9
                     and NP >= 512 and NP % 512 == 0
                     and int(an2.padded_shape[-1]) == 768
                     and int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_a2.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
                 from . import dit_mcast
-                w2_12 = self._dit_w2_12(Cc, self._dit_dtype)
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=self._dit_dtype)
                           if self._dit_fp32 else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.HiFi2 if _T.lever("dit_hifi2")
+                fc_fid = (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                           else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4))
-                # fc12g_b2a_8x12 requires fp32 DST accumulation; keep it on even under acc_off.
+                # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
                 fc_ckc = (ckc_b if (bool(getattr(ckc_b, "fp32_dest_acc_en", False))
                                     and getattr(ckc_b, "math_fidelity", None) == fc_fid)
                           else ttnn.init_device_compute_kernel_config(
                               self.dev.arch(), math_fidelity=fc_fid,
                               math_approx_mode=bool(getattr(ckc_b, "math_approx_mode", False)),
                               fp32_dest_acc_en=True, packer_l1_acc=True))
-                fused_fc12 = dit_mcast.fc12g_b2a_8x12(
-                    an2, w2_12, w_b_fc, tuple(W(wide[2], 2 * _bi + 1)), ao, fc_ckc,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    exact_partials=not _T.lever("dit_fc12g_f32"),
-                    mul_fpu=_T.lever("dit_fc12g_fpu"),
-                    two_prod=True)
+                _gw = W(wide[2], 2 * _bi + 1)
+                if _use_fc12_96:
+                    w2_12 = self._dit_w2_12(Cc, self._dit_dtype)
+                    fused_fc12 = dit_mcast.fc12g_b2a_8x12(
+                        an2, w2_12, w_b_fc, tuple(_gw), ao, fc_ckc,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not _T.lever("dit_fc12g_f32"),
+                        mul_fpu=_T.lever("dit_fc12g_fpu"),
+                        two_prod=True)
+                else:
+                    # fc12g_b2a_8x8 requires mul_fpu=True on WH (FP32 DST + FPU ELWMUL) and bfp8 weights for m_chunks>1.
+                    w2_8 = self._dit_w2_8(Cc, ttnn.bfloat8_b)
+                    fused_fc12 = dit_mcast.fc12g_b2a_8x8_2b(
+                        an2, w2_8, w_b_fc, tuple(_gw), ao, fc_ckc,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not _T.lever("dit_fc12g_f32"),
+                        mul_fpu=True,
+                        sig_gate=isinstance(_gw, _T._SigColWin),
+                        sig_bf16=isinstance(_gw, _T._SigBf16ColWin))
                 if fused_fc12 is not None:
                     ttnn.deallocate(an2)
                     ttnn.deallocate(ao)
@@ -3044,7 +3130,7 @@ class DiffusionModule(_KeyedWeights):
         a_tok = ttnn.add(a_tok, s_bias)                                       # (M,NT,768), s_bias bcast
 
         # 3) token DiT (device_dit path): M-leading a_t; per-block biases broadcast.
-        if self.device_dit and cond.get("dit_z") is not None:
+        if self.device_dit and (cond.get("dit_block_biases") is not None or cond.get("dit_z") is not None):
             if "dit_block_biases" not in cond:
                 cond["dit_block_biases"] = self._dit_block_biases(
                     cond["dit_z"], cond.get("structural_pair_attn_bias"))
@@ -4380,9 +4466,11 @@ class Protenix:
 
     @_under_size_levers
     def fold_many(self, feats_list, *, n_step=200, seed=None, progress_fn=None,
-                  return_confidence=False, n_cycles=None):
+                  return_confidence=False, n_cycles=None, trace=False,
+                  distogram=False, return_logits=False, confidence_later=False):
         """Fold B targets with ONE batched diffusion trajectory. Returns a list of B coord
-        tensors (1,N,3), or (coords, confs) when return_confidence.
+        tensors (1,N,3), or (coords, confs) when return_confidence (``confs`` is a
+        zero-argument callable when ``confidence_later=True``).
 
         The trunk runs per target: its pair ops already fill the grid at production N, so a
         batch dimension buys nothing there (measured: per-prediction cost at B=8 is 0.93x for
@@ -4391,42 +4479,95 @@ class Protenix:
         stacked on the sampler's multiplicity axis and one denoise per step covers all B.
 
         All targets must share the atom count and the token count; bucket before calling.
-        Each member draws its own host RNG stream, so member b sees exactly the noise
-        fold(feats_list[b], seed=seed) would have drawn alone.
+        `seed` may be one int/None or a length-B sequence of per-member seeds, so member b
+        sees exactly the noise fold(feats_list[b], seed=seed[b]) would have drawn alone.
         """
         B = len(feats_list)
+        member_seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed] * B
+        if len(member_seeds) != B:
+            raise ValueError(f"fold_many seed length {len(member_seeds)} != batch {B}")
         if B > 1:
+            if trace:
+                _T.require_trace_region("fold_many(trace=True)")
             _T.program_cache_for(tuple(_T.input_shapes(f) for f in feats_list), self.dev)
         if B == 1:
-            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=seed,
+            out = self.fold(feats_list[0], n_step=n_step, n_sample=1, seed=member_seeds[0],
                             progress_fn=progress_fn, return_confidence=return_confidence,
-                            n_cycles=n_cycles)
-            return ([out[0]], [out[1]]) if return_confidence else [out]
-        conds, auxs = [], []
-        for feats in feats_list:
-            cond, aux = self._trunk_cond(
-                feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
-                return_confidence=return_confidence, dev_z_budget=B,
-            )
-            conds.append(cond)
-            auxs.append(aux)
-        merged = merge_conds(self.diffusion, conds)
-        N = auxs[0]["N"]
-        # One batched forward per step: the merged conditioning covers all B members, so the
-        # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
-        # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
-        coords = edm_sample(self.diffusion, merged, N, n_step=n_step, multiplicity=B,
-                            max_parallel_samples=B, member_seeds=[seed] * B,
-                            progress_fn=progress_fn)
-        out = [coords[b:b + 1] for b in range(B)]
+                            n_cycles=n_cycles, trace=trace, return_logits=return_logits,
+                            confidence_later=confidence_later)
+            if not return_confidence:
+                return [out]
+            coords1, conf1 = out
+            if confidence_later:
+                return [coords1], (lambda c=conf1: [c()])
+            return [coords1], [conf1]
         from .esmc import _free_ttnn_tensors
-        _free_ttnn_tensors((merged, conds))     # sampler state, as in fold()
+        conds, auxs = [], []
+        merged = None
+        try:
+            for b, feats in enumerate(feats_list):
+                cond, aux = self._trunk_cond(
+                    feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=member_seeds[b],
+                    return_confidence=return_confidence,
+                    want_distogram=bool(distogram or return_logits),
+                    dev_z_budget=B,
+                )
+                # Materialize per-block DiT biases per member so dit_z leaves DRAM before the next trunk.
+                if self.diffusion.device_dit and cond.get("dit_z") is not None and "dit_block_biases" not in cond:
+                    cond["dit_block_biases"] = self.diffusion._dit_block_biases(
+                        cond["dit_z"], cond.get("structural_pair_attn_bias"))
+                    dz = cond.pop("dit_z", None)
+                    if dz is not None and hasattr(dz, "storage_type") and dz.storage_type() == ttnn.StorageType.DEVICE:
+                        ttnn.deallocate(dz)
+                zb = aux.get("z_base")
+                if zb is not None:
+                    zb_val = zb.result() if hasattr(zb, "result") else zb
+                    if zb_val is not None and hasattr(zb_val, "storage_type") and zb_val.storage_type() == ttnn.StorageType.DEVICE:
+                        zb_bytes = _T._padded_bytes(tuple(int(d) for d in zb_val.shape), 2)
+                        zb_val = _T.place_by_reserve(zb_val, max(4 * zb_bytes, 2 << 30))
+                    aux["z_base"] = hostlane.done(zb_val)
+                conds.append(cond)
+                auxs.append(aux)
+            merged = merge_conds(self.diffusion, conds)
+            _free_merged_conds(merged, conds)
+            conds.clear()
+            N = auxs[0]["N"]
+            # One batched forward per step: the merged conditioning covers all B members, so the
+            # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
+            # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
+            coords = edm_sample(self.diffusion, merged, N, n_step=n_step, multiplicity=B,
+                                max_parallel_samples=B, member_seeds=member_seeds,
+                                trace=trace, progress_fn=progress_fn)
+        except Exception:
+            _free_ttnn_tensors((merged, conds))
+            for a in auxs:
+                zb = a.get("z_base")
+                if zb is not None:
+                    try:
+                        _free_ttnn_tensors(zb.result())
+                    except Exception:
+                        pass
+            raise
+        out = [coords[b:b + 1, :auxs[b]["N"]] for b in range(B)]
+        _free_ttnn_tensors(merged)     # sampler state, as in fold()
         if not return_confidence:
             return out
         if progress_fn:
             progress_fn("confidence")
-        confs = [self._confidence_for(auxs[b], feats_list[b], out[b][0]) for b in range(B)]
-        return out, confs
+        conf_items = []
+        for b in range(B):
+            ax = auxs[b]
+            zb = ax["z_base"]
+            if zb is not None:
+                zv = zb.result() if hasattr(zb, "result") else zb
+                zb = hostlane.done(_T.host_unpark(zv)) if zv is not None else None
+            conf_items.append(self._confidences(
+                ax["s_inputs"], ax["s_trunk"], ax["z_trunk"], zb,
+                [out[b][0]], feats_list[b], keep_logits=return_logits,
+                distogram=distogram, later=confidence_later, pre_dist=ax["pre_dist"]))
+        if confidence_later:
+            return out, (lambda items=conf_items: [fn()[0] for fn in items])
+        return out, [c[0] for c in conf_items]
 
     def _confidence_for(self, aux, feats, coords):
         """Confidence head for one prediction's coords (N,3). Same device/host split and the
@@ -4482,11 +4623,12 @@ class Protenix:
             z_trunk = hostlane.done(None)
         elif (ch.device_confidence_enabled() and NT >= 128
               and z_tt.dtype == ttnn.bfloat16
-              and z_tt.volume() * 2 * dev_z_budget
-              <= _T.concat_host_bytes() // (8 if dev_z_budget == 1 else 4)):
+              and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes()):
             # Keep trunk z on device across the seam: build resident bf16 z_base (and
             # distogram logits if requested) directly from z_tt before _diffusion_pair_cond
             # consumes and deallocates z_tt, avoiding the full (Np, Np, C_Z) PCIe round trip.
+            # Safe under fold_many (dev_z_budget > 1) because z_tt is freed before the next
+            # member starts and fold_many parks z_base via place_by_reserve when DRAM tightens.
             z_base = hostlane.done(ch.z_base_from_device(s_inputs, z_tt, NT))
             if want_distogram:
                 pre_dist = hostlane.done(self.distogram_logits_device(z_tt, NT))
@@ -5631,9 +5773,17 @@ def merge_conds(diffusion_module, conds):
     on this path) come from member 0.
     """
     B = len(conds)
+    batch_dit_bias = (
+        B > 1
+        and diffusion_module.device_dit
+        and all(c.get("dit_z") is not None and "dit_block_biases" not in c
+                and c.get("structural_pair_attn_bias") is None for c in conds)
+        and diffusion_module._dit_bias_fused_pack() is not None
+    )
     for c in conds:
-        diffusion_module._atom_cond(c)
-        if diffusion_module.device_dit and c.get("dit_z") is not None and "dit_block_biases" not in c:
+        diffusion_module._atom_cond(c, compute_terms=(B == 1))
+        if (not batch_dit_bias and diffusion_module.device_dit
+                and c.get("dit_z") is not None and "dit_block_biases" not in c):
             c["dit_block_biases"] = diffusion_module._dit_block_biases(
                 c["dit_z"], c.get("structural_pair_attn_bias"))
     N = conds[0]["c_l"].shape[0]
@@ -5644,25 +5794,137 @@ def merge_conds(diffusion_module, conds):
                 f"batch member {i} has (atoms, tokens) "
                 f"({c['c_l'].shape[0]}, {c['s_inputs'].shape[0]}), member 0 has ({N}, {NT}); "
                 "bucket targets by shape before batching")
-    cat = lambda ts: ttnn.to_layout(ttnn.concat(ts, dim=0), ttnn.TILE_LAYOUT)
+
+    def cat(ts):
+        out = ttnn.concat(ts, dim=0)
+        return out if out.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(out, ttnn.TILE_LAYOUT)
+
+    def _free_list(ts):
+        seen = set()
+        for t in ts:
+            if isinstance(t, ttnn.Tensor) and id(t) not in seen:
+                seen.add(id(t))
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+
     m = dict(conds[0])
-    m["c_la_dev"] = cat([ttnn.reshape(c["c_la_dev"], (1, N, 128)) for c in conds])
-    m["ss_base"] = cat([ttnn.reshape(c["ss_base"], (1, NT, c["ss_base"].shape[-1])) for c in conds])
-    m["Smean_dev"] = cat([ttnn.reshape(c["Smean_dev"], (1, NT, N)) for c in conds])
-    m["S_dev"] = cat([ttnn.reshape(c["S_dev"], (1, N, NT)) for c in conds])
-    m["p_dev"] = cat([c["p_dev"] for c in conds])
+    for key, shape in (
+        ("c_la_dev", (1, N, 128)),
+        ("ss_base", (1, NT, conds[0]["ss_base"].shape[-1])),
+        ("Smean_dev", (1, NT, N)),
+        ("S_dev", (1, N, NT)),
+    ):
+        raw = [c[key] for c in conds]
+        m[key] = cat([ttnn.reshape(t, shape) for t in raw])
+        _free_list(raw)
+    raw = [c["p_dev"] for c in conds]
+    m["p_dev"] = cat(raw)
+    _free_list(raw)
     for key in ("atxE_bias", "atxD_bias"):
         z_pre = [c[key][0] for c in conds]
-        m[key] = ([cat([z[b] for z in z_pre]) for b in range(len(z_pre[0]))],
-                  None if conds[0][key][1] is None else cat([c[key][1] for c in conds]))
-    if conds[0].get("dit_block_biases") is not None:
-        m["dit_block_biases"] = [cat([_T.host_unpark(c["dit_block_biases"][b]) for c in conds])
-                                 for b in range(len(conds[0]["dit_block_biases"]))]
+        merged_z = []
+        for b in range(len(z_pre[0])):
+            raw = [z[b] for z in z_pre]
+            merged_z.append(cat(raw))
+            _free_list(raw)
+        if conds[0][key][1] is None:
+            merged_m = None
+        else:
+            raw = [c[key][1] for c in conds]
+            merged_m = cat(raw)
+            _free_list(raw)
+        m[key] = (merged_z, merged_m)
+    if batch_dit_bias:
+        raw_z = [c["dit_z"] for c in conds]
+        z_all = cat(raw_z)
+        _free_list(raw_z)
+        m.pop("dit_z", None)
+        m["dit_block_biases"] = diffusion_module._dit_block_biases(z_all)
+    elif conds[0].get("dit_block_biases") is not None:
+        # Merge block-by-block, freeing each member's unmerged bias and any host-unpark copy
+        # immediately, and parking merged blocks by reserve so peak DRAM stays ~1x instead of 2x.
+        n_blocks = len(conds[0]["dit_block_biases"])
+        sample_b = conds[0]["dit_block_biases"][0]
+        bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
+        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape)[1:]), bpe)
+        merged_biases = []
+        for b in range(n_blocks):
+            origs = [c["dit_block_biases"][b] for c in conds]
+            parts = [_T.host_unpark(o) for o in origs]
+            mb = cat(parts)
+            for part_t, o, c in zip(parts, origs, conds):
+                if part_t is not o:
+                    ttnn.deallocate(part_t)
+                if o is not None and o.storage_type() == ttnn.StorageType.DEVICE:
+                    ttnn.deallocate(o)
+                c["dit_block_biases"][b] = None
+            merged_biases.append(_T.place_by_reserve(mb, reserve))
+        m["dit_block_biases"] = merged_biases
+    if all("n_real_atoms" in c for c in conds):
+        nr_list = [int(c["n_real_atoms"]) for c in conds]
+        if len(set(nr_list)) > 1:
+            m["n_real_atoms_list"] = nr_list
     # dict(conds[0]) carried member 0's atom conditioning terms; the merged c_la has one row
     # block per member, so its terms are recomputed from it.
     diffusion_module._atom_terms(m)
     m["_members"] = B
     return m
+
+
+def _free_merged_conds(merged, conds):
+    """Free per-member device tensors in `conds` that `merge_conds` replaced with stacked tensors.
+
+    Leaves every object still reachable from `merged` intact (for instance member 0's `dit_z`),
+    so peak DRAM during `edm_sample` holds the merged conditioning instead of both `merged` and
+    all B unmerged source conditionings.
+    """
+    from .esmc import _free_ttnn_tensors
+
+    keep: set[int] = set()
+
+    def _mark(obj):
+        if id(obj) in keep:
+            return
+        keep.add(id(obj))
+        if isinstance(obj, ttnn.Tensor):
+            try:
+                if obj.is_allocated():
+                    keep_addrs.add(obj.buffer_address())
+            except Exception:
+                pass
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for x in obj:
+                _mark(x)
+        elif isinstance(obj, dict):
+            for x in obj.values():
+                _mark(x)
+
+    keep_addrs: set[int] = set()
+    _mark(merged)
+
+    def _free_unaliased(obj, seen):
+        if id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, ttnn.Tensor):
+            try:
+                if obj.is_allocated() and obj.buffer_address() in keep_addrs:
+                    return
+            except Exception:
+                pass
+            _free_ttnn_tensors(obj)
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for x in obj:
+                _free_unaliased(x, seen)
+        elif isinstance(obj, dict):
+            for x in obj.values():
+                _free_unaliased(x, seen)
+
+    _free_unaliased(conds, keep)
 
 
 def step_scale_schedule(step_scale, n_step):
