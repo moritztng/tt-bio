@@ -163,8 +163,14 @@ cands = {
     "aedec": "+ae_fast_decoder",
     "combo": "+rfd4_pair_init+ae_fast_decoder",
 }
+ae_ok = True
+pp = out / "parity" / "parity.json"
+if pp.exists():
+    ae_ok = bool(json.loads(pp.read_text()).get("ae_ok", True))
 scores = {}
 for k, lev in cands.items():
+    if "ae_fast_decoder" in lev and not ae_ok:
+        continue
     vals = []
     for sh in ("512_b4_l4", "256_b32_l32", "128_b128_l128"):
         p = out / f"screen_{sh}_{k}" / "summary.json"
@@ -177,7 +183,7 @@ for k, lev in cands.items():
         # Geometric mean of normalized @1350 s/d across the 3 G2 shapes
         gm = (vals[0] * vals[1] * vals[2]) ** (1.0 / 3.0)
         scores[k] = (gm, lev)
-best = min(scores.items(), key=lambda kv: kv[1][0])[1][1] if scores else "+rfd4_pair_init+ae_fast_decoder"
+best = min(scores.items(), key=lambda kv: kv[1][0])[1][1] if scores else "+rfd4_pair_init"
 print(best)
 PY
 )

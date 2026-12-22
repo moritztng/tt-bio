@@ -175,10 +175,16 @@ def main():
     cond_res = check_cond_b1(glue, Path(a.inp), out)
     ae_res = check_ae_decoder(N._sub(state, "autoencoder."), AF.tables())
 
-    summary = {"cond_b1": cond_res, "ae_decoder": ae_res, "all_ok": all(r["ok"] for r in cond_res + ae_res)}
+    summary = {
+        "cond_b1": cond_res,
+        "ae_decoder": ae_res,
+        "cond_ok": all(r["ok"] for r in cond_res),
+        "ae_ok": all(r["ok"] for r in ae_res),
+        "all_ok": all(r["ok"] for r in cond_res + ae_res),
+    }
     (out / "parity.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print("PARITY_ALL_OK", summary["all_ok"], flush=True)
-    if not summary["all_ok"]:
+    print("PARITY_SUMMARY", json.dumps({k: summary[k] for k in ("cond_ok", "ae_ok", "all_ok")}), flush=True)
+    if not summary["cond_ok"]:
         sys.exit(1)
 
 
