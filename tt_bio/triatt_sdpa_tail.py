@@ -352,8 +352,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zin_early = bool(ZIN_EARLY) and (not wh or wh_noc or WH_ZIN_EARLY)
-    kv_trid = bool(KV_TRID) and (not wh or wh_noc or WH_KV_TRID)
-    read_pace = (WH_READ_PACE if wh else int(READ_PACE))
+    kv_trid = bool(KV_TRID) and (not wh)
+    read_pace = (int(WH_READ_PACE) if WH_READ_PACE else (int(READ_PACE) if wh_noc else 0)) if wh else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not wh or wh_noc or WH_ZIN_PREFETCH)
     q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
     if (q_pf == 1) and (p["q_num_chunks"] > 1) and not q_loop_groups:
