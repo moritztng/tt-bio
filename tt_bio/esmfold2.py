@@ -505,8 +505,6 @@ class AttentionPairBias(Module):
         d_model = a.shape[-1]
         head_dim = d_model // self.num_heads
 
-        x = self.adaln(a, s, terms)
-        s = s if terms is None else None  # no s: _out skips the gate
         lin = self._lin
         if lever("dit_qkvf"):
             # dit_qkvf: one q|k|v projection (head padding folded in) read straight by the shared `_sdpa32_fused`
@@ -514,29 +512,44 @@ class AttentionPairBias(Module):
             # re-assembly. The token axis arrives padded to sdpa32_rows (DiffusionTransformerModel).
             qkv_w, qkv_b, g_w = self._folded()
             qkv_raw = g_pre = None
+            _qkvg_sig = lever("dit_qkvg_sig")
             _m_tot = 1
-            for _d in list(x.padded_shape)[:-1]:
+            for _d in list(a.padded_shape)[:-1]:
                 _m_tot *= int(_d)
             # qkvg_104 writes DRAM when m_chunks > 1 (B >= 2 at L=512); only gate on output L1 at m_chunks == 1.
             _qkvg_ok = (_m_tot > 512) or _l1_fits(
-                _padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
+                _padded_bytes(tuple(a.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
                 1.5, _DIT_L1_RESERVE)
-            _qkvg_sig = lever("dit_qkvg_sig")
-            if lever("dit_qkvg_104") and not is_wormhole() and _qkvg_ok:
-                _qg_mc = (ttnn.L1_MEMORY_CONFIG
-                          if (lever("ef2_qkvg_l1") and _m_tot > 512
-                              and _l1_fits(_padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
-                                           1.0, _DIT_L1_RESERVE))
-                          else None)
-                res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig, memory_config=_qg_mc)
-                if res_qg is not None:
-                    qkv_raw, g_pre = res_qg
-            elif lever("dit_qkvg_64") and is_wormhole() and _qkvg_ok:
-                res_qg = _dit_mcast.qkvg_8x8(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig)
-                if res_qg is not None:
-                    qkv_raw, g_pre = res_qg
+            x = None
+            if (is_wormhole() and lever("dit_qkvg_adaln") and lever("dit_qkvg_64") and _qkvg_ok
+                    and terms is not None and isinstance(terms[0], _SigColWin)
+                    and isinstance(terms[1], _ColWin) and not isinstance(terms[1], _SigColWin)
+                    and terms[0][3] is None and terms[1][3] is None):
+                res_qa = _dit_mcast.qkvg_adaln_8x8(
+                    a, terms[0][0], terms[0][1], terms[1][1], qkv_w, qkv_b, g_w, ck,
+                    sb_tensor=terms[1][0], sig_gate=_qkvg_sig)
+                if res_qa is not None:
+                    qkv_raw, g_pre = res_qa
+                    s = None
+            if qkv_raw is None:
+                x = self.adaln(a, s, terms)
+                s = s if terms is None else None  # no s: _out skips the gate
+                if lever("dit_qkvg_104") and not is_wormhole() and _qkvg_ok:
+                    _qg_mc = (ttnn.L1_MEMORY_CONFIG
+                              if (lever("ef2_qkvg_l1") and _m_tot > 512
+                                  and _l1_fits(_padded_bytes(tuple(x.shape)[:-1] + (int(qkv_w.shape[-1]) + int(g_w.shape[-1]),), 2),
+                                               1.0, _DIT_L1_RESERVE))
+                              else None)
+                    res_qg = _dit_mcast.qkvg_104(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig, memory_config=_qg_mc)
+                    if res_qg is not None:
+                        qkv_raw, g_pre = res_qg
+                elif lever("dit_qkvg_64") and is_wormhole() and _qkvg_ok:
+                    res_qg = _dit_mcast.qkvg_8x8(x, qkv_w, qkv_b, g_w, ck, sig_gate=_qkvg_sig)
+                    if res_qg is not None:
+                        qkv_raw, g_pre = res_qg
             if qkv_raw is not None:
-                ttnn.deallocate(x)
+                if x is not None:
+                    ttnn.deallocate(x)
                 qkv = ttnn.unsqueeze(qkv_raw, 1)
                 if _qkvg_sig:
                     g_pad = g_pre
@@ -559,6 +572,8 @@ class AttentionPairBias(Module):
                                 memory_config=ttnn.L1_MEMORY_CONFIG if o_l1 else None)
             ttnn.deallocate(qkv)
             return self._out(ttnn.reshape(ctx, (B, n, hp)), g_pad, s, gres=gres)
+        x = self.adaln(a, s, terms)
+        s = s if terms is None else None  # no s: _out skips the gate
         if _APB_FOLD:
             qkv_w, qkv_b, g_w = self._folded()
             qh, kh, vh = self._split_heads(lin(x, qkv_w, qkv_b), self.num_heads)
@@ -718,8 +733,27 @@ class ConditionedTransitionBlock(Module):
         """`terms` as AttentionPairBias's: the output then comes back without its s-gate."""
         lin = self._lin
         ck = self.compute_kernel_config
-        x = self.adaln(a, s, terms)
         self.gres_hit = False
+        if (is_wormhole() and gres is not None and lever("dit_fc12g_adaln")
+                and lever("dit_fc12g_b2a_64") and lever("dit_fc12g_fpu")
+                and a.dtype == ttnn.bfloat16
+                and terms is not None and isinstance(terms[0], _SigColWin)
+                and isinstance(terms[1], _ColWin) and not isinstance(terms[1], _SigColWin)
+                and terms[0][3] is None and terms[1][3] is None):
+            w2 = self._w_ab_fc12()
+            if w2 is not None:
+                out_mc = gres[2] if len(gres) > 2 else None
+                g_arg = tuple(gres[1]) if isinstance(gres[1], _ColWin) else gres[1]
+                out = _dit_mcast.fc12g_b2a_adaln_8x8(
+                    a, terms[0][0], terms[0][1], terms[1][1], w2, self.out_w, g_arg, ck,
+                    sb_tensor=terms[1][0], memory_config=out_mc,
+                    mul_fpu=True,
+                    sig_gate=isinstance(gres[1], _SigColWin),
+                    sig_bf16=isinstance(gres[1], _SigBf16ColWin))
+                if out is not None:
+                    self.gres_hit = True
+                    return out
+        x = self.adaln(a, s, terms)
         if (not is_wormhole() and gres is not None and lever("dit_fc12g_b2a_96")
                 and x.dtype == ttnn.bfloat16):
             w2 = self._w_ab_fc12()
