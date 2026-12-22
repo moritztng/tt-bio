@@ -54,12 +54,19 @@ def main():
             overrides.append((mod_name, attr, val))
             print(f"KNOB {mod_name}.{attr}={rhs}", flush=True)
         _orig_wh_fast = ER._wh_fast_knob_scope
+        _orig_wh_norm = ER._wh_normal_knob_scope
         @contextlib.contextmanager
         def _patched_wh_fast():
             with _orig_wh_fast():
                 with ER._apply_knob_scope(tuple(overrides)):
                     yield
+        @contextlib.contextmanager
+        def _patched_wh_norm():
+            with _orig_wh_norm():
+                with ER._apply_knob_scope(tuple(overrides)):
+                    yield
         ER._wh_fast_knob_scope = _patched_wh_fast
+        ER._wh_normal_knob_scope = _patched_wh_norm
 
     repo = W.ESMFOLD2_FAST_REPO if args.model == "esmfold2-fast" else "biohub/ESMFold2"
     raw = _read_bio_chains(Path(args.input).expanduser())

@@ -2,6 +2,7 @@
 """Focused WH C=256 H=1024 N=512 sweep for pair_trans_pb (bfp8 weights, bf16/bfp8 z, HiFi2 only)."""
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ def main():
     ap.add_argument("--mu", type=float, default=0.0)
     ap.add_argument("--z-dtype", choices=("bf16", "bfp8"), default="bfp8")
     ap.add_argument("--mode", choices=("fast", "norm_diag"), default="fast")
+    ap.add_argument("--try-lofi", action="store_true", help="Also sweep opt-in WH pair_trans_pb LoFi arms")
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -89,14 +91,31 @@ def main():
             ("a1_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=1)),
             ("a3_j16_c4_ln2", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, ln1p=2)),
         ]
+        if args.try_lofi:
+            lofi_f = dict(fc1_fid="LoFi", fc2_fid="LoFi", fc3_fid="LoFi", gate_fid="LoFi", mean_fid="LoFi")
+            lofi_all = dict(lofi_f, ln_fid="LoFi", ln_rfid="LoFi", ln_qfid="LoFi", ln_cfid="LoFi", ln_gfid="LoFi")
+            cfgs += [
+                ("a0_j8_c2_lofi_fc", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, _lofi=True, **lofi_f)),
+                ("a3_j8_c2_lofi_fc", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3, _lofi=True, **lofi_f)),
+                ("a3_j8_c4_lofi_fc", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, _lofi=True, **lofi_f)),
+                ("a3_j16_c4_lofi_fc", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, _lofi=True, **lofi_f)),
+                ("a3_j16_c4_lofi_all", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, _lofi=True, **lofi_all)),
+            ]
 
     results = []
+    prev_wh_lofi = os.environ.get("TT_BIO_WH_PTPB_LOFI")
     for name, c in cfgs:
         kw = dict(base_fid)
         kw.update(c)
+        use_lofi = bool(kw.pop("_lofi", False))
+        fid_arg = ttnn.MathFidelity.LoFi if use_lofi else ttnn.MathFidelity.HiFi2
+        if use_lofi:
+            os.environ["TT_BIO_WH_PTPB_LOFI"] = "1"
+        else:
+            os.environ.pop("TT_BIO_WH_PTPB_LOFI", None)
         try:
             # warm
-            out = PTPB.pair_trans_pb(z_d, w12_d, w3_d, g_d, b_d, grid, fidelity=ttnn.MathFidelity.HiFi2, eps=1e-5, resid=True, pb=None, lofi=False, **kw)
+            out = PTPB.pair_trans_pb(z_d, w12_d, w3_d, g_d, b_d, grid, fidelity=fid_arg, eps=1e-5, resid=True, pb=None, lofi=use_lofi, **kw)
             ttnn.synchronize_device(dev)
             ot = ttnn.to_torch(out).float()
             ttnn.deallocate(out)
@@ -110,7 +129,7 @@ def main():
             for _ in range(args.reps):
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
-                out = PTPB.pair_trans_pb(z_d, w12_d, w3_d, g_d, b_d, grid, fidelity=ttnn.MathFidelity.HiFi2, eps=1e-5, resid=True, pb=None, lofi=False, **kw)
+                out = PTPB.pair_trans_pb(z_d, w12_d, w3_d, g_d, b_d, grid, fidelity=fid_arg, eps=1e-5, resid=True, pb=None, lofi=use_lofi, **kw)
                 ttnn.synchronize_device(dev)
                 times.append((time.perf_counter() - t0) * 1000.0)
                 ttnn.deallocate(out)
@@ -118,6 +137,11 @@ def main():
             rec = dict(name=name, ok=True, med_ms=round(times[len(times)//2], 3), min_ms=round(times[0], 3), pcc=round(pcc, 6), mae=round(mae, 5), max_abs=round(max_abs, 5), finite=fin, cfg=c)
         except Exception as e:
             rec = dict(name=name, ok=False, error=str(e)[:200], cfg=c)
+        finally:
+            if prev_wh_lofi is None:
+                os.environ.pop("TT_BIO_WH_PTPB_LOFI", None)
+            else:
+                os.environ["TT_BIO_WH_PTPB_LOFI"] = prev_wh_lofi
         results.append(rec)
         print(json.dumps(rec), flush=True)
 
