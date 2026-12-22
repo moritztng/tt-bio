@@ -6470,14 +6470,25 @@ def merge_conds(diffusion_module, conds):
         m.pop("dit_z", None)
         m["dit_block_biases"] = diffusion_module._dit_block_biases(z_all)
     elif conds[0].get("dit_block_biases") is not None:
-        merged_b = []
-        for b in range(len(conds[0]["dit_block_biases"])):
-            raw = [c["dit_block_biases"][b] for c in conds]
-            unp = [_T.host_unpark(t) for t in raw]
-            merged_b.append(cat(unp))
-            _free_list(raw)
-            _free_list(unp)
-        m["dit_block_biases"] = merged_b
+        # Merge block-by-block, freeing each member's unmerged bias and any host-unpark copy
+        # immediately, and parking merged blocks by reserve so peak DRAM stays ~1x instead of 2x.
+        n_blocks = len(conds[0]["dit_block_biases"])
+        sample_b = conds[0]["dit_block_biases"][0]
+        bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
+        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape)[1:]), bpe)
+        merged_biases = []
+        for b in range(n_blocks):
+            origs = [c["dit_block_biases"][b] for c in conds]
+            parts = [_T.host_unpark(o) for o in origs]
+            mb = cat(parts)
+            for part_t, o, c in zip(parts, origs, conds):
+                if part_t is not o:
+                    ttnn.deallocate(part_t)
+                if o is not None and o.storage_type() == ttnn.StorageType.DEVICE:
+                    ttnn.deallocate(o)
+                c["dit_block_biases"][b] = None
+            merged_biases.append(_T.place_by_reserve(mb, reserve))
+        m["dit_block_biases"] = merged_biases
     if all("n_real_atoms" in c for c in conds):
         nr_list = [int(c["n_real_atoms"]) for c in conds]
         if len(set(nr_list)) > 1:

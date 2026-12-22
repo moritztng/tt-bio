@@ -14,6 +14,8 @@ adjacency, role-pair-type) are precomputed host-side; the gathers themselves,
 the split-MLP, the 49 role-pair pair projections, and the bias adds run on
 device.
 """
+import os
+
 import torch
 import ttnn
 
