@@ -59,7 +59,8 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | ((of3._OF3_BH_FAST_2X | of3._OF3_BH_FAST_25X | of3._OF3_BH_FAST_3X) - of3.FAST_LEVERS)
     assert of3.FAST_LEVERS - bh_fast == {"trimul_t2cm"} and "trimul_t2cm" not in bh_normal
     assert bh_normal - bh_fast == set()
-    assert not ({"opm_prologue", "opm_fused", "opm_b8cfg", "dit_lofi"} & bh_fast)
+    assert not ({"opm_prologue", "opm_fused", "opm_b8cfg"} & bh_fast)
+    assert "dit_lofi" in bh_fast and "dit_lofi" not in bh_normal
     wh_normal, wh_fast = of3.WH_MODEL_LEVERS["openfold3"]
     assert set(of3.WH_MODEL_LEVERS) == {"openfold3", "openbind"} and (wh_normal | wh_fast) <= set(T.LEVERS)
     assert wh_fast - of3.WH_FAST_LEVERS == of3._OF3_WH_FAST_DIT64
