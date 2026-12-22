@@ -836,11 +836,12 @@ class FlowNetwork:
     def __init__(self, glue: FlowGlue, trunk: Callable, batch: dict, *,
                  condition_on_recycle_remaining: bool = True, plan: list | None = None,
                  conditioning=None, cfg=None, max_branch_batch: int | None = None,
-                 save_trajectory_every: int = 0):
+                 save_trajectory_every: int = 0, cond_b1: bool = False):
         self.glue = glue
         self.trunk = trunk
         self.batch = batch
         self.condition_on_recycle_remaining = condition_on_recycle_remaining
+        self.cond_b1 = bool(cond_b1)
         self.conditioning = conditioning if (conditioning is not None and len(conditioning)) else None
         self._custom_channels = tuple(getattr(glue, "custom_channel_names", ()))
         all_cfg_names = tuple(dict.fromkeys(
@@ -1062,7 +1063,7 @@ class FlowNetwork:
         key = (n_designs, depth, like.dtype, like.device, tuple(sorted((m, float(v)) for m, v in t.items())))
         hit = self._conditioned.pop(key, None)
         if hit is None:
-            b1 = n_designs > 1 and _batch_is_b1(self.batch)
+            b1 = self.cond_b1 and n_designs > 1 and _batch_is_b1(self.batch)
             b_run = 1 if b1 else n_designs
             batch = self._step_batch(t, b_run)
             # No state: the remaining-pass feature takes only its dtype and device from x_t, and a

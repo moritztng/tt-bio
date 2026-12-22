@@ -12,7 +12,7 @@ from tt_bio.rfd4 import network as N
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_stub_net(batch: dict, *, pair_on_card: bool = True, depth_cond: bool = True):
+def _make_stub_net(batch: dict, *, pair_on_card: bool = True, depth_cond: bool = True, cond_b1: bool = False):
     seen_cond_b = []
     seen_mod_b = []
 
@@ -40,7 +40,7 @@ def _make_stub_net(batch: dict, *, pair_on_card: bool = True, depth_cond: bool =
     class _Trunk:
         builds_pair = pair_on_card
 
-    net = N.FlowNetwork(_Glue(), _Trunk(), batch, condition_on_recycle_remaining=depth_cond)
+    net = N.FlowNetwork(_Glue(), _Trunk(), batch, condition_on_recycle_remaining=depth_cond, cond_b1=cond_b1)
     net._like = torch.zeros((1, 0, 3), dtype=torch.float32)
     return net, seen_cond_b, seen_mod_b
 
@@ -51,12 +51,29 @@ def test_batch_is_b1_nested():
     assert not N._batch_is_b1({"a": torch.zeros(1, 4), "nested": {"b": torch.ones(3, 2)}})
 
 
-def test_conditioning_dedups_b1_batch():
+def test_conditioning_default_keeps_full_b():
     batch = {
         "padding_mask": torch.ones(1, 6, dtype=torch.bool),
         "cond": {"cath": torch.zeros(1, 6, dtype=torch.long)},
     }
     net, seen_cond_b, seen_mod_b = _make_stub_net(batch, pair_on_card=True, depth_cond=True)
+    conds, (gamma, beta) = net._conditioning({"bb_ca": 0.25}, depth=3, n_designs=8)
+    assert seen_cond_b == [8, 8, 8]
+    assert seen_mod_b == [8]
+    assert len(conds) == 3
+    for c in conds:
+        assert tuple(c.shape) == (8, 6, 4)
+        assert c.stride(0) != 0
+    assert tuple(gamma.shape) == (8, 2) and gamma.stride(0) != 0
+    assert tuple(beta.shape) == (8, 2) and beta.stride(0) != 0
+
+
+def test_conditioning_dedups_b1_batch():
+    batch = {
+        "padding_mask": torch.ones(1, 6, dtype=torch.bool),
+        "cond": {"cath": torch.zeros(1, 6, dtype=torch.long)},
+    }
+    net, seen_cond_b, seen_mod_b = _make_stub_net(batch, pair_on_card=True, depth_cond=True, cond_b1=True)
     conds, (gamma, beta) = net._conditioning({"bb_ca": 0.25}, depth=3, n_designs=8)
     assert seen_cond_b == [1, 1, 1]
     assert seen_mod_b == [1]
@@ -73,7 +90,7 @@ def test_conditioning_keeps_full_b_when_batch_varies():
     batch = {
         "padding_mask": torch.tensor([[True, True, False], [True, False, False]]),
     }
-    net, seen_cond_b, seen_mod_b = _make_stub_net(batch, pair_on_card=True, depth_cond=False)
+    net, seen_cond_b, seen_mod_b = _make_stub_net(batch, pair_on_card=True, depth_cond=False, cond_b1=True)
     conds, (gamma, beta) = net._conditioning({"bb_ca": 0.5}, depth=2, n_designs=2)
     assert seen_cond_b == [2]
     assert seen_mod_b == [2]
@@ -92,35 +109,38 @@ def _extract_frozenset_assign(path: Path, name: str) -> frozenset[str]:
     raise AssertionError(f"{name} not found in {path}")
 
 
-def test_ae_fast_decoder_lever_opt_in_only():
+def test_nontrunk_levers_opt_in_only():
+    levers = ("ae_fast_decoder", "cond_b1")
     try:
         from tt_bio import tenstorrent as TT
         from tt_bio.rfd4 import trunk as TR
     except ModuleNotFoundError:
         tt_src = ROOT / "tt_bio" / "tenstorrent.py"
         tr_src = ROOT / "tt_bio" / "rfd4" / "trunk.py"
-        assert "ae_fast_decoder" in _extract_frozenset_assign(tt_src, "LEVERS")
-        assert "ae_fast_decoder" in _extract_frozenset_assign(tt_src, "UNGRADED_LEVERS")
-        assert "ae_fast_decoder" in _extract_frozenset_assign(tr_src, "TRAIN_DROPS")
-        for line in tr_src.read_text().splitlines():
-            if any(k in line for k in ("NORMAL_LEVERS", "FAST_LEVERS")) and "ae_fast_decoder" in line:
-                raise AssertionError(f"ae_fast_decoder leaked into default set: {line}")
+        for lv in levers:
+            assert lv in _extract_frozenset_assign(tt_src, "LEVERS")
+            assert lv in _extract_frozenset_assign(tt_src, "UNGRADED_LEVERS")
+            assert lv in _extract_frozenset_assign(tr_src, "TRAIN_DROPS")
+            for line in tr_src.read_text().splitlines():
+                if any(k in line for k in ("NORMAL_LEVERS", "FAST_LEVERS")) and lv in line:
+                    raise AssertionError(f"{lv} leaked into default set: {line}")
         return
 
-    assert "ae_fast_decoder" in TT.LEVERS
-    assert "ae_fast_decoder" in TT.UNGRADED_LEVERS
-    assert "ae_fast_decoder" in TR.TRAIN_DROPS
-    for s in (
-        TT.NORMAL_LEVERS,
-        TT.FAST_LEVERS,
-        TR.NORMAL_LEVERS,
-        TR.FAST_LEVERS,
-        TR.BH_NORMAL_LEVERS,
-        TR.BH_FAST_LEVERS,
-        TR.WH_NORMAL_LEVERS,
-        TR.WH_FAST_LEVERS,
-    ):
-        assert "ae_fast_decoder" not in s
+    for lv in levers:
+        assert lv in TT.LEVERS
+        assert lv in TT.UNGRADED_LEVERS
+        assert lv in TR.TRAIN_DROPS
+        for s in (
+            TT.NORMAL_LEVERS,
+            TT.FAST_LEVERS,
+            TR.NORMAL_LEVERS,
+            TR.FAST_LEVERS,
+            TR.BH_NORMAL_LEVERS,
+            TR.BH_FAST_LEVERS,
+            TR.WH_NORMAL_LEVERS,
+            TR.WH_FAST_LEVERS,
+        ):
+            assert lv not in s
 
 
 def test_pack_conds_host_stride0_fast_path():
