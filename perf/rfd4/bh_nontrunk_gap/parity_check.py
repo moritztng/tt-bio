@@ -84,19 +84,15 @@ def check_cond_b1(glue, inp_dir: Path, out_dir: Path) -> list[dict]:
 
 def _make_ae_batch(b: int, n: int, seed: int = 0) -> dict:
     g = torch.Generator().manual_seed(seed)
+    ca = torch.randn((b, n, 3), generator=g) * 0.5
+    z = torch.randn((b, n, 32), generator=g) * 0.5
     return {
         "padding_mask": torch.ones((b, n), dtype=torch.bool),
         "is_in_context_conditioning": torch.zeros((b, n), dtype=torch.bool),
         "supports_local_latent": torch.ones((b, n), dtype=torch.bool),
         "token_type": torch.zeros((b, n), dtype=torch.long),
-        "coors_nm": torch.randn((b, n, 37, 3), generator=g) * 0.5,
-        "atom_mask": torch.ones((b, n, 37), dtype=torch.bool),
-        "x_t": {
-            "bb_ca": torch.randn((b, n, 3), generator=g) * 0.5,
-            "local_latents": torch.randn((b, n, 32), generator=g) * 0.5,
-        },
-        "bb_ca_nm": torch.randn((b, n, 3), generator=g) * 0.5,
-        "local_latents": torch.randn((b, n, 32), generator=g) * 0.5,
+        "ca_coors_nm": ca,
+        "z_latent": z,
         "condition_sequence_1_residue": torch.full((b, n), 146, dtype=torch.long),
     }
 
