@@ -190,6 +190,10 @@ MIT-licensed and credited in the top-level LICENSE.
                   (tt_bio/_vendor/mol1/LICENSE)
    Modifications: imports rewritten to the tt_bio._vendor.mol1 namespace, logging via
                   the standard library; load_json_cached keeps only its JSON branch.
+   Note (mol1-ccd): the optional mol1-ccd cache artifact is downloaded on demand
+                  from huggingface.co/RUIMA294264/Mol-1 (not bundled); Molence's
+                  license for that artifact is unstated, and underlying CCD data
+                  remains subject to wwPDB/PDB terms.
 
 15. tt_bio/diffdock/constants.py — DiffDock-L's categorical vocabularies and residue
    tables: the ligand- and receptor-atom feature lists, the amino-acid name maps, the
@@ -269,8 +273,11 @@ MIT-licensed and credited in the top-level LICENSE.
    License:       MIT - Copyright (c) Meta Platforms, Inc.
 
 26. ABodyBuilder3 (tt_bio/abodybuilder3*.py, tt_bio/train/abb3_*.py).
-   Note:          Upstream license and weight attribution pending verification
-                  before org transfer.
+   Source:        https://github.com/Exscientia/ABodyBuilder3
+   License:       Apache-2.0 - Copyright Exscientia / OpenFold contributors
+                  (tt_bio/abodybuilder3_reference.py is transcribed from
+                  src/abodybuilder3/openfold/model/structure_module.py).
+                  Checkpoints are downloaded on demand under upstream terms.
 
 Not included
 
