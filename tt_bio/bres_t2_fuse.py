@@ -585,7 +585,8 @@ def fused_bres_t2(
         "hifi4": ttnn.MathFidelity.HiFi4,
     }
     math_fid = fid_map.get(fid_name, ttnn.MathFidelity.HiFi2)
-    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw, persist_w, fid_name)
+    bfp8_precise = os.environ.get("BRES_T2_BFP8_PRECISE", "1") != "0"
+    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw, persist_w, fid_name, bfp8_precise)
     entry = _CACHE.get(key)
     if entry is None:
         kdir = _kernel_dir()
@@ -742,6 +743,7 @@ def fused_bres_t2(
                 math_fidelity=math_fid,
                 fp32_dest_acc_en=True,
                 math_approx_mode=False,
+                bfp8_pack_precise=bfp8_precise,
             ),
         )
 

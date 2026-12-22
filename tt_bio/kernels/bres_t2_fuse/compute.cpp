@@ -308,12 +308,12 @@ void kernel_main() {
                 pack_reconfig_data_format(CB_MEAN);
                 cb_reserve_back(CB_MEAN, MB);
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(CB_TMP, CB_SCALER, CB_MEAN);
-                MATH((llk_math_reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::LoFi, true>()));
+                MATH((llk_math_reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::HiFi4, true>()));
                 for (uint32_t m0 = 0; m0 < MB; m0 += 4) {
                     const uint32_t nm = MB - m0 < 4 ? MB - m0 : 4;
                     tile_regs_acquire();
                     for (uint32_t j = 0; j < nm; ++j) {
-                        MATH((llk_math_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::LoFi, false, true>(
+                        MATH((llk_math_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::HiFi4, false, true>(
                             CB_TMP, CB_SCALER, j)));
                         UNPACK((llk_unpack_AB_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_TMP, CB_SCALER, m0 + j, 0)));
                     }
@@ -330,14 +330,14 @@ void kernel_main() {
                 pack_reconfig_data_format(CB_MEAN);
                 cb_reserve_back(CB_MEAN, MB);
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(CB_XBUF, CB_SCALER, CB_MEAN);
-                MATH((llk_math_reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::LoFi, true>()));
+                MATH((llk_math_reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::HiFi4, true>()));
                 for (uint32_t m0 = 0; m0 < MB; m0 += 4) {
                     const uint32_t nm = MB - m0 < 4 ? MB - m0 : 4;
                     tile_regs_acquire();
                     for (uint32_t j = 0; j < nm; ++j) {
                         const uint32_t row_x = x_tile_off + (m0 + j) * KT_C;
                         for (uint32_t k = 0; k < KT_C; ++k) {
-                            MATH((llk_math_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::LoFi, false, true>(
+                            MATH((llk_math_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::HiFi4, false, true>(
                                 CB_XBUF, CB_SCALER, j)));
                             UNPACK((llk_unpack_AB_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_XBUF, CB_SCALER, row_x + k, 0)));
                         }
@@ -415,10 +415,10 @@ void kernel_main() {
             for (uint32_t m0 = 0; m0 < MB; m0 += 4) {
                 const uint32_t nm = MB - m0 < 4 ? MB - m0 : 4;
                 reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(CB_TMP, CB_SCALER, CB_MEAN);
-                MATH((llk_math_reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::LoFi, true>()));
+                MATH((llk_math_reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::HiFi4, true>()));
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < nm; ++j) {
-                    MATH((llk_math_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::LoFi, false, true>(
+                    MATH((llk_math_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, DST_ACCUM_MODE, MathFidelity::HiFi4, false, true>(
                         CB_TMP, CB_SCALER, j)));
                     UNPACK((llk_unpack_AB_reduce<PoolType::SUM, ReduceDim::REDUCE_ROW>(CB_TMP, CB_SCALER, m0 + j, 0)));
                 }
