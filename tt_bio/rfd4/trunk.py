@@ -2233,7 +2233,7 @@ RECYCLE_SERVE = ""
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "ae_fast_decoder", "cond_b1",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",
@@ -2441,22 +2441,30 @@ class Trunk(_TokLinMixin, Module):
         if getattr(self, "_all_adaln_gw", None) is None or ops.taping() or not conds:
             return None
         mb = mask.bool()
-        if (padded or not bool(mb.all())) and "mask_at_mix" not in getattr(self, "_levers", ()):
+        mb_bcast = mb.ndim == 2 and mb.stride(0) == 0
+        mb_all = bool((mb[:1] if mb_bcast else mb).all())
+        if (padded or not mb_all) and "mask_at_mix" not in getattr(self, "_levers", ()):
             return None
-        if not bool(mb[:, 0].all()):
+        if not bool((mb[:1, 0] if mb_bcast else mb[:, 0]).all()):
             return None
         same_b = True
         for c in conds:
             if c.ndim != 3 or int(c.shape[1]) < 1:
                 return None
-            ref = c[:, :1, :]
-            if bool(mb.all()):
-                if not bool(torch.equal(c, ref.expand_as(c))):
+            if c.shape[0] > 1 and c.stride(0) == 0 and (mb_all or mb_bcast):
+                c_chk = c[:1]
+                mb_chk = mb[:1] if mb_bcast else mb
+            else:
+                c_chk = c
+                mb_chk = mb
+            ref = c_chk[:, :1, :]
+            if mb_all:
+                if not bool(torch.equal(c_chk, ref.expand_as(c_chk))):
                     return None
             else:
-                if not bool(((c == ref) | (~mb[..., None])).all()):
+                if not bool(((c_chk == ref) | (~mb_chk[..., None])).all()):
                     return None
-            if same_b and int(c.shape[0]) > 1 and not bool(torch.equal(ref, ref[:1].expand_as(ref))):
+            if same_b and int(c_chk.shape[0]) > 1 and not bool(torch.equal(ref, ref[:1].expand_as(ref))):
                 same_b = False
         b_eff = 1 if same_b else int(conds[0].shape[0])
         rows = [c[:1, :1, :] if same_b else c[:, :1, :] for c in conds]
