@@ -303,7 +303,7 @@ class TemplateEmbedder(Module):
         if slots is None:
             slots = list(range(int(t_stack.shape[0])))
         if os.environ.get("TT_BIO_OF3_TMPL_DEDUP") == "1" and len(set(slots)) == 1 and (len(slots) & (len(slots) - 1)) == 0:
-            u = t_stack[slots[0]:slots[0] + 1]
+            u = t_stack if int(t_stack.shape[0]) == 1 else t_stack[slots[0]:slots[0] + 1]
         else:
             u = t_stack[slots[0]:slots[0] + 1]
             for t in slots[1:]:
