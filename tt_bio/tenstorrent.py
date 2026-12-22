@@ -15500,6 +15500,8 @@ DIT_GRES_STATS = [0, 0]
 
 
 class AttentionPairBias(Module):
+    QKV_LOFI = False
+    G_LOFI = False
     def __init__(
         self,
         head_dim: int,
@@ -16200,7 +16202,9 @@ class AttentionPairBias(Module):
                     s,
                     self._qkv_w(),
                     bias=self.qkv_bias,
-                    compute_kernel_config=self.compute_kernel_config,
+                    compute_kernel_config=(_lofi_ckc(self.compute_kernel_config)
+                                           if (self.token_dit and self.QKV_LOFI)
+                                           else self.compute_kernel_config),
                     core_grid=CORE_GRID_MAIN,
                     **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
                 ))
@@ -16698,7 +16702,8 @@ class AttentionPairBias(Module):
 
     def _gate_proj(self, s, g_weight, memory_config=None):
         """The pre-sigmoid output gate s W_g, the full-precision path's op."""
-        return _linear_l1out(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
+        _g_ckc = _lofi_ckc(self.compute_kernel_config) if (self.token_dit and self.G_LOFI) else self.compute_kernel_config
+        return _linear_l1out(s, g_weight, compute_kernel_config=_g_ckc, core_grid=CORE_GRID_MAIN,
                            **({"memory_config": memory_config} if memory_config is not None else {}))
 
     def _gres(self, o, o_weight, gres, ckc, k1, in_gate=None, in_gate_presig=False):
