@@ -50,6 +50,6 @@ def test_release_runs_even_if_end_throws():
     with mock.patch.object(T.ttnn, "begin_trace_capture", lambda dev, cq_id: 3), \
          mock.patch.object(T.ttnn, "end_trace_capture", end), \
          mock.patch.object(T.ttnn, "release_trace", lambda dev, tid: calls.append(tid)), \
-         pytest.raises(RuntimeError):
+         pytest.raises(ZeroDivisionError):
         T.capture_trace(object(), lambda: 1 / 0)
     assert calls == [3]

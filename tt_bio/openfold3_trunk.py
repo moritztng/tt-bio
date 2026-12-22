@@ -436,6 +436,8 @@ class OF3Trunk(Module):
                         ttnn.deallocate(_b)
                     except Exception:
                         pass
+            if not traces:
+                self._release_msa_traces(dev)
             print(f"[msa_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
             failed.add(key)
             return self.msa_module(m, z, pair_mask, attn_mask)[1]
