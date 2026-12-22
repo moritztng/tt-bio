@@ -16249,13 +16249,13 @@ class AttentionPairBias(Module):
                 )
                 if _res_aqg is not None:
                     qkv, g_pre = _res_aqg
-            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64")
-            _qkvg_bh = (not is_wormhole() and lever("dit_qkvg_104")
-                        and self.token_dit and _B2_TOKEN_DIT_SDPA and bias_precomputed
-                        and seq_mask is None and lever("dit_qkvf")
-                        and cat_w is not None and z is not None
-                        and not self.kq_norm and not self._raw_fp32()
-                        and int(z.shape[-1]) == int(s.shape[-2]))
+            _qkvg_common = (self.token_dit and _B2_TOKEN_DIT_SDPA and bias_precomputed
+                            and seq_mask is None and lever("dit_qkvf")
+                            and cat_w is not None and z is not None
+                            and not self.kq_norm and not self._raw_fp32()
+                            and int(z.shape[-1]) == int(s.shape[-2]))
+            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64") and _qkvg_common
+            _qkvg_bh = not is_wormhole() and lever("dit_qkvg_104") and _qkvg_common
             _qkvg_l1_fits = (tok_qkv_l1 and _l1_fits(
                 _padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                 1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
@@ -16278,10 +16278,10 @@ class AttentionPairBias(Module):
                         s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True)
-                _qg_sig = lever("dit_qkvg_sig") if not is_wormhole() else False
+                _qg_sig = bool(lever("dit_qkvg_sig"))
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
                     s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc,
-                    **({"sig_gate": _qg_sig} if not is_wormhole() else {}),
+                    sig_gate=_qg_sig,
                     **({} if is_wormhole() else {"memory_config": ttnn.L1_MEMORY_CONFIG if _qkvg_l1_fits else ttnn.DRAM_MEMORY_CONFIG}),
                 )
                 if _res_qg is not None:
@@ -19882,7 +19882,8 @@ class ConditionedTransitionBlock(Module):
         if callable(s_out):
             s_out = s_out()
         b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
-        if (lever("dit_fc12g_b2a_96") and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
+        if ((lever("dit_fc12g_b2a_96") or (is_wormhole() and lever("dit_fc12g_b2a_64")))
+                and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
                 and lever("dit_gres") and not self.atom_level and self.a_to_b_gate
                 and residual is not None and isinstance(s_out, _ColWin)
                 and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8

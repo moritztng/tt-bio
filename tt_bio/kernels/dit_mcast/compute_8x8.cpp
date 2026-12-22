@@ -36,7 +36,11 @@ void kernel_main() {
     mm_block_init(cb_in0, cb_in1, cb_f32, false, CW, 1, KB);
 #ifdef MM_GRES_SIG
 #ifdef MM_GRES_SIG_BF16
+#ifdef MM_GRES_SIG_POLY
+    sigmoid_poly_init<2>();
+#else
     MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+#endif
 #else
     MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
 #endif
@@ -55,8 +59,14 @@ void kernel_main() {
             tile_regs_acquire();
             for (uint32_t c = 0; c < CW; ++c) copy_tile(cb_gate, base + c, c);
 #ifdef MM_GRES_SIG_BF16
+#ifdef MM_GRES_SIG_POLY
+            sigmoid_poly_init<2>();
+            for (uint32_t c = 0; c < CW; ++c)
+                sigmoid_poly_tile_noinit<2>(c);
+#else
             for (uint32_t c = 0; c < CW; ++c)
                 MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(c, VectorMode::RC)));
+#endif
 #else
             for (uint32_t c = 0; c < CW; ++c) dit_ew_f32_tile<0, 0, 2>(c);
 #endif

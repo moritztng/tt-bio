@@ -184,6 +184,7 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
     gen = device_generation()
     key = (
         gen, id(dev), gx, gy, Mt, Kt, Nt, cw, kb, g_stride, bool(sig_gate), bool(sig_bf16),
+        bool(_sig_poly_on()) if (sig_gate and sig_bf16) else False,
         x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
         x.memory_config().buffer_type, w.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type,
@@ -226,7 +227,8 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
         in1_ct = [Kt, kb, nb, Nt, m_chunks, cw] + phys_x + phys_y + ta_w + ta_o
         cmp_ct = [kb, nb, m_chunks, cw]
         sig_defs = [("MM_GRES_SIG", "1")] if sig_gate else []
-        cmp_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+        _sig_poly = _sig_poly_on() and sig_gate and sig_bf16
+        cmp_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else []) + ([("MM_GRES_SIG_POLY", "1")] if _sig_poly else [])
 
         k_in0 = ttnn.KernelDescriptor(
             kernel_source=K_IN0_8X8, core_ranges=all_crs, compile_time_args=in0_ct,
@@ -1199,6 +1201,7 @@ def fc12g_b2a_8x8(a, w3_8, w_ba, gate, resid, ckc, *, memory_config=None,
     gen = device_generation()
     key = (
         gen, id(dev), gx, gy, g_stride, bool(sig_gate), bool(sig_bf16), bool(mul_fpu),
+        bool(_sig_poly_on()) if (sig_gate and sig_bf16) else False, bool(_silu_poly_on()),
         a.dtype, w3_8.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w3_8.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -1250,6 +1253,10 @@ def fc12g_b2a_8x8(a, w3_8, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("MM_GRES_SIG", "1"))
             if sig_bf16:
                 c_defs.append(("MM_GRES_SIG_BF16", "1"))
+                if _sig_poly_on():
+                    c_defs.append(("MM_GRES_SIG_POLY", "1"))
+        if _silu_poly_on():
+            c_defs.append(("FC12G_SILU_POLY", "1"))
         if mul_fpu:
             c_defs.append(("FC12G_MUL_FPU", "1"))
 
@@ -1525,6 +1532,7 @@ def qkvg_104(
         return None
     key = (
         gen, id(dev), gx, gy, m_chunks, m_blk, bool(ovlp_out), bool(sig_gate),
+        bool(_sig_poly_on()) if sig_gate else False,
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
         mc_out.buffer_type,
@@ -1595,7 +1603,9 @@ def qkvg_104(
 
         q_defs = ([("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []) + (
             [("QKVG_M_BLK", str(m_blk))] if m_blk != m_chunks else []
-        ) + ([("QKVG_SIG_GATE", "1")] if sig_gate else [])
+        ) + ([("QKVG_SIG_GATE", "1")] if sig_gate else []) + (
+            [("QKVG_SIG_POLY", "1")] if (sig_gate and _sig_poly_on()) else []
+        )
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_QKVG_104_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
             common_runtime_args=[x.buffer_address(), bq.buffer_address()],
@@ -1862,6 +1872,7 @@ def qkvg_8x8(
 
     key = (
         gen, id(dev), gx, gy, m_chunks, m_blk, bool(ovlp_out), bool(sig_gate),
+        bool(_sig_poly_on()) if sig_gate else False,
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
         mc_out.buffer_type,
@@ -1903,7 +1914,9 @@ def qkvg_8x8(
 
         q_defs = ([("QKVG_M_CHUNKS", str(m_chunks))] if m_chunks > 1 else []) + (
             [("QKVG_M_BLK", str(m_blk))] if m_blk != m_chunks else []
-        ) + ([("QKVG_SIG_GATE", "1")] if sig_gate else [])
+        ) + ([("QKVG_SIG_GATE", "1")] if sig_gate else []) + (
+            [("QKVG_SIG_POLY", "1")] if (sig_gate and _sig_poly_on()) else []
+        )
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_QKVG_8X8_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
             common_runtime_args=[x.buffer_address(), bq.buffer_address()],
