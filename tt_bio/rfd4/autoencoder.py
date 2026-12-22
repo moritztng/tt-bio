@@ -626,18 +626,26 @@ class RFD4AutoEncoder:
     Batches are upstream's (the keys `ae_fold.encoder_features` / `decoder_features` read), any
     number of designs along dim 0."""
 
-    def __init__(self, state_dict: dict, parts=("encoder", "decoder"), *, fast_encoder: bool = False):
+    def __init__(self, state_dict: dict, parts=("encoder", "decoder"), *,
+                 fast_encoder: bool = False, fast_decoder: bool = False):
         self.tab = AF.tables()
         self.folded = {p: AF.fold(state_dict, p, torch.float32) for p in parts}
-        self.dev = {p: AEHalf(self.folded[p], fast_on_device=(fast_encoder and p == "encoder")) for p in parts}
+        self.dev = {
+            p: AEHalf(
+                self.folded[p],
+                fast_on_device=((fast_encoder and p == "encoder") or (fast_decoder and p == "decoder")),
+            )
+            for p in parts
+        }
         #: Designs the decoder ran a forward on, counted per call (`DesignEngine.counted`).
         self.decoded = 0
 
     @classmethod
-    def from_checkpoint(cls, path: str, parts=("encoder", "decoder"), *, fast_encoder: bool = False):
+    def from_checkpoint(cls, path: str, parts=("encoder", "decoder"), *,
+                        fast_encoder: bool = False, fast_decoder: bool = False):
         # The released .ckpt is a Lightning pickle with an omegaconf config, as upstream loads it.
         sd = torch.load(path, map_location="cpu", weights_only=False)["state_dict"]
-        return cls(sd, parts, fast_encoder=fast_encoder)
+        return cls(sd, parts, fast_encoder=fast_encoder, fast_decoder=fast_decoder)
 
     def set_tracer(self, tracer) -> None:
         if "encoder" in self.dev:
