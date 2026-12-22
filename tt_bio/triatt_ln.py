@@ -538,7 +538,17 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     hm = bias_channels if (bias_heads and BIAS_HEADS[arch]
                            and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
     lcf_after = _lcf(dev) if l1_set else lcf
-    if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq)), x_dt=x.dtype, w_dt=w.dtype) \
+    lns_plan = _share(plan[0], transposed, H, bool(nq))
+    if l1_set and plan[2] == 2:
+        _c2_delta = 0
+        if cols:
+            _c2, _c4 = _cb_tiles(cols, plan[1])
+            _c2_delta = (_c2 * MG.tile_bytes(ttnn.bfloat8_b)
+                         + _c4 * MG.tile_bytes(ttnn.bfloat16)
+                         - OUT_ROWS * plan[1] * MG.tile_bytes(ttnn.bfloat16))
+        if _cb_bytes(K // TILE, plan[1], 2, lns_plan, x_dt=x.dtype, w_dt=w.dtype) + _c2_delta > lcf_after:
+            plan = (plan[0], plan[1], 1)
+    if hm and _cb_bytes(K // TILE, plan[1], plan[2], lns_plan, x_dt=x.dtype, w_dt=w.dtype) \
             + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > lcf_after:
         hm = 0
     STATS[4] += bool(hm)
