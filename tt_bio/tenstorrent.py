@@ -9803,8 +9803,12 @@ def capture_trace(dev, run):
         CAPTURING[0] -= 1
         try:
             ttnn.end_trace_capture(dev, tid, cq_id=0)
-        finally:
+        except Exception as _end_exc:
+            print(f"[capture_trace] end_trace_capture after failure ignored: {type(_end_exc).__name__}: {str(_end_exc).splitlines()[0][:160]}", flush=True)
+        try:
             ttnn.release_trace(dev, tid)
+        except Exception as _rel_exc:
+            print(f"[capture_trace] release_trace after failure ignored: {type(_rel_exc).__name__}: {str(_rel_exc).splitlines()[0][:160]}", flush=True)
         raise
     CAPTURING[0] -= 1
     try:
@@ -26893,6 +26897,8 @@ class TrunkModule(TorchWrapper):
                         ttnn.deallocate(_b)
                     except Exception:
                         pass
+            if not traces:
+                self._release_msa_traces(dev)
             print(f"[msa_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
             failed.add(key)
             return _fallback()
@@ -26959,6 +26965,15 @@ class TrunkModule(TorchWrapper):
             ttnn.deallocate(z)
             return out_p
         except Exception as exc:
+            for _b in (locals().get("s_buf"), locals().get("z_buf"),
+                       locals().get("pm_buf"), locals().get("am_buf")):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            if not traces:
+                self._release_pf_traces(dev)
             print(f"[pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
             failed.add(key)
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
