@@ -31,6 +31,7 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/transpose_wh.h"
 #include "../common/ln_prologue.hpp"
 
@@ -76,6 +77,9 @@
 #endif
 #ifndef MM2X2_FC3
 #define MM2X2_FC3 0
+#endif
+#ifndef MM2X2_FC12
+#define MM2X2_FC12 0
 #endif
 #ifndef GATE_FID
 #define GATE_FID MathFidelity::HiFi2
@@ -484,7 +488,7 @@ ALWI void rstd_1p_fast(uint32_t src_cb, uint32_t B, bool pop_src, bool pop_mean)
     if (pop_mean) cb_pop_front(cb_mean, B);
 }
 
-#if (LN1P == 0) || (LN1P == 4) || (HM && !PB_FOLD)
+#if (LN1P == 0) || (LN1P == 4) || (LN1P == 5) || (HM && !PB_FOLD)
 ALWI void row_mean_batch(uint32_t in, uint32_t out, uint32_t B, bool pop) {
     RECFG(in, cb_scaler);
     PRECFG(out);
@@ -829,6 +833,122 @@ ALWI void layer_norm_1p_batched(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, u
 }
 #endif
 
+#if LN1P == 5
+// Exact centered-variance LN with NO cb_xc allocation (requires DO_RESID=1 so src_cb stays live):
+//   1. row_mean_batch(src_cb -> cb_mean)
+//   2. fused (src_cb - cb_mean)^2 -> cb_tmp (in-DST sub_bcast_cols + SFPU square_tile)
+//   3. ones_mean_batch(cb_tmp -> cb_var) -> rstd -> cb_rstd
+//   4. fused in-DST ((src_cb - cb_mean) * rstd) * gamma + beta -> dst_cb
+// Saves B*Kt*sizeof(inter) L1 (32 KiB at B=2, 64 KiB at B=4) and eliminates 2 full L1 passes vs LN1P=4.
+ALWI void layer_norm_1p_ln5(uint32_t src_cb, uint32_t g_cb, uint32_t b_cb, uint32_t dst_cb, uint32_t B) {
+    row_mean_batch(src_cb, cb_mean, B, /*pop=*/false);
+    cb_wait_front(cb_mean, B);
+
+    // 2. sq = (z - mean)^2 -> cb_tmp
+    RECFG(src_cb, cb_mean);
+    PRECFG(cb_tmp);
+    cb_reserve_back(cb_tmp, B * Kt);
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t base = b * Kt;
+        for (uint32_t c0 = 0; c0 < Kt; c0 += 4) {
+            tile_regs_acquire();
+            sub_bcast_cols_init_short(src_cb, cb_mean);
+            for (uint32_t i = 0; i < 4; ++i) sub_tiles_bcast_cols(src_cb, cb_mean, base + c0 + i, b, i);
+            square_tile_init();
+            for (uint32_t i = 0; i < 4; ++i) square_tile(i);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile_block(0, cb_tmp, 4);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_tmp, B * Kt);
+
+    // 3. m2 = mean(sq) -> rstd
+    ones_mean_batch(cb_tmp, cb_var, B, /*pop_in=*/true);
+    cb_wait_front(cb_var, B);
+#if FAST_RSQRT == 2
+    RECFG(cb_var, cb_eps);
+    PRECFG(cb_rstd);
+    add_tiles_init(cb_var, cb_eps);
+    cb_reserve_back(cb_rstd, B);
+    tile_regs_acquire();
+    for (uint32_t b = 0; b < B; ++b) add_tiles(cb_var, cb_eps, b, 0, b);
+    rsqrt_tile_init();
+    for (uint32_t b = 0; b < B; ++b) rsqrt_tile(b);
+#else
+    RECFG(cb_var, cb_var);
+    PRECFG(cb_rstd);
+    cb_reserve_back(cb_rstd, B);
+    tile_regs_acquire();
+    copy_tile_to_dst_init_short(cb_var);
+    for (uint32_t b = 0; b < B; ++b) copy_tile(cb_var, b, b);
+    rstd_1p_sfpu_init<EPS_BITS, (FAST_RSQRT != 0)>();
+    for (uint32_t b = 0; b < B; ++b) rstd_1p_sfpu_vec_c<EPS_BITS, (FAST_RSQRT != 0)>(b);
+#endif
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile_block(0, cb_rstd, B);
+    tile_regs_release();
+    cb_push_back(cb_rstd, B);
+    cb_pop_front(cb_var, B);
+    cb_wait_front(cb_rstd, B);
+
+    // 4. Fused in-DST affine: ((z - mean) * rstd) * gamma + beta -> dst_cb
+    PRECFG(dst_cb);
+    cb_reserve_back(dst_cb, B * Kt);
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t base = b * Kt;
+        for (uint32_t c0 = 0; c0 < Kt; c0 += 4) {
+            tile_regs_acquire();
+            RECFG(src_cb, cb_mean);
+            sub_bcast_cols_init_short(src_cb, cb_mean);
+            for (uint32_t i = 0; i < 4; ++i) sub_tiles_bcast_cols(src_cb, cb_mean, base + c0 + i, b, i);
+
+            RECFG(g_cb, cb_rstd);
+            UNPACK((llk_unpack_A_init<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                false, false, cb_rstd)));
+            MATH((llk_math_eltwise_binary_init<ELWMUL, BroadcastType::COL, LN_CFID,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false)));
+            for (uint32_t i = 0; i < 4; ++i) {
+                UNPACK((llk_unpack_A<BroadcastType::COL, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rstd, b)));
+                MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::COL, DST_ACCUM_MODE, LN_CFID,
+                                              EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rstd, cb_rstd, i, true)));
+            }
+
+            RECFG_A(cb_rstd, g_cb);
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, g_cb)));
+            MATH((llk_math_eltwise_binary_init<ELWMUL, BroadcastType::NONE, LN_GFID,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+            for (uint32_t i = 0; i < 4; ++i) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(g_cb, c0 + i)));
+                MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, LN_GFID,
+                                              EltwiseBinaryReuseDestType::DEST_TO_SRCB>(g_cb, g_cb, i, true)));
+            }
+
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, b_cb)));
+            MATH((llk_math_eltwise_binary_init<ELWADD, BroadcastType::NONE, MathFidelity::HiFi4,
+                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+            for (uint32_t i = 0; i < 4; ++i) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(b_cb, c0 + i)));
+                MATH((llk_math_eltwise_binary<ELWADD, BroadcastType::NONE, DST_ACCUM_MODE, MathFidelity::HiFi4,
+                                              EltwiseBinaryReuseDestType::DEST_TO_SRCB>(b_cb, b_cb, i, true)));
+            }
+
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile_block(0, dst_cb, 4);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(dst_cb, B * Kt);
+    cb_pop_front(cb_mean, B);
+    cb_pop_front(cb_rstd, B);
+}
+#endif
+
 ALWI void pack_silu_block4(uint32_t dst_cb, bool do_init) {
     cb_reserve_back(dst_cb, 4);
     PACK(TTI_SEMWAIT(
@@ -894,6 +1014,9 @@ void kernel_main() {
         if constexpr (STAGE_MASK & 1) {
 #if LN1P == 1
             layer_norm_1p_indst(cb_xraw, cb_gamma, cb_beta, cb_x, B, /*pop_src=*/!(DO_RESID));
+#elif LN1P == 5
+            static_assert(DO_RESID != 0, "LN1P=5 requires DO_RESID=1");
+            layer_norm_1p_ln5(cb_xraw, cb_gamma, cb_beta, cb_x, B);
 #elif (LN1P == 2) || (LN1P == 3) || (LN1P == 4)
             layer_norm_1p_batched(cb_xraw, cb_gamma, cb_beta, cb_x, B, /*pop_src=*/!(DO_RESID));
 #else
@@ -912,6 +1035,78 @@ void kernel_main() {
         // ============================================================
         if constexpr (STAGE_MASK & 14) {
 #if B_MODE == 1
+#if MM2X2_FC12
+            if ((B & 1) == 0) {
+                const uint32_t ng2 = NH >> 1;
+                const uint32_t nblk2 = (B >> 1) * ng2;
+                auto do_fc1_2x2 = [&](uint32_t idx) {
+                    const uint32_t bg = idx / ng2;
+                    const uint32_t b = bg << 1;
+                    const uint32_t j = (idx - bg * ng2) << 1;
+                    const uint32_t xbase = b * Kt;
+                    mm_init_fid<FC1_FID>(cb_x, cb_w12, 2, 2, Kt);
+                    RECFG(cb_w12, cb_x);
+                    tile_regs_acquire();
+                    if constexpr (STAGE_MASK & 2) {
+                        for (uint32_t k = 0; k < Kt; ++k) {
+                            mm_block_fid<FC1_FID>(cb_x, cb_w12, xbase + k, k * 2 * NH + j, 0, 2, 2, Kt);
+                        }
+                    }
+                    tile_regs_commit();
+                    PRECFG(cb_gate);
+                    pack_silu_block4(cb_gate, idx == 0);
+                };
+                cb_reserve_back(cb_hid, B * NH);
+                PRECFG(cb_gate);
+                do_fc1_2x2(0);
+                for (uint32_t idx = 0; idx < nblk2; ++idx) {
+                    if (idx + 1 < nblk2) {
+                        do_fc1_2x2(idx + 1);
+                    } else {
+                        RECFG(cb_w12, cb_x);
+                    }
+                    if (idx + 1 >= nblk2 || FC2_FID != FC1_FID) {
+                        mm_init_fid<FC2_FID>(cb_x, cb_w12, 2, 2, Kt);
+                    }
+                    const uint32_t bg = idx / ng2;
+                    const uint32_t b = bg << 1;
+                    const uint32_t j = (idx - bg * ng2) << 1;
+                    const uint32_t xbase = b * Kt;
+                    tile_regs_acquire();
+                    if constexpr (STAGE_MASK & 4) {
+                        for (uint32_t k = 0; k < Kt; ++k) {
+                            mm_block_fid<FC2_FID>(cb_x, cb_w12, xbase + k, k * 2 * NH + NH + j, 0, 2, 2, Kt);
+                        }
+                    }
+                    cb_wait_front(cb_gate, 4);
+                    if constexpr (STAGE_MASK & 8) {
+                        RECFG_A(cb_w12, cb_gate);
+                        UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                            false, false, cb_gate)));
+                        MATH((llk_math_eltwise_binary_init<ELWMUL, BroadcastType::NONE, GATE_FID,
+                                                           EltwiseBinaryReuseDestType::DEST_TO_SRCB>(false)));
+                        for (uint32_t i = 0; i < 4; ++i) {
+                            UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                                cb_gate, i)));
+                            MATH((llk_math_eltwise_binary<ELWMUL, BroadcastType::NONE, DST_ACCUM_MODE, GATE_FID,
+                                                          EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, i,
+                                                                                                    true)));
+                        }
+                    }
+                    cb_pop_front(cb_gate, 4);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    PRECFG(cb_hid);
+                    pack_tile<true>(0, cb_hid, b * NH + j);
+                    pack_tile<true>(1, cb_hid, b * NH + j + 1);
+                    pack_tile<true>(2, cb_hid, (b + 1) * NH + j);
+                    pack_tile<true>(3, cb_hid, (b + 1) * NH + j + 1);
+                    tile_regs_release();
+                }
+                cb_push_back(cb_hid, B * NH);
+            } else
+#endif
+            {
             const uint32_t ng = NH >> 2;
             const uint32_t nblk = B * ng;
             auto do_fc1 = [&](uint32_t idx) {
@@ -975,6 +1170,7 @@ void kernel_main() {
                 pack_tile_block(0, cb_hid, 4);
                 tile_regs_release();
                 cb_push_back(cb_hid, 4);
+            }
             }
 #else
             if constexpr (J_CHUNK < NH) {

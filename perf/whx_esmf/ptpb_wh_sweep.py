@@ -74,32 +74,34 @@ def main():
             ("h3_c4_bf16", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=0, **h3)),
         ]
     else:
+        # Note: w12 (544 KiB) + w3 (272 KiB) = 816 KiB on WH (1262 KiB usable L1).
+        # ln1p=5 drops cb_xc (saves 32K@b2 / 64K@b4) and fuses affine in-DST; fc3_sep=0 drops cb_fc3 (32K@b2 / 64K@b4).
+        # b4+fc3s0+ln5+act8=3+z8 fits at 1264 KiB; b4+fc3s1+ln4 exceeds WH L1.
         cfgs = [
             ("wh_base", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)),
-            ("a1_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=1)),
-            ("a2_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=2)),
-            ("a3_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3)),
-            ("a3_j16_c2", dict(cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3)),
-            ("a3_j8_c4", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3)),
-            ("a3_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3)),
-            ("a3_j16_c4_nm", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=False, act8=3)),
-            ("a3_j8_c4_r1", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=1, w_mcast=True, act8=3)),
-            ("a3_j16_c4_r1", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=1, w_mcast=True, act8=3)),
-            ("a0_j16_c2", dict(cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)),
-            ("a0_j8_c4", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=0)),
-            ("a2_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=2)),
-            ("a1_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=1)),
-            ("a3_j16_c4_ln2", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, ln1p=2)),
+            ("b2_fc3s0_ln4_a0", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, fc3_sep=0)),
+            ("b2_fc3s0_ln5_a0", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, fc3_sep=0, ln1p=5)),
+            ("b2_fc3s0_ln5_2x2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b2_fc3s0_ln5_m12", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, fc3_sep=0, ln1p=5, mm2x2_fc12=1)),
+            ("b2_fc3s0_ln5_m3", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, fc3_sep=0, ln1p=5, mm2x2_fc3=1)),
+            ("b2_fc3s0_ln5_a1", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=1, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b2_fc3s0_ln5_a2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=2, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b2_fc3s0_ln5_a3", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b3_fc3s0_ln5_a3", dict(cmp_batch=3, j_chunk=8, rb=3, wb=1, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5)),
+            ("b4_fc3s0_ln5_a3", dict(cmp_batch=4, j_chunk=8, rb=4, wb=1, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5)),
+            ("b4_fc3s0_ln5_a3_2x2", dict(cmp_batch=4, j_chunk=8, rb=4, wb=1, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b4_fc3s0_ln5_a3_r2", dict(cmp_batch=4, j_chunk=8, rb=4, wb=1, r_pace=2, w_mcast=True, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b4_fc3s0_ln5_a3_nm", dict(cmp_batch=4, j_chunk=8, rb=4, wb=1, r_pace=1, w_mcast=False, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1)),
+            ("b2_fc3s1_ln5_a3", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3, fc3_sep=1, ln1p=5, mm2x2_fc12=1)),
         ]
         if args.try_lofi:
             lofi_f = dict(fc1_fid="LoFi", fc2_fid="LoFi", fc3_fid="LoFi", gate_fid="LoFi", mean_fid="LoFi")
             lofi_all = dict(lofi_f, ln_fid="LoFi", ln_rfid="LoFi", ln_qfid="LoFi", ln_cfid="LoFi", ln_gfid="LoFi")
             cfgs += [
-                ("a0_j8_c2_lofi_fc", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, _lofi=True, **lofi_f)),
-                ("a3_j8_c2_lofi_fc", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3, _lofi=True, **lofi_f)),
-                ("a3_j8_c4_lofi_fc", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, _lofi=True, **lofi_f)),
-                ("a3_j16_c4_lofi_fc", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, _lofi=True, **lofi_f)),
-                ("a3_j16_c4_lofi_all", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, _lofi=True, **lofi_all)),
+                ("b2_ln5_a0_lofi_fc", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1, _lofi=True, **lofi_f)),
+                ("b2_ln5_a3_lofi_fc", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1, _lofi=True, **lofi_f)),
+                ("b4_ln5_a3_lofi_fc", dict(cmp_batch=4, j_chunk=8, rb=4, wb=1, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1, _lofi=True, **lofi_f)),
+                ("b4_ln5_a3_lofi_all", dict(cmp_batch=4, j_chunk=8, rb=4, wb=1, r_pace=1, w_mcast=True, act8=3, fc3_sep=0, ln1p=5, mm2x2_fc3=1, mm2x2_fc12=1, _lofi=True, **lofi_all)),
             ]
 
     results = []
@@ -109,6 +111,12 @@ def main():
         kw.update(c)
         use_lofi = bool(kw.pop("_lofi", False))
         fid_arg = ttnn.MathFidelity.LoFi if use_lofi else ttnn.MathFidelity.HiFi2
+        cb_b = PTPB._cb_bytes(
+            args.c // 32, args.h // 32, args.c // 32, ttnn.bfloat8_b,
+            kw["cmp_batch"], kw["j_chunk"], 0, kw["rb"], kw["wb"],
+            kw["b_mode"], kw["fc3_sep"], kw["ln1p"], kw["sq_bf16"], kw["all_bf16"],
+            0, True, zdtype=z_dt, act8=kw["act8"], inter_bf16=kw["inter_bf16"],
+        )
         if use_lofi:
             os.environ["TT_BIO_WH_PTPB_LOFI"] = "1"
         else:
@@ -134,9 +142,9 @@ def main():
                 times.append((time.perf_counter() - t0) * 1000.0)
                 ttnn.deallocate(out)
             times.sort()
-            rec = dict(name=name, ok=True, med_ms=round(times[len(times)//2], 3), min_ms=round(times[0], 3), pcc=round(pcc, 6), mae=round(mae, 5), max_abs=round(max_abs, 5), finite=fin, cfg=c)
+            rec = dict(name=name, ok=True, cb_kib=round(cb_b/1024.0, 1), med_ms=round(times[len(times)//2], 3), min_ms=round(times[0], 3), pcc=round(pcc, 6), mae=round(mae, 5), max_abs=round(max_abs, 5), finite=fin, cfg=c)
         except Exception as e:
-            rec = dict(name=name, ok=False, error=str(e)[:200], cfg=c)
+            rec = dict(name=name, ok=False, cb_kib=round(cb_b/1024.0, 1), error=str(e)[:200], cfg=c)
         finally:
             if prev_wh_lofi is None:
                 os.environ.pop("TT_BIO_WH_PTPB_LOFI", None)

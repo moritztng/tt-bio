@@ -29,9 +29,11 @@ HM_U_STRIDE = 17
 B_MODE = 0          # 0=interleaved 1x4, 1=in-DST gate (no cb_fc2), 2=interleaved 2x2
 FC3_SEP = 1         # 0=seed_res in DST (no cb_fc3), 1=batched fc3 + add_tiles
 MM2X2_FC3 = 0
+MM2X2_FC12 = 0
 LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched affine,
                     # 3=2 with the variance taken from the centered values (no E[z^2]-E[z]^2)
                     # 4=3 with E[z] from the row reduce instead of the ones-matmul (exact mean)
+                    # 5=4 with NO cb_xc: fused (z-mean)^2 + fused in-DST affine (requires resid=True)
 SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when z/w12/w3 are bf16)
 W8 = False          # True -> pack C=128 pair_trans_pb weights as bfloat8_b in tenstorrent.py
@@ -186,7 +188,7 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
     fc2_tiles = 0 if b_mode == 1 else (mb * j_chunk)
     need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
-    need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
+    need_xc = (ln1p not in (1, 5)) or (hm > 0 and not pb_fold)
     bf = gate_tiles + fc2_tiles + 2 * kt + 1
     fp = 1 if need_eps else 0
     if all_bf16 or inter_bf16:
@@ -223,7 +225,8 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
            mb, j_chunk, rb, wb, r_pace, mcast, u_stride, b_mode, fc3_sep, mm2x2_fc3,
            ln1p, sq_bf16, all_bf16, z_b8, w1_half, fast_rsqrt, gate_fid, fc1_fid, fc2_fid, fc3_fid,
            pb_fid, mean_fid, pb_fold, do_resid, act8, bfp8_precise,
-           inter_bf16=0, ln_fid=None, ln_rfid=None, ln_qfid=None, ln_cfid=None, ln_gfid=None):
+           inter_bf16=0, ln_fid=None, ln_rfid=None, ln_qfid=None, ln_cfid=None, ln_gfid=None,
+           mm2x2_fc12=0):
     ln_fid = ln_fid or LN_FIDELITY
     ln_rfid = ln_rfid or LN_RFID
     ln_qfid = ln_qfid or LN_QFID or ln_fid
@@ -305,6 +308,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         ("B_MODE", str(b_mode)),
         ("FC3_SEP", str(fc3_sep)),
         ("MM2X2_FC3", str(mm2x2_fc3)),
+        ("MM2X2_FC12", str(mm2x2_fc12)),
         ("LN1P", str(ln1p)),
         ("SQ_BF16", str(sq_bf16)),
         ("ALL_BF16", str(all_bf16)),
@@ -348,7 +352,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
     )
 
     need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
-    need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
+    need_xc = (ln1p not in (1, 5)) or (hm > 0 and not pb_fold)
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
     inter_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16) else ttnn.float32
     tmp_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16 or sq_bf16) else ttnn.float32
@@ -413,6 +417,7 @@ def pair_trans_pb(
     b_mode=None,
     fc3_sep=None,
     mm2x2_fc3=None,
+    mm2x2_fc12=None,
     ln1p=None,
     sq_bf16=None,
     all_bf16=None,
@@ -498,7 +503,10 @@ def pair_trans_pb(
     b_mode = int(B_MODE if b_mode is None else b_mode)
     fc3_sep = int(FC3_SEP if fc3_sep is None else fc3_sep)
     mm2x2_fc3 = int(MM2X2_FC3 if mm2x2_fc3 is None else mm2x2_fc3)
+    mm2x2_fc12 = int(MM2X2_FC12 if mm2x2_fc12 is None else mm2x2_fc12)
     ln1p = int(LN1P if ln1p is None else ln1p)
+    if ln1p == 5 and not resid:
+        ln1p = 4
     sq_bf16 = int(SQ_BF16 if sq_bf16 is None else sq_bf16)
     act8 = int(ACT8 if act8 is None else act8)
     inter_bf16_i = int(INTER_BF16 if inter_bf16 is None else inter_bf16)
@@ -564,7 +572,7 @@ def pair_trans_pb(
         str(pb_out.memory_config().buffer_type) if pb_out is not None else "none",
         tuple(grid), base_fid, float(eps),
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
-        b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
+        b_mode, fc3_sep, mm2x2_fc3, mm2x2_fc12, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
         gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
         inter_bf16_i, z_b8, ln_fid_n, ln_rfid_n, ln_qfid_n, ln_cfid_n, ln_gfid_n, ABL, STAGE_MASK,
     )
@@ -578,6 +586,7 @@ def pair_trans_pb(
             gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid, act8, bfp8_precise,
             inter_bf16=inter_bf16_i,
             ln_fid=ln_fid_n, ln_rfid=ln_rfid_n, ln_qfid=ln_qfid_n, ln_cfid=ln_cfid_n, ln_gfid=ln_gfid_n,
+            mm2x2_fc12=mm2x2_fc12,
         )
     addrs = (
         z.buffer_address(), w12.buffer_address(), w3.buffer_address(),
