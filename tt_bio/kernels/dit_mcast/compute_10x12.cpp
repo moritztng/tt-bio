@@ -38,7 +38,11 @@ void kernel_main() {
     mm_block_init(cb_in0, cb_in1, cb_out, false, 2, 2, KB);
 #ifdef MM_GRES_SIG
 #ifdef MM_GRES_SIG_BF16
+#ifdef MM_GRES_SIG_POLY
+    sigmoid_poly_init<2>();
+#else
     MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+#endif
 #else
     MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
 #endif
@@ -59,8 +63,14 @@ void kernel_main() {
 #if defined(MM_GRES_IN_GATE) && !defined(MM_GRES_IN_GATE_PRESIG)
         MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
 #endif
+#ifdef MM_GRES_SIG_POLY
+        sigmoid_poly_init<2>();
+        for (uint32_t i = 0; i < 4; ++i)
+            sigmoid_poly_tile_noinit<2>(i);
+#else
         for (uint32_t i = 0; i < 4; ++i)
             MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(i, VectorMode::RC)));
+#endif
 #else
         for (uint32_t i = 0; i < 4; ++i) dit_ew_f32_tile<0, 0, 2>(i);
 #endif
