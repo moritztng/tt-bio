@@ -5995,7 +5995,7 @@ class Trunk(_KeyedWeights):
 
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, same_masks=False, allow_noclone=False):
         from .tenstorrent import TraceScratch, _PROGRAM_CACHE_GEN, device_generation, dram_rise, is_wormhole, trace_region_size
-        wh_ok = os.environ.get("TT_BIO_PTX_PF_TRACE_WH", "0") == "1"
+        wh_ok = env_flag("TT_BIO_PTX_PF_TRACE_WH", False)
         if (is_wormhole() and not wh_ok) or trace_region_size() <= 0 or ops.taping():
             return self.PF(s, z, pair_mask, attn_mask, attn_mask)
         dev = s.device()
@@ -6200,7 +6200,7 @@ class Trunk(_KeyedWeights):
         z_init, tpl_a = host_park(z_init), host_park(tpl_a)
 
         self.__dict__.pop("_pf_borrowed", None)
-        use_c0_id = (os.environ.get("TT_BIO_PTX_CYCLE0_ZERO", "0") == "1") and not ops.taping()
+        use_c0_id = env_flag("TT_BIO_PTX_CYCLE0_ZERO", False) and not ops.taping()
 
         def start():
             # Cycle 0's inputs are mathematically all-zero (z3 = 0, s = 0).

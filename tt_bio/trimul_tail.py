@@ -1522,8 +1522,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if fold_bias:
         defines.append(("T2_LN_FOLD_BIAS", "1"))
     is_wormhole = _tt().is_wormhole
-    wh_t2_rne = os.environ.get("TT_BIO_WH_T2_RNE", "0") == "1"
-    wh_t2_z8_fp32 = os.environ.get("TT_BIO_WH_T2_Z8_FP32", "0") == "1"
+    wh_t2_rne = env_flag("TT_BIO_WH_T2_RNE", False)
+    wh_t2_z8_fp32 = env_flag("TT_BIO_WH_T2_Z8_FP32", False)
     if RES_RNE and (not is_wormhole() or wh_t2_rne) and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
     if _t2_zw(kt, nt, x, resid=resid, retile=retile) and moved is None:
@@ -2089,8 +2089,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            bool(no_gb), bool(fold_bias), bool(drop_var), bool(mr_alias), bool(xc_p_alias),
            bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ),
            None if z8_fp32_opt is None else bool(z8_fp32_opt),
-           os.environ.get("TT_BIO_WH_T2_RNE", "0") == "1",
-           os.environ.get("TT_BIO_WH_T2_Z8_FP32", "0") == "1")
+           env_flag("TT_BIO_WH_T2_RNE", False),
+           env_flag("TT_BIO_WH_T2_Z8_FP32", False))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,

@@ -407,7 +407,7 @@ def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> d
     """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
     is_wh = _tt().arch_name() == "wormhole_b0"
-    wh_ext = is_wh and os.environ.get("TT_BIO_BRES_WH_EXT", "0") == "1"
+    wh_ext = is_wh and env_flag("TT_BIO_BRES_WH_EXT", False)
     if a.dtype == ttnn.bfloat8_b and b.dtype == ttnn.bfloat8_b:
         table = WH_DRAM_CFG if is_wh else BH_DRAM_CFG
         ext = WH_DRAM_CFG_EXT if wh_ext else None
