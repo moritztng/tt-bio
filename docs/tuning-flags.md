@@ -1490,6 +1490,10 @@ paired CA RMSD median 2.016 A vs 19.537 A floor, 32/32 under), binder chain B Rg
 17.1412 A, inside seed floor, paired CA RMSD median 2.231 A vs 18.012 A floor, 32/32 under), zero clash or bond
 outliers, zero non-finite coords, and 32/32 unique sequences per arm.
 
+Opt-in only (`UNGRADED_LEVERS`, `TRAIN_DROPS`, off all default lever sets): `ae_fast_decoder` enables the pure
+on-device `AEHalf._block_dev` path (`minimal_matmul` + `fused_sdpa` + bf16 hi/lo input/head weights, zero per-layer
+host syncs) on RFD4's autoencoder decoder in `DesignEngine`.
+
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_TOKBLOCK_LEVERS`): RFD4's token track merges its
 attention/transition gated-residual epilogues into the output matmuls (`tok_out_mm_gres`), folds the attention's
 `node_norm` into the preceding adaLN program (`tok_adaln_node_norm`), and runs the transition's first matmul and
