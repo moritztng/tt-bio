@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--shape", required=True, help="NxB, e.g. 512x4")
-ap.add_argument("--suite", default="s1", choices=("s1", "combo"))
+ap.add_argument("--suite", default="s1", choices=("s1", "combo", "fine"))
 ap.add_argument("--reps", type=int, default=8)
 ap.add_argument("--rounds", type=int, default=2)
 ap.add_argument("--out", required=True)
@@ -91,6 +91,8 @@ DEFS = {k: getattr(TT, k) for k in KNOBS}
 
 
 def arm_levers(cfg):
+    if "_levers" in cfg:
+        return BH_NORMAL_LEVERS | frozenset(cfg["_levers"])
     # If an arm explicitly overrides T2PK_IN, drop t2_pk_in1/t2_pk_in2 so _t2pk_ins honors T2PK_IN.
     if "T2PK_IN" in cfg:
         return BH_NORMAL_LEVERS - frozenset({"t2_pk_in1", "t2_pk_in2"})
@@ -98,6 +100,25 @@ def arm_levers(cfg):
 
 
 def build_arms(n):
+    if A.suite == "fine":
+        mr = dict(T2_MR_ALIAS=1, T2_XC_P_ALIAS=1)
+        rt = dict(T2_RETILE_BATCH=1)
+        lofi = dict(T2_LOFI_WH=True)
+        return [
+            ("bh69_base", {}),
+            ("mr_xcp_pk4_xp1", {**mr, "T2PK_IN": 4, "T2_XPACE": 1}),
+            ("mr_xcp_pk4_xp2", {**mr, "T2PK_IN": 4, "T2_XPACE": 2}),
+            ("mr_xcp_pk4_xp3", {**mr, "T2PK_IN": 4, "T2_XPACE": 3}),
+            ("mr_xcp_pk4_xp4", {**mr, "T2PK_IN": 4, "T2_XPACE": 4}),
+            ("mr_xcp_pk4_xp2_rt", {**mr, "T2PK_IN": 4, "T2_XPACE": 2, **rt}),
+            ("mr_xcp_pk4_xp4_rt", {**mr, "T2PK_IN": 4, "T2_XPACE": 4, **rt}),
+            ("mr_xcp_pk4_xp4_lofi", {**mr, "T2PK_IN": 4, "T2_XPACE": 4, **lofi}),
+            ("mr_xcp_pk4_xp4_rt_lofi", {**mr, "T2PK_IN": 4, "T2_XPACE": 4, **rt, **lofi}),
+            ("mr_xcp_pk4_xp2_rt_lofi", {**mr, "T2PK_IN": 4, "T2_XPACE": 2, **rt, **lofi}),
+            ("mr_xcp_pk4_xp8_rt_lofi", {**mr, "T2PK_IN": 4, "T2_XPACE": 8, **rt, **lofi}),
+            ("lever_bh_v3", {"_levers": ("t2_bh_v3",)}),
+            ("lever_bh_v3_rt", {"_levers": ("t2_bh_v3", "t2_retile_batch")}),
+        ]
     if A.suite == "combo":
         mr = dict(T2_MR_ALIAS=1, T2_XC_P_ALIAS=1)
         rt = dict(T2_RETILE_BATCH=1)
@@ -238,12 +259,13 @@ def bench_shape(n, B):
             with T.lever_scope(arm_levers(cfg)):
                 retile = n // 32
                 bh_t2_ok = TT._t2_bh_retile_ok(retile)
-                ins = TT._t2pk_ins(bh_t2_ok, retile)
+                bh_v3 = TT._t2_bh_v3_ok(resid=z_ref_dev, retile=xcm)
+                ins = TT._t2pk_ins(bh_t2_ok, retile, bh_v3=bh_v3)
                 mb = int(TT.T2PK_MB) if TT.T2PK_MB is not None else 4
-                mr_a = bool(TT.T2_MR_ALIAS)
-                xc_a = bool(TT.T2_XC_P_ALIAS)
-                rt_a = bool(TT.T2_RT_ALIAS or (T.lever("t2_rt_alias") and bh_t2_ok))
-                dv = bool(TT.T2_DROP_VAR or (T.lever("t2_rt_alias") and bh_t2_ok))
+                mr_a = bool(TT.T2_MR_ALIAS or bh_v3)
+                xc_a = bool(TT.T2_XC_P_ALIAS or bh_v3)
+                rt_a = bool(TT.T2_RT_ALIAS or bh_v3 or (T.lever("t2_rt_alias") and bh_t2_ok))
+                dv = bool(TT.T2_DROP_VAR or bh_v3 or (T.lever("t2_rt_alias") and bh_t2_ok))
                 pk_in = ins[0]
                 cb_b = TT._t2pk_cb_bytes(
                     8, 12, mb, ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.bfloat8_b,
@@ -269,7 +291,8 @@ def bench_shape(n, B):
                     pk_pref = 0
                 return dict(mb=mb, pk_in=pk_in, cb_bytes=cb_b, zw=zw, z8_fp32=z8, pace=list(pace),
                             sbw=sbw, rt_alias=rt_a, drop_var=dv, mr_alias=mr_a, xc_p_alias=xc_a,
-                            rt_batch=bool(TT.T2_RETILE_BATCH), lofi=bool(TT.T2_LOFI_WH),
+                            rt_batch=bool(TT._t2_wh_z8_lever("t2_retile_batch", z_ref_dev, TT.T2_RETILE_BATCH)),
+                            lofi=bool(TT.T2_LOFI_WH or T.lever("t2_lofi")),
                             sigpoly=TT._sigpoly(True, t2=True, resid=z_ref_dev, retile=True),
                             pk_pipe=pk_pipe, pk_prefetch=pk_pref, rot=bool(TT.T2PK_ROT))
         finally:
