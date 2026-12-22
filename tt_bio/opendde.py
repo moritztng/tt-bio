@@ -874,12 +874,13 @@ BH_FAST_BXF2X = frozenset({
     "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
 _DEV_Z_FULL = False
-# Blackhole fast BXF-DDEV2-3X stack (zero-env): W132 S512 44/44 PASS, W134-W136 11.675-11.779 s/f at 160 W.
+# Blackhole fast BXF-DDEV2-3X stack (zero-env): W155b B=3 cfcb_512 11.413 s/f (3.060x) at 160 W, AICLK 1350 MHz.
 BH_FAST_BXF3X = frozenset({
     "atom_sdpa_frame", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
     "dit_qkvg_104", "pair_bfp8z", "t1_ln_nogb", "t2_ln_fold_gb", "t2_pk_mb4",
     "t2_z8_fpu", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "triatt_lofi",
-    "trimul_bres_bh_dram", "trimul_skip_ones_mask", "trimul_t2_w8", "ws_hsplit_seed",
+    "trimul_bres_bh_dram", "trimul_skip_ones_mask", "trimul_t2_w8", "ws_hsplit_mmred",
+    "ws_hsplit_seed",
 })
 _OPENDDE_BH_FAST_KNOBS = (
     ("opendde", "_DEV_Z_FULL", True),
@@ -943,11 +944,28 @@ _OPENDDE_BH_FAST_KNOBS = (
     ("trimul_tail", "T2_RT_ALIAS", 1),
     ("trimul_tail", "T2_Z8_FP32", 1),
     ("trimul_tail", "T2_MV_CACHE", True),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("pair_swiglu_ws", "HS_LN_FAST", True),
+    ("pair_swiglu_ws", "HS_PIPE", 1),
+    ("protenix", "Trunk.PF_TRACE", True),
+    ("protenix", "Trunk.PF_TRACE_NOCLONE", True),
+    ("triatt_ln", "LN_MMRED_FAST", True),
+    ("triatt_ln", "L1_OUTS", "b"),
+    ("triatt_ln", "MIN_FREE_L1", 400000),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
 )
 def _apply_bh_fast_knobs():
     import importlib
     for _mod, _attr, _val in _OPENDDE_BH_FAST_KNOBS:
-        setattr(importlib.import_module(f"tt_bio.{_mod}"), _attr, _val)
+        _obj = importlib.import_module(f"tt_bio.{_mod}")
+        if "." in _attr:
+            _cls, _name = _attr.split(".", 1)
+            _obj = getattr(_obj, _cls)
+            _attr = _name
+        setattr(_obj, _attr, _val)
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F - WH_FAST_G11) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
                   | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X | BH_FAST_BXF3X)
@@ -1434,6 +1452,10 @@ class OpenDDE:
             auxs.append(aux)
         merged = merge_conds(P.diffusion, conds)
         N = int(conds[0]["c_l"].shape[0])
+        merged["_same_n_real"] = all(a["N"] == auxs[0]["N"] for a in auxs)
+        from .protenix import _free_merged_conds
+        _free_merged_conds(merged, conds)
+        conds.clear()
         coords = edm_sample(P.diffusion, merged, N, n_step=n_step, multiplicity=B,
                             max_parallel_samples=B, member_seeds=member_seeds,
                             trace=trace, progress_fn=progress_fn)
