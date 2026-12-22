@@ -19,6 +19,8 @@ import ttnn
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "atom_dit_fuse"
 TILE = 32
+W8 = False       # opt-in: pack atom_dit_fuse matmul weights as bfloat8_b
+LIN_LOFI = False # opt-in: run atom_dit_fuse matmuls at LoFi (fp32_dest_acc_en=True)
 BF16_TB = 2048
 BFP8_TB = 1088
 FP32_TB = 4096

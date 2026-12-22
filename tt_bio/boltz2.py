@@ -469,8 +469,111 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
 # dit_mask8 stays fast-only: adding the bfp8 attention mask on top of dit_hifi2 + dit_w8 pushed the earlier 44-fold
 # grade_bisect pose median above the seed floor (1.698 A vs 1.543 A), whereas dit_hifi2 + dit_w8 + dit_qkvf_h2
 # without dit_mask8 passed 88-fold normal grades on both the 11-complex and cropped-512 sets (see BH_LEVERS_NORMAL).
-BH_LEVERS_FAST = BH_LEVERS_NORMAL | {"acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
-                                     "dit_chunk", "dit_mask8", "small_mm"}
+# BXF 3.0x Blackhole --fast stack (cfcb_512 w=16, 160 W, 1337 MHz: 2.3630 min / 2.3645 med s/f = 3.033x vs A100 c55):
+# promotes W61 winner (T1_ZPIPE=0, T1_FG_IL=0 auto, t2_pk_all + t2_pk_in2, PF_TRACE + NOCLONE, pair_trans_pb OUT_Z8,
+# triatt_ln BIAS_B8/TR_B8, ConfidenceHeadsDevice LOFI/W8/PACK_D2H/SM_INPLACE/ZSYM_INPLACE) with dit_qkvg_104 dropped.
+_B2_BH_FAST_EXTRA = frozenset({
+    "acc_off", "trimul_bres_bh", "opm_b8", "trimul_gin", "triatt_lofi",
+    "dit_chunk", "dit_mask8", "small_mm",
+    "trimul_t1_lofi", "trimul_bres_lofi", "pair_trans_pb_lofi", "trimul_t1_gwrp4",
+    "triatt_tail_wmc", "trimul_t1_il4", "ws_ln_resid", "dit_qkvg_sig", "dit_10x12",
+    "single_track_fuse", "trimul_t2_lofi", "pwa_heads",
+    "trimul_t1_lut2z", "trimul_sig_lut2", "triatt_ln_w8", "trimul_t2_w8",
+    "triatt_bias_prescale", "dit_mask_chain", "dit_mask_mcast",
+    "pair_bfp8z", "of3_pair_bfp8z", "t2_z8_fpu", "t2_pk_all", "t2_pk_in2",
+    "dit_adaln_lofi",
+})
+_B2_BH_FAST_DROP = frozenset({"dit_qkvg_104"})
+BH_LEVERS_FAST = (BH_LEVERS_NORMAL - _B2_BH_FAST_DROP) | _B2_BH_FAST_EXTRA
+
+_B2_T1_NB_8 = {(4, 8, 4): 8}
+_B2_BH_FAST_KNOBS = (
+    ("tenstorrent", "ConfidenceHeadsDevice__PACK_D2H", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__LOFI", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__W8", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__SM_INPLACE", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__ZSYM_INPLACE", True),
+    ("tenstorrent", "TrunkModule__PF_TRACE", True),
+    ("tenstorrent", "TrunkModule__PF_TRACE_FAST", True),
+    ("tenstorrent", "TrunkModule__PF_TRACE_NOCLONE", True),
+    ("tenstorrent", "TrunkModule__Z_ADD_INPLACE", True),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "GIN_MOVE_NB", 8),
+    ("trimul_tail", "T1_FG_G8", True),
+    ("trimul_tail", "T1_FG_B8", True),
+    ("trimul_tail", "T1_FG_AB", True),
+    ("trimul_tail", "T1_FG_G_L1", True),
+    ("trimul_tail", "T1_LUT2Z_PHALF", 1),
+    ("trimul_tail", "T1_XN8", True),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_LN_FAST", True),
+    ("trimul_tail", "T1_H_OUTER", True),
+    ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T1_Q_ORDER", 1),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_LN_NO_GB", 1),
+    ("trimul_tail", "T2_SBW", 4),
+    ("trimul_tail", "T2_ROT_CM", True),
+    ("trimul_tail", "T2_RETILE_BATCH", 1),
+    ("trimul_tail", "T2_DROP_VAR", 1),
+    ("trimul_tail", "T2_MR_ALIAS", 1),
+    ("trimul_tail", "T2_XC_P_ALIAS", 1),
+    ("trimul_tail", "T2_RT_ALIAS", 1),
+    ("trimul_tail", "T2_PK_PREFETCH", 1),
+    ("atom_dit_fuse", "W8", True),
+    ("atom_dit_fuse", "LIN_LOFI", False),
+    ("pair_trans_pb", "B_MODE", 1),
+    ("pair_trans_pb", "FC3_SEP", 0),
+    ("pair_trans_pb", "R_PACE", 2),
+    ("pair_trans_pb", "LN_FIDELITY", "LoFi"),
+    ("pair_trans_pb", "PB_FID", "LoFi"),
+    ("pair_trans_pb", "LN_RFID", "LoFi"),
+    ("pair_trans_pb", "MEAN_FID", "LoFi"),
+    ("pair_trans_pb", "GATE_FID", "LoFi"),
+    ("pair_trans_pb", "HM_B8", True),
+    ("pair_trans_pb", "HM_Z8", True),
+    ("pair_trans_pb", "OUT_Z8", True),
+    ("pair_trans_pb", "W8", True),
+    ("pair_trans_pb", "ACT8", 3),
+    ("pair_trans_pb", "INTER_BF16", 1),
+    ("pair_trans_pb", "ALL_BF16", 0),
+    ("triatt_ln", "BIAS_B8", True),
+    ("triatt_ln", "TR_B8", True),
+    ("triatt_ln", "L1_OUTS", "qkvb"),
+    ("triatt_ln", "MIN_FREE_L1", 400_000),
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("triatt_sdpa_tail", "Q_LOOP_GROUPS", True),
+    ("triatt_sdpa_tail", "Q_CHUNK_OVERRIDE", 128),
+    ("triatt_sdpa_tail", "Q_LOOP_ORDER", 0),
+    ("triatt_sdpa_tail", "ZT_NCRISC_TILES", 1),
+    ("triatt_sdpa_tail", "READ_PACE", 4),
+    ("triatt_sdpa_tail", "FAST_RECIP", 1),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("bmm_res", "RES_A_KW", {"tail_split": 4, "tail_n_split": 4, "a_pace": 8}),
+    ("bmm_res", "TA_B8", True),
+    ("bmm_res", "W_TRID", True),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
+    ("bmm_res", "WHOLE_CH", True),
+    ("pair_ln", "HM_SPLIT", 4),
+    ("pair_ln", "R_PACE", 0),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("tenstorrent", "AttentionPairBias__QKV_LOFI", True),
+    ("tenstorrent", "AttentionPairBias__G_LOFI", True),
+    ("tenstorrent", "DIT_LOFI_CLASSES", frozenset({
+        "AdaLN", "DiffusionTransformerLayer",
+    })),
+)
 
 
 def _under_levers(method):
@@ -479,7 +582,9 @@ def _under_levers(method):
 
     @functools.wraps(method)
     def run(self, *a, **kw):
-        return tenstorrent.under_lever_scope(method)(self, *a, **kw)
+        scope = self.bh_fast_scope() if hasattr(self, "bh_fast_scope") else contextlib.nullcontext()
+        with scope:
+            return tenstorrent.under_lever_scope(method)(self, *a, **kw)
     return run
 
 
@@ -3154,7 +3259,9 @@ class InputEmbedder(nn.Module):
                 deletion_mean = feats["deletion_mean"].unsqueeze(-1)
 
         # Compute input embedding
-        if atom_dev is not None:
+        if fold_cache is not None and "_precomputed_atom_a" in fold_cache:
+            a = fold_cache.pop("_precomputed_atom_a")
+        elif atom_dev is not None:
             a = atom_dev(feats, fold_cache=fold_cache)
         else:
             q, c, p, to_keys = self.atom_encoder(feats)
@@ -6554,6 +6661,11 @@ class Boltz2(nn.Module):
         self._levers = (tenstorrent.model_levers(
             *((WH_LEVERS_NORMAL, WH_LEVERS_FAST) if tenstorrent.is_wormhole() else (BH_LEVERS_NORMAL, BH_LEVERS_FAST)))
                         if use_tenstorrent else frozenset())
+        self._bh_fast_knobs = (
+            use_tenstorrent
+            and not tenstorrent.is_wormhole()
+            and {"acc_off", "trimul_bres_bh"} <= self._levers
+        )
         # Reserve the DiT trace region BEFORE any module opens the device: the first
         # get_device() opens, so this must precede module construction.
         if diffusion_trace:
@@ -6986,6 +7098,36 @@ class Boltz2(nn.Module):
             self._tt_input_atom = mod
         return mod
 
+    @contextlib.contextmanager
+    def bh_fast_scope(self):
+        """Apply Boltz-2 Blackhole --fast c_z=128 trunk module knobs for the duration of a call."""
+        if not getattr(self, "_bh_fast_knobs", False):
+            yield
+            return
+        import importlib
+        saved = []
+        for mod_name, attr, value in _B2_BH_FAST_KNOBS:
+            obj = importlib.import_module(f"tt_bio.{mod_name}")
+            parts = attr.split("__")
+            for part in parts[:-1]:
+                obj = getattr(obj, part)
+            leaf = parts[-1]
+            saved.append((obj, leaf, getattr(obj, leaf)))
+            setattr(obj, leaf, value)
+        tt_mod = importlib.import_module("tt_bio.trimul_tail")
+        prev_nb = tt_mod.T1_NB
+        saved.append((tt_mod, "T1_NB", prev_nb))
+        tt_mod.T1_NB = {**dict(prev_nb), **_B2_T1_NB_8}
+        tln_mod = importlib.import_module("tt_bio.triatt_ln")
+        saved.append((tln_mod, "LN_FIDELITY", tln_mod.LN_FIDELITY))
+        import ttnn as _ttnn
+        tln_mod.LN_FIDELITY = _ttnn.MathFidelity.LoFi
+        try:
+            yield
+        finally:
+            for mod, attr, prev in reversed(saved):
+                setattr(mod, attr, prev)
+
     @_under_levers
     def load_state_dict(self, *a, **kw):
         # The device modules are built here (TorchWrapper._load_from_state_dict).
@@ -7051,8 +7193,18 @@ class Boltz2(nn.Module):
                                  need_z=need_z, need_pdistogram=need_pdistogram)]
         assert self.use_tenstorrent and self.run_trunk_and_structure and not self.skip_run_structure \
             and not self.affinity_prediction, "forward_many: the device structure path, no affinity"
+        fold_caches = [{} for _ in feats_list]
+        ie_bs = int(getattr(tenstorrent.InputAtomEncoderDevice, "BATCH_IE", 0)) if self.use_tenstorrent else 0
+        if ie_bs > 1 and tenstorrent.lever("ie_dev") and len(feats_list) > 1:
+            ie_mod = self._tt_input_atom_module()
+            for start in range(0, len(feats_list), ie_bs):
+                end = min(len(feats_list), start + ie_bs)
+                a_list = ie_mod.encode_many(feats_list[start:end], fold_caches[start:end])
+                for j, a_t in enumerate(a_list):
+                    fold_caches[start + j]["_precomputed_atom_a"] = a_t
         runs = [self._fold_steps(f, recycling_steps, num_sampling_steps, 1, None, False,
-                                 need_z=need_z, need_pdistogram=need_pdistogram) for f in feats_list]
+                                 need_z=need_z, need_pdistogram=need_pdistogram, fold_cache=fc)
+                for f, fc in zip(feats_list, fold_caches)]
         kws = [next(r) for r in runs]
         stack = tenstorrent.stack_structures
         k0 = kws[0]
@@ -7089,9 +7241,10 @@ class Boltz2(nn.Module):
         # (a width-4 step replays in 31.9 ms against 46.5 ms at width 8, so two narrow lanes cost +15 ms/step
         # against a 3.4 ms host bubble, state/bzg/DIFFPIPE.md), so splitting anything narrower loses time.
         half = len(kws) // 2
+        min_half = int(os.environ.get("TT_BIO_DIFF_LANES_MIN_HALF", "8"))
         with torch.autocast("cuda", enabled=False):
             if (member_seeds is None and tenstorrent.lever("diff_lanes")
-                    and len(kws) % 2 == 0 and half >= 8 and self.structure_module._diffusion_trace):
+                    and len(kws) % 2 == 0 and half >= min_half and self.structure_module._diffusion_trace):
                 lanes = self.structure_module.sample_lanes(
                     [stacked(kws[:half]), stacked(kws[half:])], num_sampling_steps=k0.get("num_sampling_steps"),
                     progress_fn=k0.get("progress_fn"))
@@ -7100,10 +7253,16 @@ class Boltz2(nn.Module):
                 out = self.structure_module.sample(**stacked(kws), member_seeds=member_seeds)
         results = []
         for b, run in enumerate(runs):
-            # Each fold's confidence head starts from a clean cache, as it does after `forward`'s reset.
-            for m in self.confidence_module.modules():
-                if hasattr(m, "reset_static_cache"):
-                    m.reset_static_cache()
+            # Each fold's confidence head starts from a clean cache unless opted in and mask matches prior fold.
+            skip_reset = (
+                getattr(self, "CONF_SKIP_RESET", False)
+                and b > 0
+                and torch.equal(feats_list[b]["token_pad_mask"], feats_list[b - 1]["token_pad_mask"])
+            )
+            if not skip_reset:
+                for m in self.confidence_module.modules():
+                    if hasattr(m, "reset_static_cache"):
+                        m.reset_static_cache()
             mine = {n: (v[b:b + 1] if v is not None else None) for n, v in out.items()}
             try:
                 run.send(mine)
@@ -7122,6 +7281,7 @@ class Boltz2(nn.Module):
         run_confidence_sequentially: bool,
         need_z: bool = True,
         need_pdistogram: bool = True,
+        fold_cache: Optional[dict] = None,
     ):
         """One fold as a generator: it yields the sampler's arguments and resumes with its output, so
         `forward` runs the sampler at once and `forward_many` can run several folds' in one rollout."""
@@ -7151,7 +7311,8 @@ class Boltz2(nn.Module):
         if _pfn:
             _pfn("trunk", step=0, total=recycling_steps + 1)
 
-        fold_cache = {}
+        if fold_cache is None:
+            fold_cache = {}
         if self.trace:
             print("[boltz2] forward: input_embedder")
         
