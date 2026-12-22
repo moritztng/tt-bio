@@ -1518,7 +1518,9 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if fold_bias:
         defines.append(("T2_LN_FOLD_BIAS", "1"))
     is_wormhole = _tt().is_wormhole
-    if RES_RNE and not is_wormhole() and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
+    wh_t2_rne = os.environ.get("TT_BIO_WH_T2_RNE", "0") == "1"
+    wh_t2_z8_fp32 = os.environ.get("TT_BIO_WH_T2_Z8_FP32", "0") == "1"
+    if RES_RNE and (not is_wormhole() or wh_t2_rne) and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
     if _t2_zw(kt, nt, x, resid=resid, retile=retile) and moved is None:
         defines.append(("T2_ZW", "1"))
@@ -1526,7 +1528,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     if z8:
         defines.append(("T2_Z8", "1"))
         _z8_fpu = os.environ["TT_BIO_T2_Z8_FPU"] == "1" if "TT_BIO_T2_Z8_FPU" in os.environ else bool(T2_Z8_FPU)
-        use_z8_fp32 = (not is_wormhole() and not (fold or EXTRA) and not _z8_fpu) if z8_fp32 is None else bool(z8_fp32 and not (fold or EXTRA))
+        use_z8_fp32 = ((not is_wormhole() or wh_t2_z8_fp32) and not (fold or EXTRA) and not _z8_fpu) if z8_fp32 is None else bool(z8_fp32 and not (fold or EXTRA))
         if use_z8_fp32:
             defines.append(("T2_Z8_FP32", "1"))
     gx, gy = grid
@@ -2071,7 +2073,9 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                                      grid[0] * grid[1], block[0])[0]),
            bool(no_gb), bool(fold_bias), bool(drop_var), bool(mr_alias), bool(xc_p_alias),
            bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ),
-           None if z8_fp32_opt is None else bool(z8_fp32_opt))
+           None if z8_fp32_opt is None else bool(z8_fp32_opt),
+           os.environ.get("TT_BIO_WH_T2_RNE", "0") == "1",
+           os.environ.get("TT_BIO_WH_T2_Z8_FP32", "0") == "1")
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,

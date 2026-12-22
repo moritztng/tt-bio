@@ -358,18 +358,34 @@ WH_DRAM_CFG_BF16: dict = {
     (1, 512, 512, 512): _wh_dram_wide_512_b1_bf16,
 }
 
+#: Opt-in (`TT_BIO_BRES_WH_EXT=1`) Wormhole DRAM split-B overrides for OpenDDE v2 c_z=384 bf16
+#: and bfp8 (pair_bfp8z) Mol-1 / OpenDDE v2 c_z=320/384/448/512. Kept behind env until device-measured.
+WH_DRAM_CFG_EXT: dict = {
+    (1, 320, 512, 512): _wh_dram_512_b1,
+    (1, 384, 512, 512): _wh_dram_512_b1,
+    (1, 448, 512, 512): _wh_dram_512_b1,
+    (1, 512, 512, 512): _wh_dram_512_b1,
+}
+WH_DRAM_CFG_BF16_EXT: dict = {
+    (1, 384, 512, 512): _wh_dram_wide_512_b1_bf16,
+}
+
 
 def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> dict:
     """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
     is_wh = _tt().arch_name() == "wormhole_b0"
+    wh_ext = is_wh and os.environ.get("TT_BIO_BRES_WH_EXT", "0") == "1"
     if a.dtype == ttnn.bfloat8_b and b.dtype == ttnn.bfloat8_b:
         table = WH_DRAM_CFG if is_wh else BH_DRAM_CFG
+        ext = WH_DRAM_CFG_EXT if wh_ext else None
     elif is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
         table = WH_DRAM_CFG_BF16
+        ext = WH_DRAM_CFG_BF16_EXT if wh_ext else None
     else:
         return base
-    cfg = table.get(tuple(int(d) for d in a.shape))
+    shp = tuple(int(d) for d in a.shape)
+    cfg = table.get(shp) or (ext.get(shp) if ext else None)
     if not cfg:
         return base
     if callable(cfg):

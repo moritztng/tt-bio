@@ -4171,8 +4171,26 @@ class Protenix:
 
     @contextlib.contextmanager
     def mol1_bh_fast_scope(self):
-        """Apply verified Mol-1 Blackhole --fast module knobs for the duration of a build or fold."""
+        """Apply verified Mol-1 Blackhole --fast module knobs (or opt-in WH tail drop_levers) for a build or fold."""
+        wh_drop_start = int(os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_START", "0") or 0)
         if not getattr(self, "_mol1_bh_fast_knobs", False):
+            if wh_drop_start > 0:
+                trunk = getattr(self, "trunk", None)
+                pf = getattr(trunk, "PF", None) if trunk is not None else None
+                if pf is not None and len(pf.blocks) > wh_drop_start:
+                    drop_s = os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_LEVERS", "triatt_ln_b8,triatt_ln_b8g")
+                    drop = frozenset(s.strip() for s in drop_s.split(",") if s.strip())
+                    saved = []
+                    for i in range(wh_drop_start, len(pf.blocks)):
+                        blk = pf.blocks[i]
+                        saved.append((blk, blk.drop_levers))
+                        blk.drop_levers = blk.drop_levers | drop
+                    try:
+                        yield
+                    finally:
+                        for blk, prev in reversed(saved):
+                            blk.drop_levers = prev
+                    return
             yield
             return
         saved = []
