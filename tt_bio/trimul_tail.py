@@ -2228,21 +2228,24 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
         return False
     bh_t2_ok = _t2_bh_retile_ok(retile)
     bh_v3 = _t2_bh_v3_ok(resid=resid, retile=True)
-    mbs = _t2pk_mbs(block, bh_t2_ok, wdt=wdt)
+    wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=True)
+    mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4, wdt=wdt)
     ins = (_t2pk_ins(bh_t2_ok, retile, bh_v3=True) if bh_v3
            else ((1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else _t2pk_ins(bh_t2_ok, retile))))
-    psig = _t2_psig(False, False, False, 0)
-    rt_alias = bool(T2_RT_ALIAS or bh_v3 or (_lever("t2_rt_alias") and bh_t2_ok))
+    psig = _t2_psig(False, False, False, 0, resid=resid, retile=True)
+    rt_alias = bool(T2_RT_ALIAS or bh_v3 or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok))
+    mr_alias = bool(T2_MR_ALIAS or bh_v3 or wh_h3_m4)
+    xc_p_alias = bool(T2_XC_P_ALIAS or bh_v3 or wh_h3_m4)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
-    if check_free_l1 and all_dram:
+    if check_free_l1:
         cap = min(cap, _t2_free_l1(TT.get_device()))
     return any(TILE % mb == 0 and (mb * nt) % 4 == 0
                and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL)
                and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
                                   psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                  rt_alias=rt_alias, mr_alias=bool(T2_MR_ALIAS or bh_v3),
-                                  xc_p_alias=bool(T2_XC_P_ALIAS or bh_v3),
+                                  rt_alias=rt_alias, mr_alias=mr_alias,
+                                  xc_p_alias=xc_p_alias,
                                   fold_bias=fold_bias, wdt=wdt) <= cap
                for mb in mbs for rin in ins)
 
