@@ -96,7 +96,8 @@ def equal_hsplit_chunks(kt, nh, ct, dtype, h_ov=None):
     if h <= 0 or h % _SW != 0 or kt != ct:
         return None
     p = (nh + h - 1) // h
-    if p < 2 or _hs_plan(kt, h, ct, dtype) is None:
+    from .tenstorrent import unpack_to_dest_fp32_ok
+    if p < 2 or _hs_plan(kt, h, ct, dtype, bf16_part=not unpack_to_dest_fp32_ok()) is None:
         return None
     return [h] * p
 
@@ -767,35 +768,38 @@ _HS_SEMS = 6          # x ready / valid, partial ready / valid, the next core's 
 _HS_TOK_CB = 29
 
 
-def _hs_role_bytes(role, kt, h, ct, wdtype, dx, dp, dr=2, seed=False) -> int:
+def _hs_role_bytes(role, kt, h, ct, wdtype, dx, dp, dr=2, seed=False, bf16_part=False) -> int:
     """L1 a core of `role` ("first", "mid", "last") takes in a hidden-split group (`seed`: ws_hsplit_seed's 4-tile
-    fc3 pass, a mid core's float32 out two passes deep)."""
-    tw, T = _tile_bytes(wdtype), _TILE
+    fc3 pass, a mid core's float32 out two passes deep; `bf16_part`: bf16 partials between cores, for Wormhole where
+    UnpackToDestFp32 corrupts fp32 tiles)."""
+    tw, T, pm = _tile_bytes(wdtype), _TILE, (1 if bf16_part else 2)
     b = (kt * 2 * h + h * ct) * tw + 2 * _SW * T                     # weights, gate
     if role == "first":   # hidden one row deep (compute fills and drains it), c_0 one row, LN (c_5 dr rows), out, token
-        return b + h * T + kt * T + ln_bytes(kt) + (dr - 1) * kt * T + 4 * 2 * T + T
-    b += 2 * h * T + dx * kt * T + dp * ct * 2 * T                    # hidden, c_0 ring, float32 partial ring
-    return b + (4 * 2 * T * (1 + seed) if role == "mid" else 2 * ct * T)   # float32 out, or the bf16 row drained
+        return b + h * T + kt * T + ln_bytes(kt) + (dr - 1) * kt * T + 4 * pm * T + T
+    b += 2 * h * T + dx * kt * T + dp * ct * pm * T                   # hidden, c_0 ring, partial ring
+    return b + (4 * pm * T * (1 + (seed and not bf16_part)) if role == "mid" else 2 * ct * T)   # out, or bf16 row drained
 
 
-def _hs_plan(kt, h, ct, wdtype, seed=False):
+def _hs_plan(kt, h, ct, wdtype, seed=False, bf16_part=False):
     """(dx, dp, dr): the c_0 and partial ring depths and the first core's raw x depth, in rows; 2 where it fits the
     LayerNorm budget, else 1 (the first core's raw x read ahead goes first). None if nothing fits."""
     budget = _ln_budget(t1=True)      # ws_hsplit is its own lever: T1's rule moves no other plan
     for dr in (2, 1):
-        if _hs_role_bytes("first", kt, h, ct, wdtype, 1, 1, dr) <= budget:
+        if _hs_role_bytes("first", kt, h, ct, wdtype, 1, 1, dr, bf16_part=bf16_part) <= budget:
             break
     else:
         return None
     for dx, dp in ((2, 2), (1, 2), (2, 1), (1, 1)):
-        if all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed) <= budget for r in ("mid", "last")):
+        if all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed, bf16_part=bf16_part) <= budget
+               for r in ("mid", "last")):
             return dx, dp, dr
     return None
 
 
 def hsplit_eligible(x, parts, ln, out_dtype=None) -> bool:
     """bf16 (or bfloat8_b under pair_bfp8z, or bf16->bfp8) TILE interleaved DRAM x [..., C], a c -> c transition in 2..ncores
-    equal hidden chunks of one weight dtype, a LayerNorm (gamma, beta[, eps]) the prologue takes, and every role inside the budget."""
+    equal hidden chunks of one weight dtype, a LayerNorm (gamma, beta[, eps]) the prologue takes, and every role inside the budget.
+    On Wormhole (no UnpackToDestFp32), partials travel in bfloat16 between cores (`bf16_part=True`)."""
     from .tenstorrent import lever
     out_dt = x.dtype if out_dtype is None else out_dtype
     x_ok = ((x.dtype == ttnn.bfloat16 and out_dt == ttnn.bfloat16)
@@ -813,9 +817,11 @@ def hsplit_eligible(x, parts, ln, out_dtype=None) -> bool:
     # The single-chunk kernel's budget does not apply: each role holds one chunk, budgeted by `_hs_plan`.
     if kt != ct or not _form_ok(x, w12, w3, ln=ln[:2], resid=x):
         return False
-    from .tenstorrent import lever
+    from .tenstorrent import lever, unpack_to_dest_fp32_ok
+    bf16_part = not unpack_to_dest_fp32_ok()
     g = x.device().compute_with_storage_grid_size()
-    return g.x * g.y >= len(parts) and _hs_plan(kt, h, ct, w12.dtype, lever("ws_hsplit_seed")) is not None
+    return g.x * g.y >= len(parts) and _hs_plan(
+        kt, h, ct, w12.dtype, lever("ws_hsplit_seed") and not bf16_part, bf16_part=bf16_part) is not None
 
 
 def hs_layout(gx, gy, n, wmc=False):
@@ -850,14 +856,15 @@ def _hs_wmc_args(device, c, gx, n, nb):
 
 
 def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
-              rings=None, mmred=False, out_dt=None, out=None):
+              rings=None, mmred=False, out_dt=None, out=None, bf16_part=False):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
-    dx, dp, dr = _hs_plan(kt, h, ct, wdtype, seed)
+    seed = seed and not bf16_part
+    dx, dp, dr = _hs_plan(kt, h, ct, wdtype, seed, bf16_part=bf16_part)
     if rings is not None:   # attribution: deeper relay rings, same ops (perf/opendde_v2/hsplit2/attr.py --ring)
         dx, dp = rings
-        assert all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed) <= _ln_budget(t1=True)
+        assert all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed, bf16_part=bf16_part) <= _ln_budget(t1=True)
                    for r in ("mid", "last")), f"rings {rings} over the L1 budget"
     g = device.compute_with_storage_grid_size()
     layout, idle = hs_layout(g.x, g.y, n, wmc)
@@ -901,15 +908,16 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
 
     f32, b16, xdt = ttnn.float32, ttnn.bfloat16, x.dtype
     odt = xdt if out_dt is None else out_dt
+    pdt = b16 if bf16_part else f32
     cbs = [cb(W12_CB, kt * 2 * h, wdtype, allc), cb(W3_CB, h * ct, wdtype, allc), cb(GATE_CB, 2 * _SW, b16, allc)]
     fr = crs["first"]
     cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, dr * kt, xdt, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
-            cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 4, f32, fr), cb(_HS_TOK_CB, 1, b16, fr), cb(HID_CB, h, b16, fr)]
+            cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 4, pdt, fr), cb(_HS_TOK_CB, 1, b16, fr), cb(HID_CB, h, b16, fr)]
     cbs += [cb(i, kt if m is None else m, f32, fr) for i, m in LN_F32_CBS]
     for r in ("mid", "last"):
         if r in crs:
-            cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
-                    cb(OUT_CB, 4 * (1 + seed), f32, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, odt, crs[r])]
+            cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, pdt, crs[r]),
+                    cb(OUT_CB, 4 * (1 + seed), pdt, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, odt, crs[r])]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
     scaler = (inv << 16) | inv
     eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
@@ -925,11 +933,18 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     # reductions run at HiFi2 (LN_RFID): their srcB is the 1/K scaler, a power of two, so the low passes add zero and
     # the output is torch.equal at 256/512/1024 tokens, 3 % faster a call. LN_BLK 4 is the same ops in other dest slots.
     # ws_hsplit_mmred (GATED) computes the two means as x @ a whole 1/K tile instead: another summation order.
-    cdefs = {"first": [("WS_LN", "1"), ("WS_RESID", "1"), ("WS_RES_X", "1"), ("WS_HS_FIRST", "1"), ("WS_HS_OUT32", "1"),
-                       ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"), ("LN_BLK", "4")]
-                      + ([("LN_MMRED", "1")] if mmred else []),
-             "mid": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_HS_OUT32", "1")],
-             "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")] + ([("WS_Z8", "1")] if odt == ttnn.bfloat8_b else [])}
+    if bf16_part:
+        cdefs = {"first": [("WS_LN", "1"), ("WS_RESID", "1"), ("WS_RES_X", "1"), ("WS_HS_FIRST", "1"),
+                           ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"), ("LN_BLK", "4")]
+                          + ([("LN_MMRED", "1")] if mmred else []),
+                 "mid": [("WS_RESID", "1")],
+                 "last": [("WS_RESID", "1")] + ([("WS_Z8", "1")] if odt == ttnn.bfloat8_b else [])}
+    else:
+        cdefs = {"first": [("WS_LN", "1"), ("WS_RESID", "1"), ("WS_RES_X", "1"), ("WS_HS_FIRST", "1"), ("WS_HS_OUT32", "1"),
+                           ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"), ("LN_BLK", "4")]
+                          + ([("LN_MMRED", "1")] if mmred else []),
+                 "mid": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_HS_OUT32", "1")],
+                 "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")] + ([("WS_Z8", "1")] if odt == ttnn.bfloat8_b else [])}
     over = {k for k, _ in defines}   # a caller's define (attribution: LN_FIDELITY) replaces the role default
     cdefs = {r: [d for d in v if d[0] not in over] for r, v in cdefs.items()}
     if seed:   # the partial seeds fc3's dest (one fp32 copy), so fc3 runs four output tiles a pass and no SFPU add
@@ -948,8 +963,9 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
         kernels.append(ttnn.KernelDescriptor(
             kernel_source=src("hs_writer.cpp"), source_type=path, core_ranges=where, compile_time_args=wct,
             runtime_args=wr, common_runtime_args=[0], defines=tag, config=ttnn.WriterConfigDescriptor()))
-        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, bfp8_pack_precise=(r == "last" and odt == ttnn.bfloat8_b))
-        if r != "first":
+        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True,
+                                            bfp8_pack_precise=(r == "last" and odt == ttnn.bfloat8_b))
+        if r != "first" and not bf16_part:
             modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
             modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
             ccfg.unpack_to_dest_mode = modes
@@ -977,16 +993,17 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     kt, h, ct = xs[-1] // 32, int(w3.shape[0]) // 32, int(w3.shape[-1]) // 32
     silu_poly = SILU_POLY if silu_poly is None else silu_poly
     pack_silu = pack_silu and silu_poly in (1, 2)
-    from .tenstorrent import lever
-    wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed"), lever("ws_hsplit_mmred")
+    from .tenstorrent import lever, unpack_to_dest_fp32_ok
+    bf16_part = not unpack_to_dest_fp32_ok()
+    wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed") and not bf16_part, lever("ws_hsplit_mmred")
     odt = x.dtype if out_dtype is None else out_dtype
     out = x if odt == x.dtype else ttnn.allocate_tensor_on_device(
         x.shape, odt, x.layout, device, x.memory_config())
     key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, x.dtype, odt, silu_poly, float(ln[2]), pack_silu, wmc,
-           seed, tuple(defines), rings, mmred)
+           seed, tuple(defines), rings, mmred, bf16_part)
     if key not in _CACHE:
         _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
-                                defines, rings, mmred, out_dt=odt, out=out)
+                                defines, rings, mmred, out_dt=odt, out=out, bf16_part=bf16_part)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:

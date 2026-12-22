@@ -11223,13 +11223,15 @@ class Module:
         c = self._ckc
         if self._hifi2_site and c is not None:
             _cls_mask = DIT_LOFI_CLASSES
-            if (lever("dit_lofi") and lofi_allowed()) or (
-                _cls_mask is not None and type(self).__name__ in _cls_mask
-            ) or (
-                _cls_mask is None
-                and lever("dit_adaln_lofi")
-                and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
-            ):
+            if (
+                lever("dit_lofi")
+                or (_cls_mask is not None and type(self).__name__ in _cls_mask)
+                or (
+                    _cls_mask is None
+                    and lever("dit_adaln_lofi")
+                    and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
+                )
+            ) and lofi_allowed():
                 return _lofi_ckc(c)
             if lever("dit_hifi2") and hifi2_allowed():
                 return _hifi2_ckc(c)
@@ -18294,7 +18296,7 @@ class PairformerLayer(Module):
         # (8.38e-03 against upstream bf16's 2.31e-03 at the 64-token crop, 3.26e-03 with the
         # residual in fp32; perf/of3t_msafwd). Every op still receives a bf16 copy.
         self.z_fp32_residual = z_fp32_residual
-        # Precision/speed levers dropped for this block alone (e.g. Mol-1 BH tail bf16).
+        # Precision/speed levers dropped for this block alone (e.g. Mol-1 tail bf16).
         self.drop_levers: frozenset[str] = frozenset()
         # Triangle attention is the biggest softmax site in the stack, and the accurate-softmax
         # chain only reaches it on the fp32_softmax route. `None` keeps whatever the layer's

@@ -582,7 +582,8 @@ def _tail_pg(o, g, w, bias, zt_rows=0) -> bool:
     kt, nt = int(o.padded_shape[1]), int(w.shape[-1]) // TILE
     rows = int(o.padded_shape[0]) * int(o.padded_shape[2])
     return (bias is None and g.dtype == ttnn.bfloat16 and kt % 2 == 0 and nt % 2 == 0 and kt <= 2 * nt
-            and not TAIL_RNE & 3 and bool(TAIL_KB1) and arch_name() == "blackhole" and lever("triatt_tail_pg")
+            and not TAIL_RNE & 3 and bool(TAIL_KB1) and arch_name() in ("blackhole", "wormhole_b0")
+            and lever("triatt_tail_pg")
             and not (zt_rows and rows > TAIL_PG_ZT_MAX_ROWS))
 
 
@@ -714,7 +715,7 @@ def _tail_zt_rows(o, w, z, bias) -> int:
     or the call is not the square bf16 pair `[1?, B, S, N]` of o's `[B, H, S, 32]` with B == S. The values are
     the plain residual tail's: R moves only which rows a unit owns and where the copy goes."""
     arch_name, lever = _tt().arch_name, _tt().lever
-    if not (lever("triatt_tail_zt") and arch_name() == "blackhole" and TAIL_KB1 and bias is None
+    if not (lever("triatt_tail_zt") and arch_name() in ("blackhole", "wormhole_b0") and TAIL_KB1 and bias is None
             and _dram_tile_bf16(z)):
         return 0
     po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
