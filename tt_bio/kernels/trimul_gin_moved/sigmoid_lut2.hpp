@@ -147,35 +147,35 @@ __attribute__((always_inline)) inline void _gate_lut2z_tanh_rows_() {
     static_assert(ITERATIONS == 8);
     constexpr uint32_t GBASE = 2 * GAP * 32;
     // 6-instr/row (or 7 with T1_LUT2Z_PHALF == 2 NOP guard) using only LREG0-2,4-6,3,7,14.
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, GBASE);
 #if T1_LUT2Z_PHALF == 2
     TTI_SFPNOP;
 #endif
     TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
     TTI_SFPNOP;
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, 0);
     TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, p_sfpu::LREG7, 0);
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE + 2);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, GBASE + 2);
 #define _GATE_TANH_STEP_(D)                                                                       \
     TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);                            \
-    TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2 * ((D) - 1));                                    \
+    TTI_SFPSTORE(p_sfpu::LREG7, 0, SIG_LUT2_AMOD, 2 * ((D) - 1));                                 \
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);                                                             \
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2 * (D));                                           \
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, 2 * (D));                                        \
     TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, p_sfpu::LREG7, 0);                    \
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE + 2 * ((D) + 1))
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, GBASE + 2 * ((D) + 1))
 #if T1_LUT2Z_PHALF == 2
 #define _GATE_TANH_ROW_(D) TTI_SFPNOP; _GATE_TANH_STEP_(D)
 #elif T1_LUT2Z_PHALF == 3
 #define _GATE_TANH_ROW_(D)                                                                        \
     TTI_SFPNOP;                                                                                   \
     TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);                            \
-    TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 2 * ((D) - 1));                                    \
+    TTI_SFPSTORE(p_sfpu::LREG7, 0, SIG_LUT2_AMOD, 2 * ((D) - 1));                                 \
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);                                                             \
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 2 * (D));                                           \
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, 2 * (D));                                        \
     TTI_SFPNOP;                                                                                   \
     TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, p_sfpu::LREG7, 0);                    \
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, GBASE + 2 * ((D) + 1))
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, GBASE + 2 * ((D) + 1))
 #else
 #define _GATE_TANH_ROW_(D) _GATE_TANH_STEP_(D)
 #endif
@@ -191,15 +191,15 @@ __attribute__((always_inline)) inline void _gate_lut2z_tanh_rows_() {
     TTI_SFPNOP;
 #endif
     TTI_SFPMUL(p_sfpu::LREG3, 14, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
-    TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 12);
+    TTI_SFPSTORE(p_sfpu::LREG7, 0, SIG_LUT2_AMOD, 12);
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, 14);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SIG_LUT2_AMOD, 14);
 #if T1_LUT2Z_PHALF == 3
     TTI_SFPNOP;
 #endif
     TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, p_sfpu::LREG7, 0);
     TTI_SFPNOP;
-    TTI_SFPSTORE(p_sfpu::LREG7, 0, ADDR_MOD_7, 14);
+    TTI_SFPSTORE(p_sfpu::LREG7, 0, SIG_LUT2_AMOD, 14);
 }
 
 #if defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG) || defined(GATE_LUT2))

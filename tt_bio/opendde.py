@@ -14,6 +14,7 @@ adjacency, role-pair-type) are precomputed host-side; the gathers themselves,
 the split-MLP, the 49 role-pair pair projections, and the bias adds run on
 device.
 """
+from tt_bio.envflags import env_flag
 import os
 
 import torch
@@ -1297,7 +1298,7 @@ class OpenDDE:
         # z_trunk is single-member (freed right after expand_and_refine) and fold_many
         # parks z_base via place_by_reserve before the next member starts, so gate
         # dev_z_seam on the single-member footprint rather than multiplying by B.
-        _dz_cap = _T.concat_host_bytes() if ((_DEV_Z_FULL or os.environ.get("TT_BIO_DEV_Z_FULL", "0") == "1") and not _T.is_wormhole()) else (_T.concat_host_bytes() // 8)
+        _dz_cap = _T.concat_host_bytes() if ((_DEV_Z_FULL or env_flag("TT_BIO_DEV_Z_FULL", False)) and not _T.is_wormhole()) else (_T.concat_host_bytes() // 8)
         dev_z_ok = (dev_z_budget == 1) or (
             nt_est >= 128
             and nt_est * nt_est * int(self.config["c_z"]) * 2

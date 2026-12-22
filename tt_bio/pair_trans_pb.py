@@ -1,6 +1,7 @@
 """Fused Blackhole Pairformer Transition(z) + optional AttentionPairBias._pair_bias kernel."""
 
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 import math
 import struct
@@ -435,7 +436,7 @@ def pair_trans_pb(
     if ops.taping():
         STATS[2] += 1
         return None
-    if is_wormhole() and lofi and _os.environ.get("TT_BIO_WH_PTPB_LOFI") != "1":
+    if is_wormhole() and lofi and (not env_flag("TT_BIO_WH_PTPB_LOFI", False)):
         lofi = False
     if (z.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or z.layout != ttnn.TILE_LAYOUT
             or z.memory_config().buffer_type != ttnn.BufferType.DRAM

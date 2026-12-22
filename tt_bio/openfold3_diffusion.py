@@ -29,6 +29,7 @@ feeds the OF3 DiffusionTransformer (ported separately) -- the dims (c_s=384, c_z
 c_fourier_emb=256, relpos=139) match but the topology is OF3's.
 """
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 import os
 
@@ -203,7 +204,7 @@ class OF3DiffusionConditioning(Module):
             self._pair_split_cache = cache
         wg0, wg1, cg, ckc_sum = cache
         rstd = None
-        if _os.environ.get("TT_BIO_OF3_DC_PAIR_RSTD_FUSE", "0") == "1":
+        if env_flag("TT_BIO_OF3_DC_PAIR_RSTD_FUSE", False):
             from .of3_cond_fuse import dc_pair_rstd_267
             rstd = dc_pair_rstd_267(zij_trunk, relpos)
         if rstd is None:

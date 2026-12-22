@@ -7,6 +7,7 @@ and `k_start = min(k_lo, Kt - k_span)` is 100% mathematically exact for any spar
 ligand, or padded layouts) while eliminating ~8-13x wasted dense FLOPs and all surrounding permutes.
 """
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 from pathlib import Path
 
@@ -298,8 +299,8 @@ def sparse_bmm(w: ttnn.Tensor, x: ttnn.Tensor, starts: ttnn.Tensor, k_span: int,
     dev = w.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, M, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, memory_config)
     import os as _os
-    use_dn = (nb >= 2) and (DUAL_NOC or _os.environ.get("TT_BIO_SPARSE_BMM_DN") == "1")
-    kc = (4 if (k_span % 4 == 0 and _os.environ.get("TT_BIO_SPARSE_BMM_KC4", "1") == "1") else 2) if use_dn else 0
+    use_dn = (nb >= 2) and (DUAL_NOC or env_flag("TT_BIO_SPARSE_BMM_DN", False))
+    kc = (4 if (k_span % 4 == 0 and env_flag("TT_BIO_SPARSE_BMM_KC4", True)) else 2) if use_dn else 0
     fid = getattr(compute_kernel_config, "math_fidelity", ttnn.MathFidelity.HiFi4)
     key = (_dev_key(dev), B, W_B, Mt, Kt, Nt, nb, compact_w, int(starts.shape[-1]), fid, genq.compact(),
            w.memory_config().buffer_type, x.memory_config().buffer_type,

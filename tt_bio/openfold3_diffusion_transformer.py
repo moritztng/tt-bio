@@ -59,6 +59,7 @@ PCC-gated against the exact reference artifacts, isolating the device block prec
 from the atom-encoder/conditioning host math.
 """
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 
 import math
@@ -310,7 +311,7 @@ class _DiTBlock(Module):
                 _g1f = os.environ["TT_BIO_OF3_ADALN_G1_FAST"] == "1" if "TT_BIO_OF3_ADALN_G1_FAST" in os.environ else bool(ADALN_G1_FAST)
                 _fsig_env = os.environ["TT_BIO_OF3_ADALN_FSIG"] == "1" if "TT_BIO_OF3_ADALN_FSIG" in os.environ else bool(ADALN_FSIG)
                 _fsig = _fsig_env or (sig_cons and _T.lever("ef2_adaln_fsig"))
-                _alofi = (not self._wormhole) and (os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1")
+                _alofi = (not self._wormhole) and (env_flag("TT_BIO_OF3_ADALN_LOFI", False))
                 out = _ln_split.adaln(
                     a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
                     epsilon=1e-5, sig_w=sig_cons, memory_config=l1.get("memory_config"), fast=True,
@@ -356,10 +357,10 @@ class _DiTBlock(Module):
         lin_ckc = self._lin_ckc("attn")
         lin = lambda *a, **k: self._lin(*a, **l1, **k)  # noqa: E731
         bias = _cached(cache, (id(self), "pair_bias32"), lambda: self._fused_mask(z, mask_bias, tok_ones=bool(tok_ones)))
-        _qkvg_sig = (os.environ.get("TT_BIO_OF3_QKVG_SIG") == "1") or _T.lever("dit_qkvg_sig")
+        _qkvg_sig = (env_flag("TT_BIO_OF3_QKVG_SIG", False)) or _T.lever("dit_qkvg_sig")
         _adaln_qkvg = None
         if (not self._wormhole and tok_ones and hoist and len(hoist) > 3 and bool(hoist[3]) and _T.lever("dit_qkvg_104")
-                and os.environ.get("TT_BIO_DIT_ADALN_QKVG") == "1"):
+                and env_flag("TT_BIO_DIT_ADALN_QKVG", False)):
             if len(hoist) > 4:
                 _idx_base, _sb_base = hoist[4]
                 _rel = 2 * (self.idx - _idx_base) * C_A
@@ -369,7 +370,7 @@ class _DiTBlock(Module):
             _adaln_qkvg = dit_mcast.qkvg_adaln_10x12(
                 a, hoist[0], _z_off, _x_off, self.qkv_w, self.qkv_b, self.w_g, self._lin_ckc("qkv"),
                 sb_tensor=hoist[1], memory_config=out_mc, sig_gate=_qkvg_sig,
-                adaln_sig_poly=(os.environ.get("TT_BIO_DIT_ADALN_POLY") == "1"))
+                adaln_sig_poly=(env_flag("TT_BIO_DIT_ADALN_POLY", False)))
         if _adaln_qkvg is not None:
             qkvg = _adaln_qkvg
             qkv, g = qkvg
@@ -410,7 +411,7 @@ class _DiTBlock(Module):
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
         _use_10x12 = os.environ["TT_BIO_DIT_10X12"] == "1" if "TT_BIO_DIT_10X12" in os.environ else bool(DIT_10X12)
         _use_ingate = (not use_sgate and use_gres96 and _use_10x12
-                       and os.environ.get("TT_BIO_DIT_INGATE") == "1")
+                       and env_flag("TT_BIO_DIT_INGATE", False))
         if not use_sgate:
             if g is None:
                 g = lin(a_ln, self.w_g)
@@ -473,7 +474,7 @@ class _DiTBlock(Module):
             a = a2
 
         if (not self._wormhole and tok_ones and hoist and sig_cons and _T.lever("dit_fc12g_b2a_96")
-                and os.environ.get("TT_BIO_DIT_ADALN_FC12G") == "1"):
+                and env_flag("TT_BIO_DIT_ADALN_FC12G", False)):
             w2 = self._w_ab_fc12()
             if w2 is not None:
                 if len(hoist) > 4:
@@ -489,7 +490,7 @@ class _DiTBlock(Module):
                     exact_partials=not _T.lever("dit_fc12g_f32"),
                     mul_fpu=_T.lever("dit_fc12g_fpu"),
                     sig_gate=sig_cons, sig_bf16=sig_cons, two_prod=True,
-                    adaln_sig_poly=(os.environ.get("TT_BIO_DIT_ADALN_POLY") == "1"))
+                    adaln_sig_poly=(env_flag("TT_BIO_DIT_ADALN_POLY", False)))
                 if a2 is not None:
                     return a2
         a_t = self._fuse_adaln(a, s_hat, 1, hoist)
@@ -619,7 +620,7 @@ class _DiTBlock(Module):
         device refuses is latched here and the stack reruns it in DRAM (`_DIT_L1_REFUSED`)."""
         if not (self.fuse and _T.lever("dit_l1")) or _dit_l1_key(a) in _DIT_L1_REFUSED:
             return {}
-        if not self._wormhole and _T.lever("dit_qkvg_104") and os.environ.get("TT_BIO_OF3_ALLOW_L1_GT64", "1") != "1":
+        if not self._wormhole and _T.lever("dit_qkvg_104") and (not env_flag("TT_BIO_OF3_ALLOW_L1_GT64", True)):
             mt = (int(a.padded_shape[0]) * int(a.padded_shape[1])) // TILE
             if mt > 64 and mt % 16 == 0:
                 return {}
@@ -1099,7 +1100,7 @@ class OF3DiffusionTransformer(Module):
                  and _T.lever("dit_gres_96") and _T.lever("dit_fc12g_b2a_96"))
         if self._hoist_raw is None or blk0._act_dtype != ttnn.bfloat16 or not (wh_ok or bh_ok):
             return None
-        if not l1 and (blk0._wormhole or os.environ.get("TT_BIO_OF3_COND_L1_DECOUPLED", "1") != "1"):
+        if not l1 and (blk0._wormhole or (not env_flag("TT_BIO_OF3_COND_L1_DECOUPLED", True))):
             return None
         ps = [int(d) for d in s_d.padded_shape]
         mt = 1

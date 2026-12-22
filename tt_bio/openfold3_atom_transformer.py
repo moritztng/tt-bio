@@ -178,7 +178,7 @@ class OF3AtomTransformer(Module):
             return _T.k1_linear(x, w, bias, dtype=x.dtype, activation=activation,
                                 compute_kernel_config=ckc)
         import os as _os
-        cg = (None if (_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1"
+        cg = (None if (env_flag("TT_BIO_OF3_AUTO_CG", False)
                        and len(x.shape) == 3 and int(x.shape[1]) > 1024
                        and (int(x.shape[-1]) in (256, 512)
                             or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
@@ -587,12 +587,12 @@ class OF3AtomTransformer(Module):
                         t_terms = ada_s[b][2]
                         tso_m = _cached(cache, (id(self), "cg_masked", b),
                                         lambda cg=cg_raw[b]: ttnn.multiply(cg, atom_mask_col))
-                        _lin_ckc = self._lin_ckc() if _os.environ.get("TT_BIO_ATOM_LIN_HIFI2", "1") == "1" else self.compute_kernel_config
+                        _lin_ckc = self._lin_ckc() if env_flag("TT_BIO_ATOM_LIN_HIFI2", True) else self.compute_kernel_config
                         if (_os.environ["TT_BIO_ATOM_LIN_LOFI"] == "1" if "TT_BIO_ATOM_LIN_LOFI" in _os.environ else bool(ATOM_LIN_LOFI)):
                             _lin_ckc = ttnn.WormholeComputeKernelConfig(
                                 math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
                                 fp32_dest_acc_en=True, packer_l1_acc=True)
-                        _post_mc = out_mc if _os.environ.get("TT_BIO_ATOM_POST_L1", "1") == "1" else ttnn.DRAM_MEMORY_CONFIG
+                        _post_mc = out_mc if env_flag("TT_BIO_ATOM_POST_L1", True) else ttnn.DRAM_MEMORY_CONFIG
                         qkv, g_out = _adf.adaln_qkvg(
                             x, q_terms[0], q_terms[1], wf["w_qkvg"], wf["qb_rep"],
                             S, nb, 128, L, out_mc, _lin_ckc,

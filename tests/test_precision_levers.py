@@ -122,8 +122,9 @@ def test_dit_lowp_formats_follow_the_dit_dtype_and_the_levers():
     assert T.dit_lowp(ttnn.float32, ckc) is None
 
 
-def test_dit_hifi2_drops_the_fp32_dits_bf16_linears_to_hifi2_and_keeps_fp32_accumulation():
+def test_dit_hifi2_drops_the_fp32_dits_bf16_linears_to_hifi2_and_keeps_fp32_accumulation(monkeypatch):
     ttnn = T.ttnn
+    monkeypatch.setattr(T, "hifi2_allowed", lambda: True)
     ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                            fp32_dest_acc_en=True, packer_l1_acc=True)
     with T.levers("dit_mm16+dit_hifi2"):
