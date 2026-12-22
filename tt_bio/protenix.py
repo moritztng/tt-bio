@@ -4817,7 +4817,7 @@ class Protenix:
                     pre_trunk_host=pre_th,
                 )
                 # Materialize per-block DiT biases per member so dit_z leaves DRAM before the next trunk.
-                if self.diffusion.device_dit and cond.get("dit_z") is not None and "dit_block_biases" not in cond:
+                if getattr(self.diffusion, "device_dit", False) and cond.get("dit_z") is not None and "dit_block_biases" not in cond:
                     cond["dit_block_biases"] = self.diffusion._dit_block_biases(
                         cond["dit_z"], cond.get("structural_pair_attn_bias"))
                     dz = cond.pop("dit_z", None)
