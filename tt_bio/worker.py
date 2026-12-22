@@ -643,12 +643,23 @@ def _write_upstream_layout(path, cfg, feats, chains, coords, confs) -> None:
     side = sidecar(path)
     job = side["job"] if side else path.stem
     a2t = feats["atom_to_token_idx"].long().cpu()
-    stack = lambda k: torch.stack([c[k].float().cpu() for c in confs])  # noqa: E731
-    xyz = torch.stack([torch.as_tensor(c).float().cpu().reshape(-1, 3) for c in coords])
+    _stk = lambda xs: xs[0].unsqueeze(0) if len(xs) == 1 else torch.stack(xs)  # noqa: E731
+    stack = lambda k: _stk([c[k].float().cpu() for c in confs])  # noqa: E731
+    xyz = _stk([torch.as_tensor(c).float().cpu().reshape(-1, 3) for c in coords])
+    pre = {}
+    if all(k in c for c in confs for k in ("_pae_prob", "plddt_atom", "pae", "pde")):
+        pre = dict(pae_prob=_stk([c.pop("_pae_prob").float().cpu() for c in confs]),
+                   atom_plddt=_stk([c["plddt_atom"].float().cpu() for c in confs]),
+                   token_pair_pae=_stk([c["pae"].float().cpu() for c in confs]),
+                   token_pair_pde=_stk([c["pde"].float().cpu() for c in confs]))
+        pae_l = pld_l = pde_l = None
+    else:
+        pae_l, pld_l, pde_l = stack("pae_logits"), stack("plddt_logits"), stack("pde_logits")
     summaries, fulls = po.summarize(
-        stack("pae_logits"), stack("plddt_logits"), stack("pde_logits"), confs[0]["contact_probs"].float().cpu(),
+        pae_l, pld_l, pde_l, confs[0]["contact_probs"].float().cpu(),
         feats["asym_id"].long().cpu(), po.token_frames(feats), xyz, a2t,
-        (feats["mol_type"].cpu() != MOL_TYPE_IDS["ligand"])[a2t].long(), int(cfg.get("recycling_steps") or 0))
+        (feats["mol_type"].cpu() != MOL_TYPE_IDS["ligand"])[a2t].long(), int(cfg.get("recycling_steps") or 0),
+        **pre)
 
     entities, bonds = entity_groups(path), _read_bio_bonds(path, chains)
 
@@ -2520,7 +2531,10 @@ class _WorkerState:
         if fam == "openfold3":
             return self._predict_openfold3_many(paths, cfg)
         if fam == "protenix":
-            prepared = [self._protenix_inputs(p, cfg) for p in paths]
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(2, len(paths))) as pool:
+                prepared = list(pool.map(lambda p: self._protenix_inputs(p, cfg), paths))
             return self._fold_protenix_family_batch(
                 [(p, cfg, pr) for p, pr in zip(paths, prepared)], cfg)
         if fam == "opendde":
@@ -2557,8 +2571,7 @@ class _WorkerState:
                 seed=seeds, progress_fn=report_progress,
                 return_confidence=True, n_cycles=cfg.get("recycling_steps"),
                 trace=_protenix_trace(cfg) and _protenix_region_reserved(),
-                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS,
-                confidence_later=True)
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS)
         conf_lists = _conf_batch_list(confs, len(paths))
         return [self._protenix_emit(p, c, pr[0], pr[1], pr[2], coords[b], conf_lists[b])
                 for b, (p, c, pr) in enumerate(zip(paths, cfgs, prepared))]

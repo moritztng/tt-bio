@@ -52,10 +52,11 @@ void kernel_main() {
         for (uint32_t q = 0; q < QR; ++q) {
             noc_async_write(slot + q * tile_bytes, d.get_noc_addr(((Jt * 32 + q) * S1t + It) * Ct + ct), tile_bytes);
         }
-        noc_async_write_barrier();
         if (i + 2 < num) {
+            noc_async_writes_flushed();
             cb_reserve_back(cb_free, 1);
             cb_push_back(cb_free, 1);
         }
     }
+    noc_async_write_barrier();
 }

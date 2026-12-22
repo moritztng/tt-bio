@@ -1949,12 +1949,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
         _free_l1 = int(ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
         pk_limit = min(int(0.91 * TT._l1_bank_bytes()) if all_dram else int(0.85 * TT._l1_bank_bytes()), _free_l1)
-        if T2PK_MB is not None:
-            mbs = (T2PK_MB,)
-        elif (wh_h3_m4 or (_lever("t2_pk_mb4") and bh_t2_ok)) and block[0] < 4:
-            mbs = (4, block[0]) if block[0] >= 2 else (4,)
-        else:
-            mbs = (block[0],) if block[0] >= 2 else ()
+        mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4)
         ins = _t2pk_ins(bh_t2_ok, pk_retile)
         picked = None
         for mb in mbs:
@@ -2129,6 +2124,20 @@ T2PK_WHY = {}
 T2PK_IN = 2
 # Bench knobs: force T2PK's Mb (None = largest fitting of (block[0], 1)) or T2's matmul subblock width SBW (None = block[4]).
 T2PK_MB = None
+
+
+def _t2pk_mbs(block, bh_t2_ok: bool, wh_h3_m4: bool = False) -> tuple[int, ...]:
+    if T2PK_MB is not None:
+        return (T2PK_MB,)
+    if block is None:
+        return ()
+    if (wh_h3_m4 or (_lever("t2_pk_mb4") and bh_t2_ok)) and block[0] < 4:
+        return (4, block[0], 2) if block[0] > 2 else (4, 2)
+    if block[0] > 2:
+        return (block[0], 2)
+    return (block[0],) if block[0] >= 2 else ()
+
+
 T2PK_TAIL_SPLIT = None  # None = auto (split remainder units when unsplit balance < 0.85); int = force (1, 2, 4, 8)
 T2_SBW = None
 
@@ -2172,12 +2181,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     if block is None:
         return False
     bh_t2_ok = _t2_bh_retile_ok(retile)
-    if T2PK_MB is not None:
-        mbs = (T2PK_MB,)
-    elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
-        mbs = (4, block[0]) if block[0] >= 2 else (4,)
-    else:
-        mbs = (block[0],) if block[0] >= 2 else ()
+    mbs = _t2pk_mbs(block, bh_t2_ok)
     ins = _t2pk_ins(bh_t2_ok, retile)
     psig = _t2_psig(False, False, False, 0)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
@@ -2268,12 +2272,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         block = _t2_block(kt, nt)
         bh_t2_ok = _t2_bh_retile_ok(retile)
         wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=xcm)
-        if T2PK_MB is not None:
-            mbs = (T2PK_MB,)
-        elif (wh_h3_m4 or (_lever("t2_pk_mb4") and bh_t2_ok)) and block is not None and block[0] < 4:
-            mbs = (4, block[0]) if block[0] >= 2 else (4,)
-        else:
-            mbs = (block[0],) if (block is not None and block[0] >= 2) else ()
+        mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4)
         if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs):
             why = "balance"
     if why is None:
@@ -3276,7 +3275,9 @@ def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None, fold_bias=False):
     if mask is not None and not t1_mask_ok(mask, x):
         return "mask"
     l1_lim = _tt_mod()._l1_bank_bytes()
-    tight = bool(w8 and _lever("trimul_t1_c448g2") and _t1_tight_here(key))
+    # Scope the 1.0x L1 tight-plan allowance to Wormhole (53bb3bb6fd); on Blackhole Mol-1,
+    # keeping the 0.85x gate preserves the S11-graded c_z=448 S>512 path (9W8A 2/4 vs 0/4).
+    tight = bool(w8 and _tt_mod().is_wormhole() and _lever("trimul_t1_c448g2") and _t1_tight_here(key))
     if t1_cb_bytes(*key, mask is not None, nb=GIN_MOVE_NB, w8=w8) > (1.0 if tight else 0.85) * l1_lim:
         return "l1"
     return None

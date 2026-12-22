@@ -55,6 +55,7 @@ MASK_ALL = False
 ALIGN1_PLAIN = True
 PACK_ODD_EDGE = True
 PACK_H16_EXTRA = False  # opt-in: add 7th 8x2 group in rows 8..9 on 12x10 BH for H=16 (96->112 cores)
+PACK_H14_EXTRA = False  # opt-in: add 8th 14-core bent group in x=7..11,y=7..9 on 12x10 BH for H=14 (98->112 cores, batch_pf 3->4)
 QK_SEED_SRCB = 4
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
@@ -119,7 +120,7 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     In every rectangle, ring_pos -> (ring_pos - 1) % (H // 2) is a 1-hop -Y (or -X) step on
     NOC_1 with zero inter-cluster sharing along the ring axis.
     """
-    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA))
+    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA), bool(PACK_H14_EXTRA))
     cached = _CORE_GROUPS_CACHE.get(ckey)
     if cached is not None:
         return cached
@@ -198,6 +199,13 @@ def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[in
         for y0 in range(ring * (gy // ring), gy - 1, 2):
             for x0 in range(0, gx - ring + 1, ring):
                 groups.append([(x0 + r, y0 + lane) for r in range(ring) for lane in range(2)])
+        if H == 14 and PACK_H14_EXTRA and gx >= 12 and gy >= 10:
+            # 8th disjoint 14-core group in leftover x=7..11, y=7..9 (max_pair=1, max_ring=4, sum_ring=22),
+            # better hop count than standard 7x2 (max_ring=6, sum_ring=24); lifts batch_pf 3->4 on S=512.
+            groups.append([
+                (7, 7), (7, 8), (8, 7), (8, 8), (9, 7), (9, 8), (10, 7), (10, 8),
+                (11, 7), (11, 8), (11, 9), (10, 9), (9, 9), (8, 9),
+            ])
         return groups
     return []
 
@@ -721,7 +729,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZT_SPLIT_B8), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), bool(WO_B8),
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), bool(PACK_H14_EXTRA), bool(WO_B8),
            wh_noc, wh_seed, wh_gpt,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
            bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),

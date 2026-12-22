@@ -293,6 +293,30 @@ def b8_cols(g, nw, H, gate=False):
         return [(0, nb, 4 * H + 1)] if nb % 4 == 0 else None
     if g == 2 and (2 * H) % 4 == 0 and (nb - 2 * H) % 4 == 0 and nw == 2 * H + 1:
         return [(0, 2 * H, 2 * H), (2 * H, nb - 2 * H, 4 * H + 1)]
+    if g >= 3 and nb % 4 == 0:
+        # Partition the nb bfp8 tiles across g groups in multiples of 4 (<= nw tiles/group).
+        n_blocks = nb // 4
+        q_rem = n_blocks
+        out = []
+        n0 = 0
+        for gi in range(g):
+            left = g - gi
+            # Leave at least 1 tile for the bf16 bias/rest on the last group if it fits within nw.
+            max_b = (nw - 1) // 4 if (gi == g - 1 and nw > 1) else nw // 4
+            if gi == g - 1:
+                b = q_rem
+                if b <= 0 or b * 4 > nw or (4 * H + 1 - n0) > nw:
+                    return None
+                out.append((n0, b * 4, 4 * H + 1))
+            else:
+                b = min(max_b, max(0, (q_rem + left - 1) // left))
+                if b <= 0 or b * 4 > nw or b > q_rem:
+                    return None
+                out.append((n0, b * 4, n0 + b * 4))
+                n0 += b * 4
+                q_rem -= b
+        if out and out[-1][0] + out[-1][1] == nb and all(n0_ + nw >= e_ for n0_, _, e_ in out):
+            return out
     return None
 
 
@@ -428,6 +452,28 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     # bfp8 q, k, v: each group's bfp8 run must start its row and end on a DST block (b8_cols)
     gate = tt.lever("triatt_ln_b8g")   # the gate too: gated_out_proj reads a bfp8 g
     cols = b8_cols(plan[0], plan[1], H, gate) if tt.lever("triatt_ln_b8") else None
+    if cols is None and tt.lever("triatt_ln_b8") and plan[0] >= 3 and (4 if gate else 3) * H % 4 == 0:
+        # e.g. c_z=448 (H=14, nw=57): g=3 plans nwg=19 (48 < 56); bump to nwg=20 if it fits L1.
+        for nwg_try in (plan[1] + 1, plan[1] + 2):
+            c_try = b8_cols(plan[0], nwg_try, H, gate)
+            if c_try:
+                c2_t, c4_t = _cb_tiles(c_try, nwg_try)
+                extra_t = (c2_t - OUT_ROWS * nwg_try) * MG.tile_bytes(ttnn.bfloat8_b) + c4_t * MG.tile_bytes(ttnn.bfloat16)
+                if _cb_bytes(K // TILE, nwg_try, plan[2], _share(plan[0], transposed, H), x_dt=x.dtype, w_dt=w.dtype) + extra_t <= lcf:
+                    plan = (plan[0], nwg_try, plan[2])
+                    cols = c_try
+                    break
+    if cols is None and tt.lever("triatt_ln_b8") and gate and plan[0] == 3 and H % 4 == 0:
+        nwg4 = H + 1
+        nb4 = (2 if transposed else 0)
+        if nb4:
+            nb4 = 2 if _cb_bytes(K // TILE, nwg4, 2, _share(4, transposed, H), x_dt=x.dtype, w_dt=w.dtype) <= lcf else 1
+        c4_cols = b8_cols(4, nwg4, H, gate)
+        c2_, c4_ = _cb_tiles(c4_cols, nwg4)
+        extra_ = (c2_ - OUT_ROWS * nwg4) * MG.tile_bytes(ttnn.bfloat8_b) + c4_ * MG.tile_bytes(ttnn.bfloat16)
+        if _cb_bytes(K // TILE, nwg4, nb4, _share(4, transposed, H), x_dt=x.dtype, w_dt=w.dtype) + extra_ <= lcf:
+            plan = (4, nwg4, nb4)
+            cols = c4_cols
     if cols and plan[0] > 1:
         # c_2 and c_4 against the bf16 c_2 that _plan priced
         c2, c4 = _cb_tiles(cols, plan[1])
