@@ -135,3 +135,27 @@ def test_bh_owner_map_work_steal_and_runtime_args(st: int) -> None:
         active_len = 5 + 4 * row[4]
         assert active_len <= target_len
         assert all(v == 0 for v in row[active_len:])
+
+
+def test_bres_t2_fuse_precision_defaults_and_kernel_invariants() -> None:
+    py_src = (ROOT / "tt_bio" / "bres_t2_fuse.py").read_text()
+    cpp_src = (ROOT / "tt_bio" / "kernels" / "bres_t2_fuse" / "compute.cpp").read_text()
+
+    # Defaults match trimul_tail_res precision fixes (HiFi4 LN/epilogue, precise bfp8 pack, fp32 SFPU add).
+    assert 'os.environ.get("BRES_T2_FID", "hifi4")' in py_src
+    assert 'os.environ.get("BRES_T2_P1_FID", "hifi2")' in py_src
+    assert 'os.environ.get("BRES_T2_P2_FID", "hifi4")' in py_src
+    assert 'os.environ.get("BRES_T2_Z8_FP32", "1")' in py_src
+    assert 'os.environ.get("BRES_T2_BFP8_PRECISE", "1")' in py_src
+    assert "bfp8_pack_precise=bfp8_precise" in py_src
+    assert "defines=compute_defines" in py_src
+
+    assert "MathFidelity::LoFi" not in cpp_src
+    assert "mm_fid.hpp" in cpp_src
+    assert "p1_block_math<P1_FID, TB>" in cpp_src
+    assert "mm_fid::block<P2_FID>" in cpp_src
+    assert "add_binary_tile_init()" in cpp_src
+    assert "sigmoid_tile_init();" in cpp_src
+    assert "sigmoid_lut2_init();" in cpp_src
+    assert "BRES_T2_Z8_FP32" in cpp_src
+

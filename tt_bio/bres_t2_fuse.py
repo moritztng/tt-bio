@@ -577,16 +577,24 @@ def fused_bres_t2(
     scaler, eps_t = consts
 
     sbw = 4 if (nt_z % 4 == 0) else (2 if (nt_z % 2 == 0) else 1)
-    fid_name = os.environ.get("BRES_T2_FID", "hifi2").lower()
     fid_map = {
         "lofi": ttnn.MathFidelity.LoFi,
         "hifi2": ttnn.MathFidelity.HiFi2,
         "hifi3": ttnn.MathFidelity.HiFi3,
         "hifi4": ttnn.MathFidelity.HiFi4,
     }
-    math_fid = fid_map.get(fid_name, ttnn.MathFidelity.HiFi2)
+    fid_name = os.environ.get("BRES_T2_FID", "hifi4").lower()
+    p1_fid_name = os.environ.get("BRES_T2_P1_FID", "hifi2").lower()
+    p2_fid_name = os.environ.get("BRES_T2_P2_FID", "hifi4").lower()
+    math_fid = fid_map.get(fid_name, ttnn.MathFidelity.HiFi4)
+    p1_fid = fid_map.get(p1_fid_name, ttnn.MathFidelity.HiFi2)
+    p2_fid = fid_map.get(p2_fid_name, ttnn.MathFidelity.HiFi4)
     bfp8_precise = os.environ.get("BRES_T2_BFP8_PRECISE", "1") != "0"
-    key = (dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b), gx, gy, sbw, persist_w, fid_name, bfp8_precise)
+    z8_fp32 = os.environ.get("BRES_T2_Z8_FP32", "1") != "0"
+    key = (
+        dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b),
+        gx, gy, sbw, persist_w, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
+    )
     entry = _CACHE.get(key)
     if entry is None:
         kdir = _kernel_dir()
@@ -732,6 +740,11 @@ def fused_bres_t2(
             common_runtime_args=[0] * (3 + ncores),
             config=ttnn.WriterConfigDescriptor(),
         )
+        compute_defines = [
+            ("BRES_T2_P1_FID", str(p1_fid.value)),
+            ("BRES_T2_P2_FID", str(p2_fid.value)),
+            ("BRES_T2_Z8_FP32", "1" if z8_fp32 else "0"),
+        ]
         k_compute = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "compute.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -739,6 +752,7 @@ def fused_bres_t2(
             compile_time_args=compute_ct,
             runtime_args=rt_desc,
             common_runtime_args=[],
+            defines=compute_defines,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=math_fid,
                 fp32_dest_acc_en=True,

@@ -38,7 +38,52 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "../trimul_gin_moved/sigmoid_lut2.hpp"
+#include "../common/mm_fid.hpp"
 #include "common.hpp"
+
+#ifdef BRES_T2_P1_FID
+constexpr auto P1_FID = static_cast<MathFidelity>(BRES_T2_P1_FID);
+#elif defined(TRISC_MATH)
+constexpr auto P1_FID = static_cast<MathFidelity>(MATH_FIDELITY);
+#else
+constexpr auto P1_FID = MathFidelity::HiFi4;
+#endif
+
+#ifdef BRES_T2_P2_FID
+constexpr auto P2_FID = static_cast<MathFidelity>(BRES_T2_P2_FID);
+#elif defined(TRISC_MATH)
+constexpr auto P2_FID = static_cast<MathFidelity>(MATH_FIDELITY);
+#else
+constexpr auto P2_FID = MathFidelity::HiFi4;
+#endif
+
+#ifndef BRES_T2_Z8_FP32
+#define BRES_T2_Z8_FP32 1
+#endif
+
+template <MathFidelity FID, bool TB>
+ALWI void p1_block_math(uint32_t in0, uint32_t in1, uint32_t idst, uint32_t ct, uint32_t rt) {
+#ifdef TRISC_MATH
+#ifdef ARCH_BLACKHOLE
+    volatile uint32_t en = *(throttle_ptr) % 2;
+    if (en) {
+        if (throttled_mop_status != 1) {
+            llk_math_matmul_init<FID, MM_THROTTLE_MAX>(in0, in1, TB, ct, rt);
+            throttled_mop_status = 1;
+        }
+        llk_math_matmul<FID, MM_THROTTLE_MAX>(idst, ct, rt);
+    } else {
+        if (throttled_mop_status != 0) {
+            llk_math_matmul_init<FID, MM_THROTTLE>(in0, in1, TB, ct, rt);
+            throttled_mop_status = 0;
+        }
+        llk_math_matmul<FID, MM_THROTTLE>(idst, ct, rt);
+    }
+#else
+    llk_math_matmul<FID, MM_THROTTLE>(idst, ct, rt);
+#endif
+#endif
+}
 
 namespace {
 
@@ -151,7 +196,8 @@ void kernel_main() {
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
     constexpr uint32_t RT = 4;
-    constexpr uint32_t G = 4;
+    constexpr uint32_t G = BRES_T2_Z8_FP32 ? 2 : 4;
+    static_assert(BLK % G == 0, "epilogue block must divide by G");
 
     uint32_t pool_base = 0;
     UNPACK((pool_base = get_local_cb_interface(CB_POOL).fifo_rd_ptr << 4));
@@ -188,6 +234,10 @@ void kernel_main() {
             rebind_p(CB_P1_OUT, PL::p1_out_off, PL::p1_out_sz, BFP8_TILE_BYTES);
 
             mm_block_init(CB_P1_A, CB_P1_B, CB_P1_OUT, TB, OG, 1, ST);
+            MATH((llk_math_matmul_init<P1_FID, MM_THROTTLE>(CB_P1_A, CB_P1_B, TB, OG, 1)));
+#ifdef ARCH_BLACKHOLE
+            MATH((throttled_mop_status = 0));
+#endif
             for (uint32_t db = 0; db < cur_b; ++db) {
                 for (uint32_t ci = 0; ci < count_ch; ++ci) {
                     cb_wait_front(CB_P1_B, SP_TILES);
@@ -209,6 +259,10 @@ void kernel_main() {
                             cb_pop_front(CB_P1_A_RAW, ST);
                             cb_push_back(CB_P1_A, ST);
                             mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG, 1, ST);
+                            MATH((llk_math_matmul_init<P1_FID, MM_THROTTLE>(CB_P1_A, CB_P1_B, TB, OG, 1)));
+#ifdef ARCH_BLACKHOLE
+                            MATH((throttled_mop_status = 0));
+#endif
                             pack_reconfig_data_format(CB_P1_OUT);
                         }
                         cb_wait_front(CB_P1_A, ST);
@@ -216,7 +270,9 @@ void kernel_main() {
                         for (uint32_t n0 = 0; n0 < ST; n0 += OG) {
                             tile_regs_acquire();
                             for (uint32_t k = 0; k < ST; ++k) {
-                                matmul_block(CB_P1_A, CB_P1_B, k, k * ST + n0, 0, TB, OG, 1, ST);
+                                state_configure(CB_P1_B, CB_P1_A, __builtin_LINE());
+                                UNPACK((llk_unpack_AB_matmul(CB_P1_A, CB_P1_B, k, k * ST + n0, OG, 1, ST)));
+                                MATH((p1_block_math<P1_FID, TB>(CB_P1_A, CB_P1_B, 0, OG, 1)));
                             }
                             tile_regs_commit();
                             tile_regs_wait();
@@ -467,14 +523,18 @@ void kernel_main() {
             pack_reconfig_data_format(CB_P);
             if (bi == 0) {
                 mm_block_init(CB_LN, CB_W, CB_P, false, SBW, 1, KT_C);
+                MATH((llk_math_matmul_init<P2_FID, MM_THROTTLE>(CB_LN, CB_W, 0, SBW, 1)));
+#ifdef ARCH_BLACKHOLE
+                MATH((throttled_mop_status = 0));
+#endif
             } else {
-                mm_block_init_short(CB_LN, CB_W, false, SBW, 1, KT_C);
+                mm_fid::block_init_short<P2_FID>(CB_LN, CB_W, SBW, 1, KT_C);
             }
             for (uint32_t mi = 0; mi < MB; ++mi) {
                 for (uint32_t n0 = 0; n0 < NT_Z; n0 += SBW) {
                     tile_regs_acquire();
                     for (uint32_t k = 0; k < KT_C; ++k) {
-                        matmul_block(CB_LN, CB_W, mi * KT_C + k, k * NT_Z + n0, 0, false, SBW, 1, KT_C);
+                        mm_fid::block<P2_FID>(CB_LN, CB_W, mi * KT_C + k, k * NT_Z + n0, 0, SBW, 1, KT_C);
                     }
                     tile_regs_commit();
                     tile_regs_wait();
@@ -488,14 +548,22 @@ void kernel_main() {
             // out = z + p * sigmoid(g) -> CB_OUT (bfp8).
             // Use SFPLUTFP32 6-entry TABLE1 piecewise-linear sigmoid (~172 SFPU cycles/tile)
             // instead of llk_math_eltwise_unary_sfpu_sigmoid<false, false> (3.85 ms on 128x128).
+            // Under BRES_T2_Z8_FP32=1 (default, matching trimul_tail_res 6cda89d95a), add z in fp32
+            // SFPU (add_binary_tile, G=2) to eliminate the FPU DEST_TO_SRCA outward residual bias.
             cb_wait_front(CB_P, BLK);
             cb_wait_front(CB_G, BLK);
             cb_wait_front(CB_Z, BLK);
             cb_reserve_back(CB_OUT, BLK);
             pack_reconfig_data_format(CB_OUT);
+#if !BRES_T2_Z8_FP32
             sigmoid_lut2_init();
+#endif
             for (uint32_t t0 = 0; t0 < BLK; t0 += G) {
                 tile_regs_acquire();
+#if BRES_T2_Z8_FP32
+                sigmoid_tile_init();  // add_binary_tile_init() below reprograms SFPU
+                sigmoid_lut2_init();
+#endif
                 reconfig_data_format_srca(CB_G);
                 copy_tile_to_dst_init_short(CB_G);
                 for (uint32_t i = 0; i < G; ++i) copy_tile(CB_G, t0 + i, i);
@@ -507,11 +575,19 @@ void kernel_main() {
                 for (uint32_t i = 0; i < G; ++i) {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_P, t0 + i, i);
                 }
+#if BRES_T2_Z8_FP32
+                reconfig_data_format_srca(CB_Z);
+                copy_tile_to_dst_init_short(CB_Z);
+                for (uint32_t i = 0; i < G; ++i) copy_tile(CB_Z, t0 + i, G + i);
+                add_binary_tile_init();
+                for (uint32_t i = 0; i < G; ++i) add_binary_tile(i, G + i, i);
+#else
                 reconfig_data_format_srcb(CB_Z);
                 binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_Z);
                 for (uint32_t i = 0; i < G; ++i) {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_Z, t0 + i, i);
                 }
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t i = 0; i < G; ++i) pack_tile(i, CB_OUT);
