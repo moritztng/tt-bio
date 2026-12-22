@@ -1519,11 +1519,19 @@ def test_a_pass_is_reused_on_a_commit_that_changed_nothing_the_leg_read(tmp_path
     h = commit({"perf/note.txt": "2", ".github/pins.txt": "2"}, "h: both change")
     i = commit({"k/x.cpp": "3"}, "i: a kernel")
     assert gf.content_hash(g, repo, **gf.SCOPES[0]) == gf.content_hash(h, repo, **gf.SCOPES[0])
-    assert gf.content_hash(g, repo, **gf.SCOPES[1]) != gf.content_hash(h, repo, **gf.SCOPES[1])
+    assert gf.content_hash(g, repo, **gf.SCOPES[2]) != gf.content_hash(h, repo, **gf.SCOPES[2])
     now, olds = gf.scopes_at(h, {g, i, "0" * 40}, repo)
     assert now == gf.content_hash(h, repo, **gf.SCOPES[0])
-    assert gf.content_hash(g, repo, **gf.SCOPES[1]) in olds and gf.content_hash(h, repo, **gf.SCOPES[1]) in olds
-    assert gf.content_hash(i, repo, **gf.SCOPES[1]) not in olds    # a kernel change keys every leg anew
+    assert gf.content_hash(g, repo, **gf.SCOPES[2]) in olds and gf.content_hash(h, repo, **gf.SCOPES[2]) in olds
+    assert gf.content_hash(i, repo, **gf.SCOPES[2]) not in olds    # a kernel change keys every leg anew
+
+    # Website HTML and perf shell harnesses are read by no gate leg either: SCOPES[0] holds across
+    # them, while SCOPES[1] still keyed them and a C++ kernel change still invalidates SCOPES[0].
+    j = commit({"site/index.html": "v1", "perf/bxf/run.sh": "echo 1"}, "j: site and perf harness")
+    k = commit({"site/index.html": "v2", "perf/bxf/run.sh": "echo 2"}, "k: both change")
+    assert gf.content_hash(j, repo, **gf.SCOPES[0]) == gf.content_hash(k, repo, **gf.SCOPES[0])
+    assert gf.content_hash(j, repo, **gf.SCOPES[1]) != gf.content_hash(k, repo, **gf.SCOPES[1])
+    assert gf.content_hash(i, repo, **gf.SCOPES[0]) != gf.content_hash(h, repo, **gf.SCOPES[0])
 
     led = gf.Ledger(tmp_path / "led")
     row = {"leg": "parity:m", "verdict": "PASS", "sha": a, "ended": "1", "worker": "h:0", "log": "l",
@@ -2118,3 +2126,19 @@ def test_a_timed_fail_runs_once_more_before_it_is_recorded(tmp_path, monkeypatch
     assert ran == ["g107", "g112"]
     assert [(r["verdict"], r["worker"]) for r in res if r["leg"] == "perf"] == [(second, "g112:1")]
     assert "perf wh read FAIL on g107:1 at load 0.17 per core" in capsys.readouterr().out
+
+
+def test_host_env_expands_card_placeholder_in_command_and_probe():
+    host = gf.Host("g33", {"ssh": "g33", "arch": "bh", "card_type": "p150a", "root": "/r",
+                           "lock": "/r/lock_{card}.lock",
+                           "env": {"TT_METAL_CACHE": "/r/mc-c{CARD}"}}, "a" * 40)
+    leg = gf.Leg("parity:m", ["PY", "scripts/full_parity_gate.py", "--leg", "m"], "parity")
+    cmd = host.command(leg, 7, "/r/out")
+    assert "TT_METAL_CACHE=/r/mc-c7" in cmd
+    assert 'mkdir -p "$TT_METAL_CACHE"' in cmd
+    seen = []
+    host.ssh = lambda c, **kw: (seen.append(c), subprocess.CompletedProcess([], 0, "CARD_PROBE_START\nCARD_HEALTHY\n", ""))[1]
+    assert host.probe_card(7) is None
+    assert "TT_METAL_CACHE=/r/mc-c7" in seen[0]
+    assert "mkdir -p /r/mc-c7" in seen[0]
+

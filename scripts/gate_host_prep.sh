@@ -25,9 +25,20 @@ D=$ROOT/dist-$S
 [ -f "$D/done" ] || { rm -rf "$D"; "$UV" build -q --wheel -o "$D"; touch "$D/done"; }
 WHL=$(ls "$D"/tt_bio-*.whl)
 
+link_sfpi() {
+    local v=$1
+    [ -n "${GATE_SFPI_DIR:-}" ] && [ -d "$GATE_SFPI_DIR" ] || return 0
+    for sp in "$v"/lib/python*/site-packages/ttnn/runtime; do
+        [ -d "$sp" ] && ln -sfn "$GATE_SFPI_DIR" "$sp/sfpi"
+    done
+}
+
 venv() {  # venv <dir> <python> [package installed after the wheel]
     local v=$1 py=$2
-    [ -f "$v/done" ] && return
+    if [ -f "$v/done" ]; then
+        link_sfpi "$v"
+        return
+    fi
     rm -rf "$v"
     "$UV" venv -q --seed -p "$py" "$v"   # --seed: pip, as in a user's venv (packaging_smoke uses it)
     local pins=$ROOT/pins-$S/$(basename "$v").txt
@@ -43,6 +54,7 @@ venv() {  # venv <dir> <python> [package installed after the wheel]
         # Editable, as BindCraft 2's own install.sh does: its settings/ sit beside the package.
         [ -z "${3:-}" ] || "$UV" pip install -q -p "$v/bin/python" -e "$3"
     fi
+    link_sfpi "$v"
     touch "$v/done"
 }
 venv "$ROOT/venv-$S" "${GATE_PYTHON:-python3}"

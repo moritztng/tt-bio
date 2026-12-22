@@ -783,10 +783,14 @@ RUNNER_FILES_0 = tuple(f for f in RUNNER_FILES if f not in ("scripts/flock_first
 PY_DATA = (".json", ".jsonl", ".yaml", ".yml", ".csv", ".tsv", ".txt")
 #: GitHub Actions configuration. No gate leg runs it, so it leaves the reuse scope entirely.
 CI_ONLY = (".github/",)
+#: Website assets and ad-hoc perf shell harnesses. No gate leg reads or executes them, so editing
+#: site/index.html or adding a perf/*/run.sh harness must not invalidate read-based gate reuse.
+NON_GATE_PREFIXES = ("site/",)
 #: The reuse scope's definitions, newest first: (content_hash kwargs, until). A row keeps the
 #: scope key it was filed under, so a row under an older one still counts at a commit whose
 #: current scope equals its own commit's (main()).
-SCOPES = ({"python": False, "data": PY_DATA, "ci": False},
+SCOPES = ({"python": False, "data": PY_DATA, "ci": False, "non_gate": False},
+          {"python": False, "data": PY_DATA, "ci": False}, # until 2026-12-22: site/ and perf/*.sh keyed
           {"python": False, "data": PY_DATA[:-1]},         # until 2026-11-11: .txt and .github/ keyed
           {"python": False})                               # until 2026-10-14: data files keyed
 
@@ -803,7 +807,7 @@ def _recorded(sha: str, repo: Path) -> frozenset:
 
 def content_hash(sha: str, repo: Path = REPO, baselines: bool = False, tests: bool = False,
                  runner: tuple = RUNNER_FILES, python: bool = True, data: tuple = (),
-                 ci: bool = True) -> str:
+                 ci: bool = True, non_gate: bool = True) -> str:
     """Hash of every tracked file at `sha` except Markdown, from git's own blob ids.
 
     pyproject.toml is hashed without its `version =` line: the release commit bumps it, and that
@@ -827,6 +831,8 @@ def content_hash(sha: str, repo: Path = REPO, baselines: bool = False, tests: bo
         if (path.endswith(".md") or path in recorded or path in runner or path in only
                 or (not python and path.endswith(".py")) or (data and path.endswith(data))
                 or (not ci and path.startswith(CI_ONLY))
+                or (not non_gate and (path.startswith(NON_GATE_PREFIXES)
+                                      or (path.startswith("perf/") and path.endswith(".sh"))))
                 or (not baselines and path.startswith(_BASELINE_PATHS))):
             continue
         if path == "pyproject.toml":
@@ -1266,13 +1272,15 @@ class Host:
         # be the leg's own: the first ladder or record leg to finish rmtrees the shared default under
         # the others (a fold whose census dumps vanished reads every lever "not-imported"), and
         # rg:protenix-v2 rmtree'd the protenix_results_prot/ rg:protenix-v1 was parsing (qb1 10-13).
-        env = {"PYTHONPATH": pp, "TT_VISIBLE_DEVICES": "" if card is None else str(card),
+        card_s = "" if card is None else str(card)
+        host_env = {k: str(v).replace("{CARD}", card_s) for k, v in c.get("env", {}).items()}
+        env = {"PYTHONPATH": pp, "TT_VISIBLE_DEVICES": card_s,
                "RELEASE_GATE_SIZE_WORKDIR": f"{out}/sizegate-work", "RELEASE_GATE_RUN_DIR": f"{out}/run",
-               **c.get("env", {}),
+               **host_env,
                "GATE_READS": f"{out}/reads", "GATE_TREE": self.tree}   # gate_reads.py
         subst = {"{CARD}": str(card), "{OUT}": out, "{SHA}": self.sha, "{WORKER}": f"{self.name}:{card}",
                  "{CARD_TYPE}": c["card_type"],
-                 **{f"{{{k}}}": v for k, v in c.get("env", {}).items()}}
+                 **{f"{{{k}}}": v for k, v in host_env.items()}}
 
         def fill(a: str) -> str:
             for k, v in subst.items():
@@ -1286,7 +1294,8 @@ class Host:
         # every later leg on the host's shared TT_METAL_CACHE that needs it TT_THROWs "cannot map elf file"
         # on the 0-byte ELF (15ddbdf54's two boltz2 affinity legs on g110, 11-12; 119 such kernels across
         # six Galaxies). A link writes its ELF in seconds, so one empty for 10 min is dead: drop its kernel.
-        purge = ('[ -d "$TT_METAL_CACHE" ] && timeout 120 find "$TT_METAL_CACHE" -name "*.elf" -size 0 -mmin +10 '
+        purge = ('[ -n "$TT_METAL_CACHE" ] && mkdir -p "$TT_METAL_CACHE"; '
+                 '[ -d "$TT_METAL_CACHE" ] && timeout 120 find "$TT_METAL_CACHE" -name "*.elf" -size 0 -mmin +10 '
                  '-printf "%h\\n" 2>/dev/null | xargs -r -n1 dirname | sort -u | xargs -r rm -rf; ')
         # The worker reads the marks before it dispatches, but a leg can sit in the card's flock for an hour behind
         # another holder, and a chip blocked meanwhile is not read again: rel-87c21ded8's bh/pytest_device_0-4 queued
@@ -1365,14 +1374,17 @@ class Host:
         """Why `card` cannot open and dispatch a program, or None when it can. A probe that never
         got the card's flock, never started, or skipped a booked/busy card says nothing about the
         card and reads as None."""
-        env = {"PYTHONPATH": self.tree, "TT_VISIBLE_DEVICES": str(card), **self.cfg.get("env", {})}
+        card_s = "" if card is None else str(card)
+        host_env = {k: str(v).replace("{CARD}", card_s) for k, v in self.cfg.get("env", {}).items()}
+        env = {"PYTHONPATH": self.tree, "TT_VISIBLE_DEVICES": card_s, **host_env}
         book = self.cfg.get("book")
         pre = (f"h=$(python3 {shlex.quote(book)} active {card} 2>/dev/null) && [ -n \"$h\" ] && exit 0; "
                if book else "")
         in_lock = (f"h=$(python3 {shlex.quote(book)} active {card} 2>/dev/null || true); "
                    f"[ -n \"$h\" ] && [ \"$h\" != held:unbooked ] && exit 0; "
                    if book else "")
-        body = (f"{in_lock}echo CARD_PROBE_START; env {' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())} "
+        mk_cache = (f"mkdir -p {shlex.quote(env['TT_METAL_CACHE'])}; " if env.get("TT_METAL_CACHE") else "")
+        body = (f"{in_lock}{mk_cache}echo CARD_PROBE_START; env {' '.join(f'{k}={shlex.quote(v)}' for k, v in env.items())} "
                 f"timeout -s KILL {CARD_PROBE_S} {self.python('parity')} -c {shlex.quote(CARD_PROBE)} 2>&1 "
                 f"| grep -v -e '| DEBUG' -e '^Config{{' | tail -n 12")
         lock = self.cfg.get("lock")
