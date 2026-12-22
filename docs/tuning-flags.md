@@ -1492,7 +1492,9 @@ outliers, zero non-finite coords, and 32/32 unique sequences per arm.
 
 Opt-in only (`UNGRADED_LEVERS`, `TRAIN_DROPS`, off all default lever sets): `ae_fast_decoder` enables the pure
 on-device `AEHalf._block_dev` path (`minimal_matmul` + `fused_sdpa` + bf16 hi/lo input/head weights, zero per-layer
-host syncs) on RFD4's autoencoder decoder in `DesignEngine`.
+host syncs) on RFD4's autoencoder decoder in `DesignEngine`. `cond_b1` deduplicates `FlowNetwork._conditioning()`
+to batch size 1 and expands along dim 0 when every batched tensor in the input batch has leading dim 1 (cuts CPU
+conditioning time 4-155x; off by default because CPU BLAS at `b=1` vs `b=B` shifts `modulation` by `1e-7`).
 
 Default on for RFD4 on Wormhole (normal and `--fast`, `WH_TOKBLOCK_LEVERS`): RFD4's token track merges its
 attention/transition gated-residual epilogues into the output matmuls (`tok_out_mm_gres`), folds the attention's

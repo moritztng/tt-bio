@@ -356,7 +356,8 @@ class DesignEngine:
                                        plan=_sampler.step_plan(spec, start),
                                        conditioning=self.conditioning,
                                        cfg=cfg_spec, max_branch_batch=cap,
-                                       save_trajectory_every=save_trajectory_every)
+                                       save_trajectory_every=save_trajectory_every,
+                                       cond_b1=("cond_b1" in getattr(self.trunk, "_levers", ())))
         # Keep on-card heads enabled for interleaved lanes too: collect() otherwise downloads the
         # full [width, n, 768] fp32 token stream (25 MB/step at 128 b64) before launching the next
         # lane instead of the [width, n, 35] head outputs (~12x smaller), and lanes would differ

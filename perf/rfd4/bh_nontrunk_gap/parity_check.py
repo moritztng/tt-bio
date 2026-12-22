@@ -38,7 +38,7 @@ def check_cond_b1(glue, inp_dir: Path, out_dir: Path) -> list[dict]:
         class _T:
             builds_pair = True
 
-        net = N.FlowNetwork(glue, _T(), batch, condition_on_recycle_remaining=True)
+        net = N.FlowNetwork(glue, _T(), batch, condition_on_recycle_remaining=True, cond_b1=True)
         net._like = torch.zeros((1, 0, 3), dtype=torch.float32)
 
         t_dict = {"bb_ca": 0.37, "local_latents": 0.61}
