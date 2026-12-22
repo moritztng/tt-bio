@@ -14841,8 +14841,10 @@ class TriangleAttention(Module):
             pitch_ok = not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE or self.subtile
                             or _triatt_bias_b8() or _triatt_b8())
             # triatt_ln.BIAS_HEADS: the kernel writes the bias as the permute below would leave it; not where the
-            # ending bias is transposed back afterwards, whose tiles that writer cannot gather.
-            bias_heads = not (self.ending and not self.transpose_bias)
+            # ending bias is transposed back afterwards (unless TT_BIO_TRIATT_END_BH=1 opts in to HM + (0,1,3,2)
+            # permute instead of writing the 8x-padded plain bias).
+            bias_heads = (os.environ.get("TT_BIO_TRIATT_END_BH") == "1"
+                          or not (self.ending and not self.transpose_bias))
             # triatt_ln TR: the ending variant norms x^T straight out of x, no transpose pass (x is square,
             # so x^T has x's shape and the L1-qkv test above reads the same).
             # Not after a starting `triatt_sdpa_tail`, which wrote its sum only to z^T ("zt_only"): x is stale then.
@@ -14937,9 +14939,14 @@ class TriangleAttention(Module):
                 )
             if len(triangle_bias.shape) == 3:   # else triatt_ln wrote it head-major already
                 triangle_bias = ttnn.unsqueeze(triangle_bias, 0)
-                triangle_bias = ttnn.permute(triangle_bias, (0, 3, 1, 2))
-            if self.ending and not self.transpose_bias:
-                triangle_bias = ttnn.permute(triangle_bias, (0, 1, 3, 2))
+                if self.ending and not self.transpose_bias:
+                    triangle_bias = ttnn.permute(triangle_bias, (0, 3, 2, 1))
+                else:
+                    triangle_bias = ttnn.permute(triangle_bias, (0, 3, 1, 2))
+            elif self.ending and not self.transpose_bias:
+                _prev_b = triangle_bias
+                triangle_bias = ttnn.permute(_prev_b, (0, 1, 3, 2), memory_config=_prev_b.memory_config())
+                ttnn.deallocate(_prev_b)
             if fused is not None and pre_qkv[0].dtype == ttnn.bfloat8_b and triangle_bias.dtype != ttnn.bfloat8_b:
                 # triatt_ln_b8: the fused SDPA serves only uniform operands, and the head-major bias
                 # (H x S x S, 1/16 of the pair at 8 heads) is cheap to narrow after its permute.

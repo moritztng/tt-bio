@@ -81,13 +81,13 @@ def test_l1_outs_gated_by_per_core_footprint(monkeypatch):
 
     alloc_mcs.clear()
     assert L.ln_qkvgb_heads(mk([512, 512, 128]), mk([1, 128]), mk([1, 128]), mk([128, 32 * 17]),
-                            ("hifi2",), 4, 32, 4, (12, 10), l1_outs="qgb") == "ok"
+                            ("hifi2",), 4, 32, 4, (12, 10), bias_heads=True, l1_outs="qgb") == "ok"
     assert alloc_mcs[0] == L.ttnn.L1_MEMORY_CONFIG and alloc_mcs[3] == L.ttnn.L1_MEMORY_CONFIG
     assert alloc_mcs[4] == L.ttnn.L1_MEMORY_CONFIG
 
     alloc_mcs.clear()
     assert L.ln_qkvgb_heads(mk([512, 512, 512]), mk([1, 512]), mk([1, 512]), mk([512, 32 * 65]),
-                            ("hifi2",), 16, 32, 16, (12, 10), l1_outs="qgb") == "ok"
+                            ("hifi2",), 16, 32, 16, (12, 10), bias_heads=True, l1_outs="qgb") == "ok"
     assert all(mc == L.ttnn.DRAM_MEMORY_CONFIG for mc in alloc_mcs)
 
 
@@ -120,5 +120,52 @@ def test_tr2_downgrades_to_tr1_when_l1_outs_shrink_free_l1(monkeypatch):
         memory_config=lambda: L.ttnn.DRAM_MEMORY_CONFIG, buffer_address=lambda: 0, device=lambda: dev)
 
     assert L.ln_qkvgb_heads(mk([512, 512, 128]), mk([1, 128], L.ttnn.bfloat16), mk([1, 128], L.ttnn.bfloat16),
-                            mk([128, 32 * 17]), ("hifi2",), 4, 32, 4, (11, 10), transposed=True) == "ok"
+                            mk([128, 32 * 17]), ("hifi2",), 4, 32, 4, (11, 10),
+                            transposed=True, bias_heads=True) == "ok"
     assert seen_plans == [(1, 17, 1)]
+
+
+def test_plain_bias_excluded_from_l1_outs(monkeypatch):
+    alloc_mcs = []
+
+    def fake_alloc(shape, dt, layout, dev, mc):
+        alloc_mcs.append((list(shape), mc))
+        return SimpleNamespace(padded_shape=list(shape), shape=list(shape), dtype=dt, layout=layout,
+                               memory_config=lambda: mc, buffer_address=lambda: 0, device=lambda: dev)
+
+    monkeypatch.setattr(L.ttnn, "allocate_tensor_on_device", fake_alloc)
+    monkeypatch.setattr(L, "_lcf", lambda dev: 1_461_760)
+    monkeypatch.setattr(L, "_check", lambda *a, **k: None)
+    monkeypatch.setattr(L, "_plan", lambda *a, **k: (1, 17, 2))
+    monkeypatch.setattr(L, "b8_cols", lambda *a, **k: [(0, 16, 17)])
+    monkeypatch.setattr(L, "L1_OUTS", "qkvb")
+    monkeypatch.setattr(L, "MIN_FREE_L1", 400_000)
+    monkeypatch.setattr(L, "TR_B8", True)
+    from tt_bio import tenstorrent as TT
+    monkeypatch.setattr(TT, "lever", lambda name: name in ("triatt_ln", "triatt_ln_b8", "triatt_ln_b8g", "pair_bfp8z", "triatt_ln_w8"))
+    monkeypatch.setattr(L, "_launch", lambda *a, **k: "ok")
+    dev = SimpleNamespace(id=lambda: 0)
+    mk = lambda shp, dt=L.ttnn.bfloat8_b: SimpleNamespace(
+        padded_shape=shp, shape=shp, dtype=dt, layout=L.ttnn.TILE_LAYOUT,
+        memory_config=lambda: L.ttnn.DRAM_MEMORY_CONFIG, buffer_address=lambda: 0, device=lambda: dev)
+
+    # bias_heads=False -> hm=0 -> bias stays in DRAM (plain [512, 512, 4] pads to 32 ch, 8x larger),
+    # while q, k, v stay in L1.
+    assert L.ln_qkvgb_heads(mk([512, 512, 128]), mk([1, 128], L.ttnn.bfloat16), mk([1, 128], L.ttnn.bfloat16),
+                            mk([128, 32 * 17]), ("hifi2",), 4, 32, 4, (11, 10),
+                            transposed=True, bias_heads=False) == "ok"
+    assert alloc_mcs[0][1] == L.ttnn.L1_MEMORY_CONFIG
+    assert alloc_mcs[1][1] == L.ttnn.L1_MEMORY_CONFIG
+    assert alloc_mcs[2][1] == L.ttnn.L1_MEMORY_CONFIG
+    assert alloc_mcs[4] == ([512, 512, 4], L.ttnn.DRAM_MEMORY_CONFIG)
+
+    # bias_heads=True with hm downgraded to 0 after L1 allocation -> b_l1 must clear to DRAM too.
+    alloc_mcs.clear()
+    lcf_calls = iter([1_461_760, 365_000])
+    monkeypatch.setattr(L, "_lcf", lambda dev: next(lcf_calls))
+    assert L.ln_qkvgb_heads(mk([512, 512, 128]), mk([1, 128], L.ttnn.bfloat16), mk([1, 128], L.ttnn.bfloat16),
+                            mk([128, 32 * 17]), ("hifi2",), 4, 32, 4, (11, 10),
+                            transposed=True, bias_heads=True) == "ok"
+    assert alloc_mcs[4] == ([512, 512, 4], L.ttnn.DRAM_MEMORY_CONFIG)
+
+
