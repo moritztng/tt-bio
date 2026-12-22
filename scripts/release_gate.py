@@ -2871,7 +2871,7 @@ def run_bioemu2_parity(keep: bool) -> dict:
     cmd = [sys.executable, str(BIOEMU2_PARITY_SCRIPT),
            "--name", "chignolin",
            "--steps", str(BIOEMU2_PARITY_STEPS),
-           "--bench-steps", "1",
+           "--bench-steps", "2",
            "--out", str(work)]
     env = dict(os.environ)
     env["PYTHONPATH"] = (f"{REPO_ROOT}:{env['PYTHONPATH']}"
