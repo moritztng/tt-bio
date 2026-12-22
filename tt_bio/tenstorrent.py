@@ -12903,8 +12903,10 @@ class TriangleMultiplication(Module):
             # `bmm_res.matmul(rot=)`: rotate x for T2PK so channel reads spread across all DRAM banks.
             # Also require T2PK to fit the *current* free L1 so a runtime L1 decline never triggers the assert.
             # Note: `x_out` is allocated after `bmm_res.matmul`, so check via pure-host `t2pk_would_serve`.
-            if (not t2pk_first or not _trimul_tail.T2PK_ROT or af2 or rows_tail_now() or c_done != 0
-                    or int(out.shape[1]) != self._hidden or not lever("trimul_t2pk")
+            # Do not gate on `t2pk_first`: `t2_stream` makes `self._t2_serves(...)` False while T2PK still serves.
+            if (not _trimul_tail.T2PK_ROT
+                    or not (_trimul_tail.T2PK or lever("trimul_t2pk")) or af2 or rows_tail_now()
+                    or c_done != 0 or int(out.shape[1]) != self._hidden
                     or g_out_fused is None or ops.taping()
                     or not _bmm_res.rot_pays(out.device(), H) or keeps_whole(out, moves(out)[2])):
                 return False
