@@ -720,7 +720,6 @@ void kernel_main() {
         // WS_PACK_SILU leaves srcA configured for bf16 cb_gate; unconditionally restore srcA for cb_w3 (e.g. bfp8 WS_Z8).
         reconfig_data_format(cb_w3, cb_hid);
 #endif
-#endif
 #ifdef WS_PB_NO_ZB_PACK
         cb_reserve_back(cb_out, CT);
 #endif
