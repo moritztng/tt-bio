@@ -34,6 +34,28 @@ void kernel_main() {
 #ifdef WS_HS_LAST
     constexpr auto o_args = TensorAccessorArgs<4>();
     const auto so = TensorAccessor(o_args, get_common_arg_val<uint32_t>(0));
+#if defined(HS_PIPE) && (HS_PIPE > 0) && defined(WS_HS_WBLK) && (WS_HS_WBLK > 1)
+    static_assert(CT % WS_HS_WBLK == 0, "CT must be divisible by WS_HS_WBLK");
+    for (uint32_t r = first; r < first + count; ++r) {
+        for (uint32_t c = 0; c < CT; c += WS_HS_WBLK) {
+            cb_wait_front(cb_out, WS_HS_WBLK);
+            uint32_t rd = get_read_ptr(cb_out);
+            for (uint32_t k = 0; k < WS_HS_WBLK; ++k, rd += to) noc_async_write_page(r * CT + c + k, so, rd);
+            noc_async_writes_flushed();
+            cb_pop_front(cb_out, WS_HS_WBLK);
+        }
+    }
+    noc_async_write_barrier();
+#elif defined(HS_PIPE) && (HS_PIPE > 0)
+    for (uint32_t r = first; r < first + count; ++r) {
+        cb_wait_front(cb_out, CT);
+        uint32_t rd = get_read_ptr(cb_out);
+        for (uint32_t c = 0; c < CT; ++c, rd += to) noc_async_write_page(r * CT + c, so, rd);
+        noc_async_writes_flushed();
+        cb_pop_front(cb_out, CT);
+    }
+    noc_async_write_barrier();
+#else
     for (uint32_t r = first; r < first + count; ++r) {
         cb_wait_front(cb_out, CT);
         uint32_t rd = get_read_ptr(cb_out);
@@ -41,6 +63,7 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(cb_out, CT);
     }
+#endif
 #else
     volatile tt_l1_ptr uint32_t* next_p = hs::sem(hs::NEXT_P);
     noc_semaphore_wait_min(next_p, 1);
@@ -65,12 +88,25 @@ void kernel_main() {
 #endif
         noc_semaphore_wait_min(hs::sem(hs::P_READY), i + 1);
         const uint64_t dst = hs::at(next, np_base + (i % DP) * pbytes);
+#if defined(WS_HS_WBLK) && (WS_HS_WBLK > 1)
+        static_assert(CT % WS_HS_WBLK == 0, "CT must be divisible by WS_HS_WBLK");
+        for (uint32_t c = 0; c < CT; c += WS_HS_WBLK) {
+            cb_wait_front(cb_out, WS_HS_WBLK);
+            uint32_t rd = get_read_ptr(cb_out);
+            for (uint32_t k = 0; k < WS_HS_WBLK; ++k, rd += to) {
+                noc_async_write(rd, dst + (c + k) * to, to);
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_out, WS_HS_WBLK);
+        }
+#else
         for (uint32_t c = 0; c < CT; ++c) {
             cb_wait_front(cb_out, 1);
             noc_async_write(get_read_ptr(cb_out), dst + c * to, to);
             noc_async_writes_flushed();
             cb_pop_front(cb_out, 1);
         }
+#endif
         noc_async_write_barrier();
         noc_semaphore_inc(hs::at(next, get_semaphore(hs::P_VALID)), 1);
     }

@@ -74,6 +74,7 @@ ZIN_EARLY = True  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives
 KV_TRID = True  # forward K/V over KV-chain with TRID_KV=1 so flush never waits on TRID_ZOUT (BH only)
 EXP_CONT = True  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls (BH only)
 FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=SFPARECIP+2-NR
+GATE_LUT2 = False  # opt-in: SFPLUTFP32 LUT2 sigmoid*o (256 cyc/tile vs 616 degree-6 poly)
 # 1 is off by default although its float64 relative error on the op is strictly lower than the stock reciprocal
 # on all 12 smoke shapes: on the 512-token ground-truth grade (44 paired folds, state/bzg/KLSDPA2.md) it costs
 # DockQ -0.0062 CI [-0.0139, -0.0007] and TM -0.0069 CI [-0.0148, -0.0006], both excluding zero. A lower
@@ -571,6 +572,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
+        if GATE_LUT2:
+            compute_defs["GATE_LUT2"] = "1"
         compute_defs["GATE_GRANULARITY"] = str(gate_g)
         if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and (not is_wormhole() or wh_gpt or WH_GATE_PACK_THREAD):
             compute_defs["GATE_PACK_THREAD"] = "1"
@@ -729,7 +732,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZT_SPLIT_B8), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), bool(PACK_H14_EXTRA), bool(WO_B8),
+           bool(EXP_CONT), int(FAST_RECIP), bool(GATE_LUT2), bool(PACK_ODD_EDGE), bool(PACK_H14_EXTRA), bool(WO_B8),
            wh_noc, wh_seed, wh_gpt,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
            bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),

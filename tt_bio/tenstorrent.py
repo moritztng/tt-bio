@@ -3209,6 +3209,11 @@ _DIT_COND_STEPS_ROWS = 4096
 # L1, where ttnn SDPA TT_FATALs, and the forced spill is what confounded the predecessor's arm.
 _B2_TOKEN_DIT_SDPA = env_flag("BOLTZ2_TOKEN_DIT_SDPA", True)
 _DIT_QKVG_LOFI = False
+_DIT_GRES_LOFI = False
+_SDPA32_Q64 = False
+_SDPA32_K512_ANY = False
+_ADALN_G1_FAST = False
+_ADALN_FSIG = False
 B2_TOKEN_DIT_SDPA_STATS = [0, 0]     # [served, declined] at the token-DiT site
 
 # One-op head re-assembly. Coming out of attention the heads sit in (B, n_heads, S, padded_head_dim)
@@ -3662,8 +3667,15 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             and COMPUTE_GRID_MAIN[0] >= 12 and COMPUTE_GRID_MAIN[1] >= 10
             and nt == 24 and mt >= 20 and mt % 2 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)):
         from tt_bio import dit_mcast
+        _gr_ckc = ckc
+        if (_DIT_GRES_LOFI or os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1") and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+            _gr_ckc = ttnn.init_device_compute_kernel_config(
+                x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=bool(getattr(_gr_ckc, "fp32_dest_acc_en", True)),
+                packer_l1_acc=bool(getattr(_gr_ckc, "packer_l1_acc", True)))
         out = dit_mcast.matmul_gate_add_10x12(
-            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, _gr_ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin),
@@ -3983,7 +3995,7 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             if r128 < best:
                 q_chunk, boxes = 128, b128
                 best = r128
-        if big == 256 and n % 64 == 0 and not is_wormhole() and not _keep_q256 and os.environ.get("TT_BIO_SDPA32_Q64") == "1":
+        if big == 256 and n % 64 == 0 and not is_wormhole() and not _keep_q256 and (_SDPA32_Q64 or os.environ.get("TT_BIO_SDPA32_Q64") == "1"):
             r64, b64 = boxed(64)
             if r64 < best:
                 q_chunk, boxes = 64, b64
@@ -3991,7 +4003,11 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             r32, b32 = boxed(32)
             if r32 < best:
                 q_chunk, boxes = 32, b32
-        if _keep_q256 and q_chunk == 256 and os.environ.get("TT_BIO_SDPA32_K512") == "1":
+        if not is_wormhole() and os.environ.get("TT_BIO_SDPA32_K1024") == "1" and n == 1024:
+            k_chunk = 1024
+        elif not is_wormhole() and (_SDPA32_K512_ANY or os.environ.get("TT_BIO_SDPA32_K512_ANY") == "1") and n % 512 == 0:
+            k_chunk = 512
+        elif _keep_q256 and q_chunk == 256 and os.environ.get("TT_BIO_SDPA32_K512") == "1":
             k_chunk = 512
     return q_chunk, k_chunk, (g.x, g.y), boxes
 
@@ -19338,7 +19354,9 @@ class AdaLN(Module):
             l1_tok = (lever("dit_act_l1_tok") and not ops.taping()
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin),
-                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok)
+                                  memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok,
+                                  g1_fast=(_ADALN_G1_FAST or os.environ.get("TT_BIO_ADALN_G1_FAST") == "1"),
+                                  fast_sig=(_ADALN_FSIG or os.environ.get("TT_BIO_ADALN_FSIG") == "1"))
             if out is not None:
                 return out
         if (not self.atom_level and lever("dit_adaln_m5") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)

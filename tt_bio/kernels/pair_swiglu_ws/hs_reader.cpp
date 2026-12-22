@@ -141,6 +141,11 @@ void kernel_main() {
         // the normed x row
         cb_reserve_back(cb_x, KT);
         noc_semaphore_inc(hs::at(prev, get_semaphore(hs::X_READY)), 1);
+#if defined(HS_PIPE) && (HS_PIPE > 0)
+        // Reserve partial slot and signal P_READY before waiting on X_VALID/relay so prev streams fc3 in parallel.
+        cb_reserve_back(cb_part, CT);
+        noc_semaphore_inc(hs::at(prev, get_semaphore(hs::P_READY)), 1);
+#endif
         noc_semaphore_wait_min(hs::sem(hs::X_VALID), i + 1);
 #ifdef WS_HS_MID
         noc_semaphore_wait_min(hs::sem(hs::X_READY), i + 1);   // the next core reserved its slot i
@@ -149,11 +154,16 @@ void kernel_main() {
         noc_semaphore_inc(hs::at(next, get_semaphore(hs::X_VALID)), 1);
 #endif
         cb_push_back(cb_x, KT);
+#if defined(HS_PIPE) && (HS_PIPE > 0)
+        noc_semaphore_wait_min(hs::sem(hs::P_VALID), i + 1);
+        cb_push_back(cb_part, CT);
+#else
         // the previous cores' float32 partial
         cb_reserve_back(cb_part, CT);
         noc_semaphore_inc(hs::at(prev, get_semaphore(hs::P_READY)), 1);
         noc_semaphore_wait_min(hs::sem(hs::P_VALID), i + 1);
         cb_push_back(cb_part, CT);
+#endif
     }
 #endif
 }
