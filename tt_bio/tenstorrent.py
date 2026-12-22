@@ -11234,9 +11234,10 @@ class Module:
         if self._hifi2_site and c is not None:
             _cls_mask = DIT_LOFI_CLASSES
             if (lever("dit_lofi") and lofi_allowed()) or (
-                _cls_mask is not None and type(self).__name__ in _cls_mask
+                lofi_allowed() and _cls_mask is not None and type(self).__name__ in _cls_mask
             ) or (
-                _cls_mask is None
+                lofi_allowed()
+                and _cls_mask is None
                 and lever("dit_adaln_lofi")
                 and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
             ):
@@ -23156,7 +23157,8 @@ class PairformerModule(TorchWrapper):
         ams_tt = self._cache_get("attn_mask_start_tt")
         ame_tt = self._cache_get("attn_mask_end_tt")
         pf_trace = (bool(self.PF_TRACE or env_flag("TT_BIO_CONF_PF_TRACE", False))
-                    and trace_region_size() > 0 and not is_wormhole())
+                    and trace_region_size() > 0
+                    and (not is_wormhole() or env_flag("TT_BIO_WH_PF_TRACE", False)))
         if pf_trace:
             s_out, z_out = self._call_traced(s_in, z_in, pm_tt, ams_tt, ame_tt, allow_noclone=keep_z_device)
         else:
@@ -26689,7 +26691,8 @@ class TrunkModule(TorchWrapper):
         # z_rec first to preserve it for the residual add (matches the wrapper,
         # which passes a fresh upload each call).
         msa_trace = (bool(self.MSA_TRACE or env_flag("TT_BIO_MSA_TRACE", False))
-                     and trace_region_size() > 0 and not is_wormhole())
+                     and trace_region_size() > 0
+                     and (not is_wormhole() or env_flag("TT_BIO_WH_PF_TRACE", False)))
         if msa_trace:
             z = self._msa_traced(z_rec, st, same_masks=(cyc > 0))
         else:
@@ -26714,7 +26717,8 @@ class TrunkModule(TorchWrapper):
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
         pf_trace = (bool(self.PF_TRACE or env_flag("TT_BIO_PF_TRACE", False))
-                    and trace_region_size() > 0 and not is_wormhole())
+                    and trace_region_size() > 0
+                    and (not is_wormhole() or env_flag("TT_BIO_WH_PF_TRACE", False)))
         if pf_trace:
             s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"],
                                            same_masks=(cyc > 0), allow_noclone=allow_noclone)
