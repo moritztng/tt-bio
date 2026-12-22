@@ -836,11 +836,12 @@ class FlowNetwork:
     def __init__(self, glue: FlowGlue, trunk: Callable, batch: dict, *,
                  condition_on_recycle_remaining: bool = True, plan: list | None = None,
                  conditioning=None, cfg=None, max_branch_batch: int | None = None,
-                 save_trajectory_every: int = 0):
+                 save_trajectory_every: int = 0, cond_b1: bool = False):
         self.glue = glue
         self.trunk = trunk
         self.batch = batch
         self.condition_on_recycle_remaining = condition_on_recycle_remaining
+        self.cond_b1 = bool(cond_b1)
         self.conditioning = conditioning if (conditioning is not None and len(conditioning)) else None
         self._custom_channels = tuple(getattr(glue, "custom_channel_names", ()))
         all_cfg_names = tuple(dict.fromkeys(
@@ -1062,10 +1063,12 @@ class FlowNetwork:
         key = (n_designs, depth, like.dtype, like.device, tuple(sorted((m, float(v)) for m, v in t.items())))
         hit = self._conditioned.pop(key, None)
         if hit is None:
-            batch = self._step_batch(t, n_designs)
+            b1 = self.cond_b1 and n_designs > 1 and _batch_is_b1(self.batch)
+            b_run = 1 if b1 else n_designs
+            batch = self._step_batch(t, b_run)
             # No state: the remaining-pass feature takes only its dtype and device from x_t, and a
             # feature that read the state itself would fail on the empty stand-in, not differ.
-            batch["x_t"] = {"bb_ca": like}
+            batch["x_t"] = {"bb_ca": like[:b_run]}
             condition = self.condition_on_recycle_remaining and self.glue.condition_on_recycle_remaining
             with torch.no_grad():
                 if self._custom_channels:
@@ -1080,6 +1083,13 @@ class FlowNetwork:
                         conds.append(self.glue.conditioning(batch, depth - cycle - 1) if condition
                                      else conds[0])
                 modulation = self.glue.pair_split.modulation(batch) if self.pair_on_card else None
+            if b1:
+                conds = [c.expand(n_designs, *c.shape[1:]) for c in conds]
+                if modulation is not None:
+                    modulation = (
+                        modulation[0].expand(n_designs, *modulation[0].shape[1:]),
+                        modulation[1].expand(n_designs, *modulation[1].shape[1:]),
+                    )
             hit = conds, modulation
         self._conditioned[key] = hit  # most recent last; a few steps of lanes, never the whole plan
         while len(self._conditioned) > 8:
@@ -1231,6 +1241,18 @@ def _repeat_batch(batch: dict, repeats: int) -> dict:
         else:
             out[key] = value
     return out
+
+
+def _batch_is_b1(batch: dict) -> bool:
+    """True when every batched tensor in `batch` (including nested dicts) has leading dim 1."""
+    for value in batch.values():
+        if torch.is_tensor(value):
+            if value.dim() > 0 and value.shape[0] != 1:
+                return False
+        elif isinstance(value, dict):
+            if not _batch_is_b1(value):
+                return False
+    return True
 
 
 def _broadcast_batch(batch: dict, n_designs: int) -> dict:
