@@ -16261,7 +16261,7 @@ class AttentionPairBias(Module):
                 1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
             if (g_pre is None and (_qkvg_bh or _qkvg_wh) and not self.recentre
                     and lp is None and self.dtype == ttnn.bfloat16
-                    and ((_qkvg_wh and _qkvg_l1_fits)
+                    and ((_qkvg_wh and (_qkvg_l1_fits or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE)))
                          or (_qkvg_bh and (tok_qkv_l1 or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE))))):
                 from tt_bio import dit_mcast
                 _qg_ckc = self.compute_kernel_config
@@ -16282,7 +16282,7 @@ class AttentionPairBias(Module):
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
                     s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc,
                     sig_gate=_qg_sig,
-                    **({} if is_wormhole() else {"memory_config": ttnn.L1_MEMORY_CONFIG if _qkvg_l1_fits else ttnn.DRAM_MEMORY_CONFIG}),
+                    memory_config=ttnn.L1_MEMORY_CONFIG if _qkvg_l1_fits else ttnn.DRAM_MEMORY_CONFIG,
                 )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
@@ -19914,8 +19914,16 @@ class ConditionedTransitionBlock(Module):
                     )
             else:
                 w3_8 = self._w123_8()
+                _fc_ckc = self.compute_kernel_config
+                if is_wormhole() and not bool(getattr(_fc_ckc, "fp32_dest_acc_en", False)):
+                    _fc_ckc = ttnn.init_device_compute_kernel_config(
+                        self.device.arch(),
+                        math_fidelity=getattr(_fc_ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                        math_approx_mode=bool(getattr(_fc_ckc, "math_approx_mode", False)),
+                        fp32_dest_acc_en=True, packer_l1_acc=True,
+                    )
                 fused_out = (dit_mcast.fc12g_b2a_8x8(
-                    a, w3_8, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
+                    a, w3_8, b_to_a_w, tuple(s_out), residual, _fc_ckc,
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     sig_gate=isinstance(s_out, _SigColWin),
                     sig_bf16=isinstance(s_out, _SigBf16ColWin),
@@ -20055,6 +20063,16 @@ class ConditionedTransitionBlock(Module):
             return None
         ckc = self.compute_kernel_config
         k1 = bool(getattr(ckc, "fp32_dest_acc_en", False))
+        # dit_gres_64 on WH requires fp32 DST accumulation; restore it under acc_off (matches _gate_out).
+        if (not k1 and is_wormhole() and lever("dit_gres_64")
+                and residual.dtype in (ttnn.bfloat16, ttnn.float32)):
+            ckc = ttnn.init_device_compute_kernel_config(
+                self.device.arch(),
+                math_fidelity=getattr(ckc, "math_fidelity", ttnn.MathFidelity.HiFi4),
+                math_approx_mode=bool(getattr(ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True,
+            )
+            k1 = True
         w = self.b_to_a_weight if b_to_a_w is None else b_to_a_w
         return lambda b: dit_gres_mm(b, w, s_out, residual, ckc, k1, memory_config=out_mc)
 
@@ -20715,12 +20733,18 @@ class DiffusionTransformer(Module):
             pass  # the terms arrive computed, as row blocks of several steps
         elif ch_cfg is not None:
             ch_g, ch_pc = ch_cfg
+            _sc_bh = (
+                lever("dit_gres_96") and lever("dit_gres_n3") and lever("dit_fc12g_b2a_96")
+                and not is_wormhole() and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+            )
+            _sc_wh = (
+                is_wormhole() and lever("dit_gres_64") and lever("dit_fc12g_b2a_64")
+                and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
+            )
             sig_cons_o = (
-                lever("dit_sig_cons") and lever("dit_gres_96") and lever("dit_gres_n3")
-                and not lever("dit_lean") and lever("dit_fc12g_b2a_96") and lever("dit_shard")
+                lever("dit_sig_cons") and not lever("dit_lean") and lever("dit_shard")
                 and lever("dit_fc123g") and lever("silu_f32") and lever("dit_gres")
-                and not is_wormhole() and not ops.taping() and not self.atom_level
-                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and (_sc_bh or _sc_wh) and not ops.taping() and not self.atom_level
                 and s.dtype == ttnn.bfloat16 and a.dtype == ttnn.bfloat16
                 and prod(int(x) for x in tuple(a.padded_shape)[:-1]) == 512 and self.dim == 768
             )
