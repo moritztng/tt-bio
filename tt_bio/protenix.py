@@ -678,7 +678,7 @@ _MOL1_BH_FAST_KNOBS = (
     ("trimul_tail", "T2_XPACE", 2),
     ("trimul_tail", "T2_GPACE", 2),
     ("trimul_tail", "T2_WPACE", 2),
-    ("triatt_sdpa_tail", "READ_PACE", 16),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
     ("triatt_ln", "BBLK", 4),
 )
 # Drop triatt_ln_b8/b8g on trunk blocks [28, 48): preserves 9W8A accuracy (w97/w105 2-seed mean 0.8862)
@@ -4735,12 +4735,12 @@ class Protenix:
         """The (NT,NT,16) token-pair term gathered into the windowed atom-pair blocks (nb,nq,nk,16)."""
         import torch
         N = a2t.shape[0]; NQ, NK, PADL = 32, 128, 48; NP = nb * NQ
-        aq = torch.cat([a2t, torch.zeros(NP - N, dtype=torch.long)]).reshape(nb, NQ)
-        ak_src = torch.cat([torch.zeros(PADL, dtype=torch.long), a2t,
-                            torch.zeros(PADL + NP + NK, dtype=torch.long)])
-        ak = torch.stack([ak_src[b * NQ:b * NQ + NK] for b in range(nb)], 0)   # (nb,nk)
-        return torch.stack([ztok[aq[b][:, None].expand(NQ, NK), ak[b][None, :].expand(NQ, NK)]
-                            for b in range(nb)], 0)                            # (nb,nq,nk,16)
+        NT = int(ztok.shape[0])
+        z2 = ztok.reshape(NT * NT, -1)
+        aq = torch.nn.functional.pad(a2t, (0, NP - N)).reshape(nb, NQ, 1) * NT
+        ak_src = torch.nn.functional.pad(a2t, (PADL, PADL + NP + NK - N))
+        ak = ak_src.unfold(0, NK, NQ)[:nb].unsqueeze(1)
+        return z2.index_select(0, (aq + ak).reshape(-1)).reshape(nb, NQ, NK, -1)
 
     def _pz_device(self):
         """Whether the conditioned pair stays on the chip (`_pair_z_seam`): the pz_device lever, for a
@@ -5244,7 +5244,11 @@ class Protenix:
         Nr = int(z_tt.shape[-2])
         z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
         dl = ttnn.linear(z4, w_d, bias=b_d)
-        dlt = ttnn.permute(dl, (0, 2, 1, 3))
+        if Nr % 32 == 0 and int(w_d.shape[-1]) % 32 == 0:
+            from . import pair_transpose as PT
+            dlt = PT.pair_transpose(dl)
+        else:
+            dlt = ttnn.permute(dl, (0, 2, 1, 3))
         ds = ttnn.add(dl, dlt)
         ttnn.deallocate(dl); ttnn.deallocate(dlt)
         pr = ttnn.softmax(ds, dim=-1)
@@ -5274,7 +5278,11 @@ class Protenix:
         Nr = int(z_tt.shape[-2])
         z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
         dl = ttnn.linear(z4, w_d, bias=b_d)
-        dlt = ttnn.permute(dl, (0, 2, 1, 3))
+        if Nr % 32 == 0 and int(w_d.shape[-1]) % 32 == 0:
+            from . import pair_transpose as PT
+            dlt = PT.pair_transpose(dl)
+        else:
+            dlt = ttnn.permute(dl, (0, 2, 1, 3))
         ds = ttnn.add(dl, dlt)
         d_host = _T.download(ds)
         ttnn.deallocate(dl); ttnn.deallocate(dlt); ttnn.deallocate(ds)
