@@ -25,7 +25,7 @@ def test_t2_bh_v3_strictly_opt_in():
         assert "t2_bh_v3" not in s, f"t2_bh_v3 must not be in {name}"
 
 
-def test_t2_bh_v3_cb_budget_and_pk_in():
+def test_t2_bh_v3_cb_budget_and_pk_in(monkeypatch):
     ttnn = pytest.importorskip("ttnn")
     b8 = ttnn.bfloat8_b
     cb_pk4 = TT._t2pk_cb_bytes(
@@ -36,6 +36,7 @@ def test_t2_bh_v3_cb_budget_and_pk_in():
     assert cb_pk4 == 1_228_800
     assert cb_pk4 <= PK_LIMIT
 
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
     with T.lever_scope(R.BH_NORMAL_LEVERS | {"t2_bh_v3"}):
         assert TT._t2pk_ins(True, 16, bh_v3=True) == (4, 2, 1)
         assert TT._t2pk_ins(True, 8, bh_v3=True) == (4, 2, 1)
@@ -43,6 +44,10 @@ def test_t2_bh_v3_cb_budget_and_pk_in():
     with T.lever_scope(R.BH_NORMAL_LEVERS):
         assert TT._t2pk_ins(True, 16, bh_v3=False) == (2, 1)
         assert TT._t2pk_ins(True, 8, bh_v3=False) == (1,)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    with T.lever_scope(R.BH_NORMAL_LEVERS):
+        assert TT._t2pk_ins(True, 16, bh_v3=False) == (1,)
 
 
 def test_t2_bh_v3_guards(monkeypatch):
