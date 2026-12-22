@@ -2492,7 +2492,7 @@ _WH_NORMAL_KNOBS = (
 
 
 _WH_FAST_KNOBS = (
-    ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 4}),
+    ("trimul_tail", "T1_NB", {(12, 16, 12): 8, (8, 16, 8): 8}),
     ("trimul_tail", "T1_GATH_WR", 2),
     ("trimul_tail", "T2_LN_FAST", True),
     ("esmfold2_runtime", "EF2_INJECT_FUSE", True),
@@ -2501,11 +2501,12 @@ _WH_FAST_KNOBS = (
     ("trimul_tail", "T1_RR", True),
     ("trimul_tail", "T2_LN_BATCH", True),
     ("trimul_tail", "T1_LN_BATCH", 2),
-    ("trimul_tail", "T1_GOUT_FL", 2),
+    ("trimul_tail", "T1_GOUT_FL", 4),
     ("trimul_tail", "T2_XPACE", 4),
     ("trimul_tail", "T2_GPACE", 2),
     ("trimul_tail", "T1_PSIG_NOSTALL", True),
-    ("trimul_tail", "T1_ZPRE", 3),
+    ("trimul_tail", "T1_FGD", 4),
+    ("trimul_tail", "T1_ZPRE", 4),
     ("trimul_tail", "T1_LN_FUSED", 3),
     ("trimul_tail", "T2_LN_FUSED", 3),
     ("pair_swiglu_ws", "WS_LN_FAST", True),
