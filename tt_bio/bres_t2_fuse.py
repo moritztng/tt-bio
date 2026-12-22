@@ -585,10 +585,10 @@ def fused_bres_t2(
     }
     fid_name = os.environ.get("BRES_T2_FID", "hifi4").lower()
     p1_fid_name = os.environ.get("BRES_T2_P1_FID", "hifi2").lower()
-    p2_fid_name = os.environ.get("BRES_T2_P2_FID", "hifi4").lower()
+    p2_fid_name = os.environ.get("BRES_T2_P2_FID", "hifi2").lower()
     math_fid = fid_map.get(fid_name, ttnn.MathFidelity.HiFi4)
     p1_fid = fid_map.get(p1_fid_name, ttnn.MathFidelity.HiFi2)
-    p2_fid = fid_map.get(p2_fid_name, ttnn.MathFidelity.HiFi4)
+    p2_fid = fid_map.get(p2_fid_name, ttnn.MathFidelity.HiFi2)
     bfp8_precise = os.environ.get("BRES_T2_BFP8_PRECISE", "1") != "0"
     z8_fp32 = os.environ.get("BRES_T2_Z8_FP32", "1") != "0"
     key = (

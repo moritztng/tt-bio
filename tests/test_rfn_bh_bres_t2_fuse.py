@@ -141,10 +141,10 @@ def test_bres_t2_fuse_precision_defaults_and_kernel_invariants() -> None:
     py_src = (ROOT / "tt_bio" / "bres_t2_fuse.py").read_text()
     cpp_src = (ROOT / "tt_bio" / "kernels" / "bres_t2_fuse" / "compute.cpp").read_text()
 
-    # Defaults match trimul_tail_res precision fixes (HiFi4 LN/epilogue, precise bfp8 pack, fp32 SFPU add).
+    # Defaults match BH 69 trimul_tail_res precision fixes (HiFi4 LN/epilogue, HiFi2 matmuls, precise bfp8 pack, fp32 SFPU add).
     assert 'os.environ.get("BRES_T2_FID", "hifi4")' in py_src
     assert 'os.environ.get("BRES_T2_P1_FID", "hifi2")' in py_src
-    assert 'os.environ.get("BRES_T2_P2_FID", "hifi4")' in py_src
+    assert 'os.environ.get("BRES_T2_P2_FID", "hifi2")' in py_src
     assert 'os.environ.get("BRES_T2_Z8_FP32", "1")' in py_src
     assert 'os.environ.get("BRES_T2_BFP8_PRECISE", "1")' in py_src
     assert "bfp8_pack_precise=bfp8_precise" in py_src
