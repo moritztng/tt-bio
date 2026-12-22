@@ -874,10 +874,10 @@ BH_FAST_BXF2X = frozenset({
     "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
 _DEV_Z_FULL = False
-# Blackhole fast BXF-DDEV2-3X stack (zero-env): W155b B=3 cfcb_512 11.413 s/f (3.060x) at 160 W, AICLK 1350 MHz.
+# Blackhole fast BXF-DDEV2-3X stack (zero-env): pair_bfp8z dropped after S11 9W3L regression (W158/W160).
 BH_FAST_BXF3X = frozenset({
     "atom_sdpa_frame", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
-    "dit_qkvg_104", "pair_bfp8z", "t1_ln_nogb", "t2_ln_fold_gb", "t2_pk_mb4",
+    "dit_qkvg_104", "t1_ln_nogb", "t2_ln_fold_gb", "t2_pk_mb4",
     "t2_z8_fpu", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "triatt_lofi",
     "trimul_bres_bh_dram", "trimul_skip_ones_mask", "trimul_t2_w8", "ws_hsplit_mmred",
     "ws_hsplit_seed",
