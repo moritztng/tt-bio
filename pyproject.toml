@@ -9,7 +9,7 @@ description = "Boltz-2, ESMFold2, Protenix-v2, OpenFold3, and OpenDDE structure 
 readme = "README.md"
 requires-python = ">=3.10,<3.13,!=3.11.*"
 dependencies = [
-    "torch",
+    "torch<2.16",
     "numpy",
     "rdkit>=2026.9.1",
     "requests",
