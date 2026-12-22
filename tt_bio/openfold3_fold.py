@@ -1015,7 +1015,7 @@ class OpenFold3(Module):
             knobs = _OF3_WH_FAST_KNOBS
             # Promoted default-on for WH --fast: S512 44/44 + S11 220/220 bit-identical
             # (0.000 A max dev); ab49a75053 WH 512 -4.4% (9.957 vs 10.417 s), 768 -8.3% (22.218 s).
-            nb_upd = _OF3_T1_NB_8 if os.environ.get("TT_BIO_OF3_WH_NB8") != "0" else None
+            nb_upd = _OF3_T1_NB_8 if env_flag("TT_BIO_OF3_WH_NB8", True) else None
         else:
             yield
             return
@@ -1455,13 +1455,13 @@ class OpenFold3(Module):
             gamma_ = self.gamma_0 if c_tau_ > self.gamma_min else 0
             t_l_pre.append(float(noise_schedule[tau]) * (gamma_ + 1))
             c_tau_l_pre.append(c_tau_)
-        use_rng_proc = os.environ.get("TT_BIO_OF3_RNG_PROC", "0") == "1"
+        use_rng_proc = env_flag("TT_BIO_OF3_RNG_PROC", False)
         if use_rng_proc:
             rw = self.__dict__.get("_rng_worker")
             if rw is None:
                 rw = _RngWorker()
                 self._rng_worker = rw
-            nz_bf16 = os.environ.get("TT_BIO_OF3_NZ_BF16") == "1"
+            nz_bf16 = env_flag("TT_BIO_OF3_NZ_BF16", False)
             def _build_pre_smp():
                 xl_all, rt_all, tr_all, nz_all = rw.run(
                     seeds_pre, n_atoms_pre, NP, noise_schedule,

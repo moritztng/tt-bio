@@ -8,7 +8,7 @@ if os.environ.get("TT_BIO_DEVICE_TESTS") != "1":
     pytest.skip("device test: set TT_BIO_DEVICE_TESTS=1", allow_module_level=True)
 
 import ttnn
-from tt_bio import single_track_fuse as stf
+from tt_bio import single_track_fuse as stf, tenstorrent as T
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -21,9 +21,10 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 
 @pytest.fixture(scope="module")
 def dev():
+    T.ensure_p300_mesh_descriptor()
     d = ttnn.open_device(device_id=0)
     yield d
-    ttnn.close_device(d)
+    T._close_device_locked(d)
 
 
 def _ckc(fid=ttnn.MathFidelity.HiFi2):

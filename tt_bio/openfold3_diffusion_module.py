@@ -34,6 +34,7 @@ Padded atom positions (n_atom -> NP = nb*N_QUERY) are zeroed via ``atom_mask_col
 the additive single broadcast does not leak into real atoms; the pair broadcast is
 zeroed at padded query positions by ``zij_mask``.
 """
+from tt_bio.envflags import env_flag
 import math
 
 import ttnn
@@ -209,8 +210,8 @@ class AtomPairUpdate(Module):
 
     def _lin(self, x, w, activation=None):
         import os as _os
-        _dm_h2 = _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1"
-        cg = (None if ((_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1" or _dm_h2)
+        _dm_h2 = env_flag("TT_BIO_OF3_DM_HIFI2", False)
+        cg = (None if ((env_flag("TT_BIO_OF3_AUTO_CG", False) or _dm_h2)
                        and len(x.shape) == 3 and int(x.shape[1]) > 1024
                        and (int(x.shape[-1]) in (256, 512)
                             or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))
@@ -266,7 +267,7 @@ class AtomPairUpdate(Module):
 
 def _dm_lin_ckc(mod):
     import os as _os
-    if mod._act_dtype == ttnn.bfloat16 and _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1":
+    if mod._act_dtype == ttnn.bfloat16 and env_flag("TT_BIO_OF3_DM_HIFI2", False):
         ckc = mod.__dict__.get("_ckc_dm_hifi2")
         if ckc is None:
             c = mod.compute_kernel_config
@@ -353,8 +354,8 @@ class OF3DiffusionModule(Module):
 
     def _lin(self, x, w, activation=None):
         import os as _os
-        _dm_h2 = _os.environ.get("TT_BIO_OF3_DM_HIFI2") == "1"
-        cg = (None if ((_os.environ.get("TT_BIO_OF3_AUTO_CG") == "1" or _dm_h2)
+        _dm_h2 = env_flag("TT_BIO_OF3_DM_HIFI2", False)
+        cg = (None if ((env_flag("TT_BIO_OF3_AUTO_CG", False) or _dm_h2)
                        and len(x.shape) == 3 and int(x.shape[1]) > 1024
                        and (int(x.shape[-1]) in (256, 512)
                             or (int(x.shape[-1]) == 128 and int(w.shape[-1]) >= 512)))

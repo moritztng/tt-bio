@@ -325,8 +325,8 @@ class FoldingTrunkModel(Module):
             z_in = z
             z = ttnn.typecast(z_in, ttnn.bfloat8_b)
             ttnn.deallocate(z_in)
-        want_t2s = T2CM_STATS or os.environ.get("TT_BIO_ESMFOLD2_T2CM_STATS", "0") == "1"
-        want_wss = WS_STATS or os.environ.get("TT_BIO_ESMFOLD2_WS_STATS", "0") == "1"
+        want_t2s = T2CM_STATS or env_flag("TT_BIO_ESMFOLD2_T2CM_STATS", False)
+        want_wss = WS_STATS or env_flag("TT_BIO_ESMFOLD2_WS_STATS", False)
         stats_buf = None
         if (mask is None and len(z.shape) == 4 and int(z.shape[0]) == 1
                 and int(z.shape[1]) == int(z.shape[2]) and int(z.shape[1]) % 32 == 0
@@ -1143,7 +1143,7 @@ class DiffusionConditioningModel(Module):
         # In place: `z` is this function's own tensor, and a fresh sum would be a third
         # [B,L,L,256] beside `z` and the update -- esmfold2-fast's next refusal at 1248, once the
         # two lines above fitted (797442048 B against a 62.1 MiB/bank largest block).
-        use_cp_ws = (os.environ.get("TT_BIO_ESMFOLD2_COND_PAIR_WS", "0") == "1"
+        use_cp_ws = (env_flag("TT_BIO_ESMFOLD2_COND_PAIR_WS", False)
                      or lever("ef2_cond_pair_ws"))
         for t in self.z_trans:
             if use_cp_ws:
@@ -2164,7 +2164,7 @@ class InputsEmbedder(TorchWrapper):
         # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
         Lp = L + pad_amount(L, PAD_MULTIPLE)
         ft = self._from_torch
-        if os.environ.get("TT_BIO_ESMFOLD2_IE_SPARSE", "0") == "1" and lever("ef2_atom_sparse_bmm"):
+        if env_flag("TT_BIO_ESMFOLD2_IE_SPARSE", False) and lever("ef2_atom_sparse_bmm"):
             from . import sparse_bmm as _sbmm
             sc_dtype = torch.bfloat16 if _DTYPE == ttnn.bfloat16 else torch.float32
             sc_b = torch.zeros((B, Lp, Na), dtype=sc_dtype)
@@ -2211,7 +2211,7 @@ class LanguageModelShimModel(Module):
         self.dp_w = self.torch_to_tt("base_z_mlp.0.downproject.weight"); self.dp_b = self.torch_to_tt("base_z_mlp.0.downproject.bias", transform=_ROW)
         self.o0_w = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight"); self.o0_b = self.torch_to_tt("base_z_mlp.0.output_mlp.0.bias", transform=_ROW)
         self.o0_w_mul = self.o0_w_sub = None
-        if os.environ.get("TT_BIO_ESMFOLD2_LM_PAIR_SPLIT", "0") == "1":
+        if env_flag("TT_BIO_ESMFOLD2_LM_PAIR_SPLIT", False):
             self.o0_w_mul = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight", transform=lambda w: w[:, :w.shape[1] // 2].t().contiguous())
             self.o0_w_sub = self.torch_to_tt("base_z_mlp.0.output_mlp.0.weight", transform=lambda w: w[:, w.shape[1] // 2:].t().contiguous())
         self.o2_w = self.torch_to_tt("base_z_mlp.0.output_mlp.2.weight"); self.o2_b = self.torch_to_tt("base_z_mlp.0.output_mlp.2.bias", transform=_ROW)
@@ -3729,8 +3729,8 @@ class StructureHead(TorchWrapper):
             from . import sparse_bmm as _sbmm
             sp_buf, scatter_kspan = _sbmm.window_starts_from_tok_idx(
                 torch.cat(ti_raw_l, dim=0), torch.cat(rm_pad_l, dim=0), L, Na)
-        _wh_ef2_tr = os.environ.get("TT_BIO_WH_EF2_TRACE", "0") == "1"
-        use_edm_fused = bool(lever("ef2_edm_fused") and (not is_wormhole() or os.environ.get("TT_BIO_WH_EDM_FUSED", "0") == "1") and _DUMP is None and trace_region_size() > 0)
+        _wh_ef2_tr = env_flag("TT_BIO_WH_EF2_TRACE", False)
+        use_edm_fused = bool(lever("ef2_edm_fused") and (not is_wormhole() or env_flag("TT_BIO_WH_EDM_FUSED", False)) and _DUMP is None and trace_region_size() > 0)
         use_edm_dev = bool((use_edm_fused or lever("ef2_edm_device")) and (not is_wormhole() or _wh_ef2_tr) and _DUMP is None and trace_region_size() > 0)
         use_persist = bool(lever("ef2_persist_trace") and (not is_wormhole() or _wh_ef2_tr) and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
         slot_key = (B, L, Na, need_km, bool(lever("ef2_step_rm")), int(scatter_kspan),

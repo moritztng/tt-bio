@@ -19,6 +19,7 @@ Replaces `triatt_sdpa.sdpa` + `triatt_qkv.gated_out_proj` with a single program 
 Eliminates O write + O read (4 passes/block) and start's dual z write (1 pass/block) = 5 full
 z-passes and 2 launches per Pairformer block.
 """
+from tt_bio.envflags import env_flag
 
 from pathlib import Path
 import struct
@@ -61,7 +62,7 @@ SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
 import os
-OUT_T_B8 = os.environ.get("TT_BIO_TRIATT_OUT_T_B8", "0") == "1"  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-exact R=16 half-tile transpose)
+OUT_T_B8 = env_flag("TT_BIO_TRIATT_OUT_T_B8", False)  # Opt-in: allow out_t=True directly on bfloat8_b z_out (bit-exact R=16 half-tile transpose)
 TAIL_STREAMING = 4  # 4=v4 (staged zero-reconfig + MATH/PACK split SUBEXP + overlapped GATE/RECIP), 0=sdpa_standard
 SUBEXP_MATH_TILES = 6  # tiles of SUBEXP run on TRISC_MATH in v4 (remainder on TRISC_PACK)
 ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from BRISC/NOC_1 to NCRISC/NOC_0

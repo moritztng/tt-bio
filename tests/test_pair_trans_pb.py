@@ -120,4 +120,4 @@ def test_bh_knobs_t1_ln_fused_explicit_3_and_c256_rpace2():
 
     lnf = next(v for m, a, v in ER._BH_KNOBS if (m, a) == ("trimul_tail", "T1_LN_FUSED"))
     assert lnf == 3, "T1_LN_FUSED must be explicit 3 in _BH_KNOBS (None gates out B==1)"
-    assert PTPB.C256_B8_CFG["r_pace"] == 2
+    assert PTPB.C256_B8_CFG["r_pace"] == 1

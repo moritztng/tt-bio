@@ -36,6 +36,7 @@ Validated vs the real OF3 reference golden
 ``scripts/of3_confidence_golden.py``); see ``tests/test_openfold3_confidence.py`` for
 per-head PCC.
 """
+from tt_bio.envflags import env_flag
 
 import math
 import os
@@ -503,7 +504,7 @@ class OF3ConfidenceHead:
         bf16 table, so the fp32 table goes up as a bf16 head and the bf16 of its remainder, looked
         up separately and summed in fp32: 16 mantissa bits, well under the final bf16 rounding."""
         cde_fuse = os.environ["TT_BIO_OF3_CONF_DIST_FUSE"] == "1" if "TT_BIO_OF3_CONF_DIST_FUSE" in os.environ else bool(CONF_DIST_FUSE)
-        bf16_fast = os.environ.get("TT_BIO_OF3_CONF_Z_BF16") == "1" or cde_fuse
+        bf16_fast = env_flag("TT_BIO_OF3_CONF_Z_BF16", False) or cde_fuse
         acc_dt = ttnn.bfloat16 if bf16_fast else ttnn.float32
         N = int(si_input.shape[0])
         if "z_ij_d" not in shared:
@@ -707,7 +708,7 @@ class OF3ConfidenceHead:
             pm_d = to_bf16((tm[:, None] * tm[None, :]).reshape(1, N, N))
             attn_d = to_bf16(((1.0 - tm) * -1e9).reshape(1, 1, 1, N))
 
-        if os.environ.get("TT_BIO_OF3_CONF_PF_TRACE", "0") == "1" and trace_region_size() > 0:
+        if env_flag("TT_BIO_OF3_CONF_PF_TRACE", False) and trace_region_size() > 0:
             s, z_out = self._pf_traced(si_tr_d, z, pm_d, attn_d)
         else:
             s, z_out = self.pf(si_tr_d, z, pm_d, attn_d, attn_d)

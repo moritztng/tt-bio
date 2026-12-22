@@ -14,6 +14,7 @@ Both `fpu=True` (3-kernel TRISC hardware FPU, zero soft-float, compact RM I/O)
 and `fpu=False` (1-kernel BRISC reference) paths are supported.
 """
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 import os
 from pathlib import Path
@@ -96,7 +97,7 @@ def _plan_cores(dev, B: int, nt_a: int, with_peers: bool):
 def _default_fpu(fpu):
     if fpu is not None:
         return bool(fpu)
-    return os.environ.get("TT_BIO_OF3_EDM_FPU", "0") == "1"
+    return env_flag("TT_BIO_OF3_EDM_FPU", False)
 
 
 def of3_edm_pre(x, m, nz, meta, xn_out, xnm_out, rl_out, B: int, NP: int, *, fpu: bool | None = None,

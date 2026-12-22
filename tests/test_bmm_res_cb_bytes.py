@@ -59,10 +59,10 @@ def test_plan_res_a_fits_512_l1_and_falls_back_cleanly():
     b16 = bmm_res.MG.tile_bytes(ttnn.bfloat16)
     b8 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b)
     # Outgoing (TA=0): 256*2048 + 32*2048 + 8*1088 = 598528 <= 602496
-    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, False, 602496) == (2, 1, 0, 598528)
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, False, 602496) == (2, 1, 0, 598528, 16)
     # Incoming (TA=1): out_depth=1, a_raw=4 (602368) fits 602496; tight 600000 steps down to a_raw=2 (598272)
-    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 602496, ag_raw=2) == (1, 2, 4, 602368)
-    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 600000, ag_raw=2) == (1, 2, 2, 598272)
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 602496, ag_raw=2) == (1, 2, 4, 602368, 16)
+    assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 600000, ag_raw=2) == (1, 2, 2, 598272, 16)
     # Below minimum (e.g. 110-core p300c ~527 KB free): declines cleanly (None) so caller falls back to ns=2
     assert bmm_res._plan_res_a(16, 16, b16, b16, b8, False, 527000) is None
     assert bmm_res._plan_res_a(16, 16, b16, b16, b8, True, 527000) is None
