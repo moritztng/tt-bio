@@ -26,6 +26,9 @@ from __future__ import annotations
 
 import os
 
+ATOM_DIT_B8 = False
+ATOM_LIN_LOFI = False
+
 import torch
 import ttnn
 
@@ -552,7 +555,7 @@ class OF3AtomTransformer(Module):
                 if use_adf and q_terms and k_terms:
                     from . import atom_dit_fuse as _adf, sdpa_generic as _sg
                     import os as _os
-                    _adf_b8 = _os.environ.get("TT_BIO_ATOM_DIT_B8", "0") == "1"
+                    _adf_b8 = _os.environ["TT_BIO_ATOM_DIT_B8"] == "1" if "TT_BIO_ATOM_DIT_B8" in _os.environ else bool(ATOM_DIT_B8)
                     _wdt = ttnn.bfloat8_b if _adf_b8 else ttnn.bfloat16
                     wf = self._adf_w.get(b)
                     if wf is None and not _T.CAPTURING[0]:
@@ -585,7 +588,7 @@ class OF3AtomTransformer(Module):
                         tso_m = _cached(cache, (id(self), "cg_masked", b),
                                         lambda cg=cg_raw[b]: ttnn.multiply(cg, atom_mask_col))
                         _lin_ckc = self._lin_ckc() if _os.environ.get("TT_BIO_ATOM_LIN_HIFI2", "1") == "1" else self.compute_kernel_config
-                        if _os.environ.get("TT_BIO_ATOM_LIN_LOFI", "0") == "1":
+                        if (_os.environ["TT_BIO_ATOM_LIN_LOFI"] == "1" if "TT_BIO_ATOM_LIN_LOFI" in _os.environ else bool(ATOM_LIN_LOFI)):
                             _lin_ckc = ttnn.WormholeComputeKernelConfig(
                                 math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
                                 fp32_dest_acc_en=True, packer_l1_acc=True)

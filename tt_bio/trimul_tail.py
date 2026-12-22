@@ -1206,6 +1206,7 @@ T2_HIFI2 = False
 T2_HIFI2_KEYS = {(8, 8), (8, 12), (10, 10), (14, 14), (16, 16)}
 T2_ROT_CM = False
 T2PK_ROT = False
+T2_Z8_FPU = False
 T2_LN_FAST = False
 T2_LOFI = False
 T2_LOFI_WH = False          # bench knob / lever t2_lofi: opt-in LoFi for T2 p GEMM on Wormhole
@@ -1524,7 +1525,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
     if z8:
         defines.append(("T2_Z8", "1"))
-        use_z8_fp32 = (not is_wormhole() and not (fold or EXTRA) and os.environ.get("TT_BIO_T2_Z8_FPU", "0") != "1") if z8_fp32 is None else bool(z8_fp32 and not (fold or EXTRA))
+        _z8_fpu = os.environ["TT_BIO_T2_Z8_FPU"] == "1" if "TT_BIO_T2_Z8_FPU" in os.environ else bool(T2_Z8_FPU)
+        use_z8_fp32 = (not is_wormhole() and not (fold or EXTRA) and not _z8_fpu) if z8_fp32 is None else bool(z8_fp32 and not (fold or EXTRA))
         if use_z8_fp32:
             defines.append(("T2_Z8_FP32", "1"))
     gx, gy = grid

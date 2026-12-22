@@ -93,6 +93,8 @@ _DEVICE_HEAD_WEIGHTS = (
 # does not read this -- it calls forward_device directly.
 _S_PATH_DEFAULT = "host"
 PACK_D2H = False
+CONF_DIST_FUSE = False
+CONF_SLICE_D2H = False
 
 
 class OF3ConfidenceHead:
@@ -500,7 +502,7 @@ class OF3ConfidenceHead:
         where the host path uploaded the whole 128-channel pair. ``ttnn.embedding`` only takes a
         bf16 table, so the fp32 table goes up as a bf16 head and the bf16 of its remainder, looked
         up separately and summed in fp32: 16 mantissa bits, well under the final bf16 rounding."""
-        cde_fuse = os.environ.get("TT_BIO_OF3_CONF_DIST_FUSE") == "1"
+        cde_fuse = os.environ["TT_BIO_OF3_CONF_DIST_FUSE"] == "1" if "TT_BIO_OF3_CONF_DIST_FUSE" in os.environ else bool(CONF_DIST_FUSE)
         bf16_fast = os.environ.get("TT_BIO_OF3_CONF_Z_BF16") == "1" or cde_fuse
         acc_dt = ttnn.bfloat16 if bf16_fast else ttnn.float32
         N = int(si_input.shape[0])
@@ -668,7 +670,7 @@ class OF3ConfidenceHead:
 
         pe = "pairformer_embedding."
         z = None
-        if (os.environ.get("TT_BIO_OF3_CONF_DIST_FUSE") == "1"
+        if ((os.environ["TT_BIO_OF3_CONF_DIST_FUSE"] == "1" if "TT_BIO_OF3_CONF_DIST_FUSE" in os.environ else bool(CONF_DIST_FUSE))
                 and use_zij_trunk_embedding and _NO_BIN == 39 and _C_Z == 128
                 and N > 0 and N % 32 == 0):
             li = ttnn.reshape(self._lin(si_in_d, pe + "linear_i.weight"), (1, N, 1, _C_Z))
@@ -768,7 +770,7 @@ class OF3ConfidenceHead:
                                if res_h is not None else None)
             import os as _os
             proj = {}
-            _slice_d2h = _os.environ.get("TT_BIO_CONF_SLICE_D2H") == "1"
+            _slice_d2h = _os.environ["TT_BIO_CONF_SLICE_D2H"] == "1" if "TT_BIO_CONF_SLICE_D2H" in _os.environ else bool(CONF_SLICE_D2H)
             _pack_d2h = (_os.environ["TT_BIO_CONF_PACK_D2H"] == "1" if "TT_BIO_CONF_PACK_D2H" in _os.environ else PACK_D2H)
             if _pack_d2h:
                 from . import pack_cols as _pc

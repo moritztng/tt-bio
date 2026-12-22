@@ -32,6 +32,10 @@ from __future__ import annotations
 
 import os
 
+DC_PAIR_FUSE = False
+DC_PAIR_SPLIT = False
+DC_WS = "0"
+
 import ttnn
 
 from .tenstorrent import Module, _cached, pair_row_blocks, row_block_after_refusal
@@ -149,8 +153,9 @@ class OF3DiffusionConditioning(Module):
         """
         import os as _os
         from .tenstorrent import is_wormhole
-        fuse_plp = _os.environ.get("TT_BIO_OF3_DC_PAIR_FUSE", "0") == "1"
-        if (not fuse_plp and _os.environ.get("TT_BIO_OF3_DC_PAIR_SPLIT", "0") != "1") or is_wormhole():
+        fuse_plp = _os.environ["TT_BIO_OF3_DC_PAIR_FUSE"] == "1" if "TT_BIO_OF3_DC_PAIR_FUSE" in _os.environ else bool(DC_PAIR_FUSE)
+        _pair_split = _os.environ["TT_BIO_OF3_DC_PAIR_SPLIT"] == "1" if "TT_BIO_OF3_DC_PAIR_SPLIT" in _os.environ else bool(DC_PAIR_SPLIT)
+        if (not fuse_plp and not _pair_split) or is_wormhole():
             return None
         if (
             zij_trunk.dtype != ttnn.bfloat16 or relpos.dtype != ttnn.bfloat16
@@ -229,7 +234,7 @@ class OF3DiffusionConditioning(Module):
                                 compute_kernel_config=self.compute_kernel_config)
             ttnn.deallocate(zc)
             z = lin(z, self.w_lin_z)                          # [1, N, N, 128]
-        dc_ws = os.environ.get("TT_BIO_OF3_DC_WS", "0")
+        dc_ws = os.environ["TT_BIO_OF3_DC_WS"] if "TT_BIO_OF3_DC_WS" in os.environ else str(DC_WS)
         for tr in self.tr_z:
             if dc_ws in ("1", "2", "3"):
                 out = tr.fused_add(z, lofi=(dc_ws == "3"), bfp8=(dc_ws in ("2", "3")))

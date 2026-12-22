@@ -43,6 +43,9 @@ from __future__ import annotations
 
 import os
 
+PF_TRACE = False
+PF_TRACE_SKIP_MASK = False
+
 import os
 import ttnn
 
@@ -262,7 +265,7 @@ class OF3Trunk(Module):
 
         Returns (s_trunk, z_trunk): device bf16 [1,N,384] / [1,N,N,128].
         """
-        pf_trace = (os.environ.get("TT_BIO_OF3_PF_TRACE", "0") == "1"
+        pf_trace = ((os.environ["TT_BIO_OF3_PF_TRACE"] == "1" if "TT_BIO_OF3_PF_TRACE" in os.environ else bool(PF_TRACE))
                     and trace_region_size() > 0 and not ops.taping())
         pre_trace = (os.environ.get("TT_BIO_OF3_PRE_TRACE", "0") == "1"
                      and trace_region_size() > 0 and not ops.taping())
@@ -662,15 +665,17 @@ class OF3Trunk(Module):
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
         tr = traces.get(key)
         if tr is not None:
-            if pair_mask is not None:
-                ttnn.copy(pair_mask, tr["pm"])
-            if attn_mask is not None:
-                ttnn.copy(attn_mask, tr["am"])
+            _skip_m = same_masks and (os.environ["TT_BIO_OF3_PF_TRACE_SKIP_MASK"] == "1" if "TT_BIO_OF3_PF_TRACE_SKIP_MASK" in os.environ else bool(PF_TRACE_SKIP_MASK))
+            if not _skip_m:
+                if pair_mask is not None:
+                    ttnn.copy(pair_mask, tr["pm"])
+                if attn_mask is not None:
+                    ttnn.copy(attn_mask, tr["am"])
             for ci, (a, b) in enumerate(spans):
                 st = tr["spans"][ci]
                 ttnn.copy(s, tr["s"])
                 ttnn.copy(z, tr["z"])
-                if not (same_masks and os.environ.get("TT_BIO_OF3_PF_TRACE_SKIP_MASK", "0") == "1"):
+                if not _skip_m:
                     if pair_mask is not None and tr.get("pm") is not None:
                         ttnn.copy(pair_mask, tr["pm"])
                     if attn_mask is not None and tr.get("am") is not None:
