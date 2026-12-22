@@ -263,6 +263,18 @@ ALWI void sigmoid_lut2_tile_noinit(uint32_t idst) {
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
 
+ALWI void gate_lut2z60_init() {
+    MATH((ckernel::sfpu::_sig_lut2z60_init_()));
+}
+
+template <uint32_t GAP>
+ALWI void gate_lut2z_tile(uint32_t idst) {
+    // _llk_math_eltwise_unary_sfpu_params_ sets/clears addr_mod_base on WH B0 so SIG_LUT2_AMOD maps to ADDR_MOD_7.
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+        []() __attribute__((always_inline)) { ckernel::sfpu::_gate_lut2z_rows_<GAP, 8>(); },
+        idst, (int)VectorMode::RC)));
+}
+
 #if defined(T1_PSIG) || defined(T2_PSIG) || defined(GATE_LUT2)
 ALWI void sigmoid_lut2_init_pack() {
     PACK((ckernel::sfpu::_sig_lut2_init_()));

@@ -733,16 +733,26 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if defined(GATE_LUT2) && GATE_LUT2
+        gate_lut2z60_init_pack();
+        gate_lut2z_tiles_pack_nostall<G, G>(0);
+#else
         for (uint32_t j = 0; j < G; ++j) {
             gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
         }
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile(j, out_cb);
         }
         tile_regs_release();
 #else
-#ifdef GATE_POLY
+#if defined(GATE_LUT2) && GATE_LUT2
+        gate_lut2z60_init();
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_lut2z_tile<G>(j);
+        }
+#elif defined(GATE_POLY)
         for (uint32_t j = 0; j < G; ++j) {
             gate_poly_tile<GATE_POLY, G>(j);
         }
