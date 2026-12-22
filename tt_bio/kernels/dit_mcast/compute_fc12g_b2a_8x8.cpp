@@ -11,12 +11,24 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
+#ifdef FC12G_SILU_POLY
+#ifndef WS_PACK_SILU
+#define WS_PACK_SILU 1
+#endif
+#ifndef WS_SILU_LUT2
+#define WS_SILU_LUT2 1
+#endif
+#include "../trimul_gin_moved/sigmoid_poly.hpp"
+#else
 #ifdef TRISC_PACK
 #include "llk_math_eltwise_unary_sfpu_silu.h"
 #endif
+#endif
 #ifdef MM_GRES_SIG
 #ifdef MM_GRES_SIG_BF16
+#ifndef FC12G_SILU_POLY
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
+#endif
 #else
 #include "../dit_ew_f32/dit_ew_sfpu.hpp"
 #endif
@@ -62,9 +74,15 @@ static inline void _fc12g_mm_2x3_pack_gate(
                     PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK),
                                      p_stall::STALL_ON_ZERO));
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#ifdef FC12G_SILU_POLY
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        silu_lut2_tile_pack_nostall(c);
+                    }
+#else
                     for (uint32_t c = 0; c < 3; ++c) {
                         PACK((llk_math_eltwise_unary_sfpu_silu<true, DST_ACCUM_MODE>(c)));
                     }
+#endif
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                 }
                 tile_regs_wait();
@@ -114,9 +132,15 @@ static inline void _fc12g_mm_2x3_fpu(
             PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK),
                              p_stall::STALL_ON_ZERO));
             PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#ifdef FC12G_SILU_POLY
+            for (uint32_t c = 0; c < 3; ++c) {
+                silu_lut2_tile_pack_nostall(c);
+            }
+#else
             for (uint32_t c = 0; c < 3; ++c) {
                 PACK((llk_math_eltwise_unary_sfpu_silu<true, DST_ACCUM_MODE>(c)));
             }
+#endif
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         }
         tile_regs_wait();
@@ -146,7 +170,11 @@ void kernel_main() {
     constexpr uint32_t cb_tmp     = tt::CBIndex::c_12; // 6t bf16 (p=1/p=2 scratch so cb_b_local only gets final p=2!)
 
     mm_block_init(cb_a, cb_w1, cb_gate1, false, 3, 1, KB1);
+#ifdef FC12G_SILU_POLY
+    silu_lut2_init_pack();
+#else
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
+#endif
 
     // ================= STAGE 1: fc12g (2 sub-cols x 3 products) =================
     for (uint32_t sc = 0; sc < 2; ++sc) {
@@ -236,7 +264,11 @@ void kernel_main() {
     pack_reconfig_data_format(cb_sig2);
     copy_tile_to_dst_init_short(cb_gate2);
 #ifdef MM_GRES_SIG_BF16
+#ifdef MM_GRES_SIG_POLY
+    sigmoid_poly_init<2>();
+#else
     MATH((llk_math_eltwise_unary_sfpu_sigmoid_init<false>()));
+#endif
 #else
     MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
 #endif
@@ -245,8 +277,14 @@ void kernel_main() {
         tile_regs_acquire();
         for (uint32_t c = 0; c < 3; ++c) copy_tile(cb_gate2, o_off + c, c);
 #ifdef MM_GRES_SIG_BF16
+#ifdef MM_GRES_SIG_POLY
+        sigmoid_poly_init<2>();
+        for (uint32_t c = 0; c < 3; ++c)
+            sigmoid_poly_tile_noinit<2>(c);
+#else
         for (uint32_t c = 0; c < 3; ++c)
             MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(c, VectorMode::RC)));
+#endif
 #else
         for (uint32_t c = 0; c < 3; ++c) dit_ew_f32_tile<0, 0, 2>(c);
 #endif
