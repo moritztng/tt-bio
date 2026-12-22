@@ -243,3 +243,47 @@ def test_t2_wh_h3_m4_scope_and_cb_budget(monkeypatch):
                              ln_fused=1, rt_alias=True, drop_var=True, mr_alias=True, xc_p_alias=True)
     assert cb_b == 1_159_168
     assert cb_b <= 1_186_110
+
+
+def test_t2pk_would_serve_single_def_and_wh_h3_m4(monkeypatch):
+    import ast
+    import inspect
+
+    src = (ROOT / "tt_bio/trimul_tail.py").read_text()
+    tree = ast.parse(src)
+    defs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "t2pk_would_serve"]
+    assert len(defs) == 1, f"expected 1 t2pk_would_serve def, found {len(defs)}"
+
+    sig = inspect.signature(TT.t2pk_would_serve)
+    assert "wdt" in sig.parameters
+    assert "check_free_l1" in sig.parameters
+
+    ttnn = pytest.importorskip("ttnn")
+
+    class _Dummy:
+        def __init__(self, dtype, mem_cfg):
+            self.dtype = dtype
+            self._mem_cfg = mem_cfg
+
+        def memory_config(self):
+            return self._mem_cfg
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 1_461_248)
+    monkeypatch.setattr(T, "get_device", lambda: object())
+    monkeypatch.setattr(TT, "_t2_free_l1", lambda dev: 1_461_248)
+
+    g = _Dummy(ttnn.bfloat8_b, ttnn.DRAM_MEMORY_CONFIG)
+    resid = _Dummy(ttnn.bfloat8_b, ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(frozenset({"trimul_t2pk", "t2_wh_h3_m4", "t2_ln_nogb"})):
+        monkeypatch.setattr(TT, "T2PK_MIN_BAL", 0.85)
+        assert TT.t2pk_would_serve(1, 352, 8, 12, (8, 9), ttnn.bfloat8_b, g, resid,
+                                   no_gb=True, check_free_l1=True, wdt=ttnn.bfloat8_b) is False
+        monkeypatch.setattr(TT, "T2PK_MIN_BAL", 0.84)
+        assert TT.t2pk_would_serve(1, 352, 8, 12, (8, 9), ttnn.bfloat8_b, g, resid,
+                                   no_gb=True, check_free_l1=True, wdt=ttnn.bfloat8_b) is True
+        # Ensure _t2_free_l1 is honored (tight free L1 rejects without raising).
+        monkeypatch.setattr(TT, "_t2_free_l1", lambda dev: 100_000)
+        assert TT.t2pk_would_serve(1, 352, 8, 12, (8, 9), ttnn.bfloat8_b, g, resid,
+                                   no_gb=True, check_free_l1=True, wdt=ttnn.bfloat8_b) is False
+
