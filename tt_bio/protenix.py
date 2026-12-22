@@ -27,6 +27,8 @@ scripts/protenix_predict.py -> PDB). Remaining (packaging): data-pipeline vendor
 """
 import gc
 import math
+import contextlib
+import importlib
 import os
 import re
 import sys
@@ -571,7 +573,8 @@ def _under_size_levers(method):
         nt = int(f["atom_to_token_idx"].max()) + 1
         base, size = getattr(self, "_levers", frozenset()), getattr(self, "_size_levers", frozenset())
         big = size and -(-nt // TOKEN_PAD_MULTIPLE) * TOKEN_PAD_MULTIPLE >= SIZE_LEVERS_MIN_TOKENS
-        with _T.levers(base | size if big else base):
+        scope = self.mol1_bh_fast_scope() if hasattr(self, "mol1_bh_fast_scope") else contextlib.nullcontext()
+        with _T.levers(base | size if big else base), scope:
             return method(self, feats, *a, **kw)
     return run
 
@@ -630,11 +633,56 @@ MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MO
 # fused QKV/SDPA read paths, matching OpenDDE v2 BH_FAST_LEVERS (05c162718).
 # cfcb_512 --fast (160 W, AICLK 1346.5/1306 MHz): B=1 9.508 -> 8.720 s (2.537x vs 8x A100),
 # B=4 fold_many 8.198 -> 7.951 s/fold (2.782x vs 8x A100). Evidence: state/bxf/MOL1-25X.md.
+_DIT_MC_LOFI = False
+_DIT_FC12G_W8 = False
+_ZB_BF16 = False
+_MOL1_BH_FAST_3X = frozenset({
+    "dit_bias8", "dit_cond_l1", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
+    "dit_lofi", "dit_qkvg_104", "dit_w8", "pair_bfp8z",
+    "t2_pk_mb4", "t2_sbw4",
+    "triatt_ln_b8", "triatt_ln_b8g", "triatt_lofi",
+    "trimul_sig_lut2", "trimul_skip_ones_mask", "trimul_t1_gwrp4",
+    "trimul_t1_lut2z", "trimul_t1_or", "trimul_t1_wpair", "trimul_t1_xn8",
+    "trimul_t2_wmc", "trimul_t2pk",
+    "ws_hsplit_mmred", "ws_hsplit_seed",
+})
+_MOL1_BH_FAST_T1_NB = {(12, 16, 12): 8, (16, 32, 16): 8, (10, 20, 10): 8, (14, 28, 14): 8}
+_MOL1_BH_FAST_KNOBS = (
+    ("protenix", "_DIT_MC_LOFI", True),
+    ("protenix", "_DIT_FC12G_W8", True),
+    ("protenix", "_ZB_BF16", True),
+    ("tenstorrent", "_DIT_QKVG_LOFI", True),
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("triatt_sdpa_tail", "PACK_H16_EXTRA", True),
+    ("triatt_sdpa_tail", "PACK_H14_EXTRA", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("pair_swiglu_ws", "HSPLIT_EQUAL_H", 20),
+    ("pair_transpose", "PAIR_TRANSPOSE_SPLIT", 6),
+    ("pair_transpose", "PAIR_TRANSPOSE_SPLIT_WIDE", 6),
+    ("bmm_res", "W_TRID", True),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("trimul_tail", "T2PK_ROT", True),
+    ("trimul_tail", "T2_RETILE_BATCH", 1),
+    ("trimul_tail", "T2_DROP_VAR", 1),
+    ("trimul_tail", "T1_LN_FUSED", 3),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_WFL", 1),
+    ("trimul_tail", "T2_XPACE", 2),
+    ("trimul_tail", "T2_GPACE", 2),
+    ("trimul_tail", "T2_WPACE", 2),
+    ("triatt_sdpa_tail", "READ_PACE", 16),
+    ("triatt_ln", "BBLK", 4),
+)
+# Drop triatt_ln_b8/b8g on trunk blocks [28, 48): preserves 9W8A accuracy (w97/w105 2-seed mean 0.8862)
+# while keeping more trunk blocks in b8 (w94/w105).
+_MOL1_BH_TAIL_DROP = (28, frozenset({"triatt_ln_b8", "triatt_ln_b8g"}))
 MOL1_BH_FAST = (FAST_LEVERS - {"dit_b8"}) | frozenset({
     "trimul_t1_wstream", "ws_hsplit_wmc", "triatt_tail_pg", "triatt_stream",
     "ws_lofi", "trimul_t1_lofi", "trimul_bres_lofi", "trimul_t2_lofi",
     "dit_gres_96", "dit_fc12g_b2a_96", "dit_act_l1", "dit_act_l1_tok",
-    "dit_qkvf_h2", "dit_sdpa_rd"})
+    "dit_qkvf_h2", "dit_sdpa_rd", "trimul_bres_bh_dram"}) | _MOL1_BH_FAST_3X
 from .eltwise_fusion import scale_add, norm_residual, gated_add
 
 
@@ -1364,16 +1412,42 @@ class AtomTransformer(_KeyedWeights, Module):
         lead = -(-self.PAD_LEFT // nq) * nq
         return lead, -(-(lead - self.PAD_LEFT + self.N_KEYS) // nq) * nq
 
-    def _superset_bias(self, z, mask_trunked, nb):
+    def _superset_bias(self, z, mask_trunked, nb, mask_cache=None):
         """Pair bias z (B*nb, H, nq, nk) + window validity (B'*nb, nq, nk, host) -> the superset
         bias (B, H*nb, nq, W), heads-major to match `_attention_superset`'s scores.
 
-        Built on the host from the device z: once per fold, and the key-axis shift by 16 is not a
-        tile-aligned pad on the device. Valid entries keep z's exact value. For the fused SDPA the
-        bias is pre-divided by the scale, which that kernel applies to the mask too."""
+        Uses an on-device pad+mask path (zero to_torch syncs) when B == 1 and fused SDPA is
+        active, sharing the uploaded validity mask across blocks via `mask_cache`. Falls back to
+        the host path otherwise. Valid entries keep z's exact value; invalid entries get -1e4*scale."""
         H, nq, nk = self.N_HEADS, self.N_QUERIES, self.N_KEYS
         lead, W = self._superset()
         sl = lead - self.PAD_LEFT
+        B = z.shape[0] // nb
+        if mask_cache is not None and B == 1 and (self._sdpa or self._sdpa32):
+            scale = float(self.HEAD_DIM ** 0.5)
+            out_dtype = ttnn.bfloat16 if self._sdpa else z.dtype
+            neg_val = -1e4 * scale
+            mkey = (id(mask_trunked), B, nb, H, nq, nk, sl, W, scale, str(out_dtype))
+            pair = mask_cache.get(mkey)
+            if pair is None:
+                valid = (mask_trunked.float() >= 0.5).float().reshape(B, 1, nb, nq, nk)
+                valid_w = torch.nn.functional.pad(valid, (sl, W - nk - sl), value=0.0)
+                valid_h = valid_w.expand(B, H, nb, nq, W).reshape(B, H * nb, nq, W).contiguous()
+                inv_h = (1.0 - valid_h) * neg_val
+                v_dev = ttnn.from_torch(valid_h, dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+                i_dev = ttnn.from_torch(inv_h, dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+                pair = (v_dev, i_dev)
+                mask_cache[mkey] = pair
+            v_dev, i_dev = pair
+            zt = ttnn.reshape(ttnn.permute(z, (1, 0, 2, 3)), (1, H * nb, nq, nk))
+            zrm = ttnn.to_layout(zt, ttnn.ROW_MAJOR_LAYOUT)
+            zpad = ttnn.pad(zrm, [(0, 0), (0, 0), (0, 0), (sl, W - nk - sl)], 0.0)
+            zpad_t = ttnn.to_layout(zpad, ttnn.TILE_LAYOUT)
+            if out_dtype != zpad_t.dtype:
+                zpad_t = ttnn.typecast(zpad_t, out_dtype)
+            zpad_t = ttnn.clamp(zpad_t, min=-1e4)
+            z_sc = ttnn.multiply(zpad_t, scale)
+            return ttnn.add(ttnn.multiply(z_sc, v_dev), i_dev)
         zh = ttnn.to_torch(z).float()
         B = zh.shape[0] // nb
         pad = torch.where(mask_trunked.float() < 0.5, -1e9, 0.0).reshape(-1, nb, 1, nq, nk)
@@ -1598,7 +1672,7 @@ class AtomTransformer(_KeyedWeights, Module):
                           torch.zeros_like(mask_trunked)).unsqueeze(1)  # (nb,1,nq,nk)
         return ttnn.from_torch(pad, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype)
 
-    def precompute_biases(self, p, mask_trunked):
+    def precompute_biases(self, p, mask_trunked, mask_cache=None):
         """Per-block atom-pair bias + the pad bias -- both pure functions of (p, mask_trunked),
         which are FIXED across diffusion sampling steps. Compute once per fold; replay via
         __call__(bias_cache=...) to avoid recomputing them every step (24->1 per fold)."""
@@ -1606,7 +1680,7 @@ class AtomTransformer(_KeyedWeights, Module):
                  for b in range(self.n_blocks)]
         if _ATOM_SUPERSET:
             # The pad bias is folded into each block's superset bias; merge_conds reads None.
-            zs = [self._superset_bias(z, mask_trunked, mask_trunked.shape[0]) for z in z_pre]
+            zs = [self._superset_bias(z, mask_trunked, mask_trunked.shape[0], mask_cache=mask_cache) for z in z_pre]
             for z in z_pre:
                 ttnn.deallocate(z)
             return (zs, None)
@@ -2118,7 +2192,14 @@ class DiffusionModule(_KeyedWeights):
                     and tuple(self._w[Cc + "linear_nobias_a1.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_a2.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_b.weight"].shape) == (768, 1536)):
-                self._dit_w2_12(Cc, self._dit_dtype) if fc12g_96 else self._dit_w2_8(Cc, ttnn.bfloat8_b)
+                if fc12g_96:
+                    _fc_w_dt = (ttnn.bfloat8_b if (_T.lever("dit_w8") and (_DIT_FC12G_W8 or os.environ.get("TT_BIO_DIT_FC12G_W8") == "1"))
+                                else self._dit_dtype)
+                    self._dit_w2_12(Cc, _fc_w_dt)
+                    if _fc_w_dt != self._dit_dtype:
+                        self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
+                else:
+                    self._dit_w2_8(Cc, ttnn.bfloat8_b)
 
 
     def _up_dit(self, t):
@@ -2204,8 +2285,14 @@ class DiffusionModule(_KeyedWeights):
         # atom-transformer (enc + dec) pair/pad biases: pure functions of p (=p_dev, fixed) and
         # the window mask -> precompute once; replayed every step via bias_cache.
         mtf = cond["mask_trunked"].float()
-        cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf)
-        cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf)
+        _mc = {}
+        try:
+            cond["atxE_bias"] = self.atxE.precompute_biases(cond["p_dev"], mtf, mask_cache=_mc)
+            cond["atxD_bias"] = self.atxD.precompute_biases(cond["p_dev"], mtf, mask_cache=_mc)
+        finally:
+            for _v, _i in _mc.values():
+                ttnn.deallocate(_v)
+                ttnn.deallocate(_i)
         if compute_terms:
             self._atom_terms(cond)
 
@@ -2380,6 +2467,21 @@ class DiffusionModule(_KeyedWeights):
                 pass
             self._trace = None
 
+    def _release_edm_trace(self):
+        tr = getattr(self, "_edm_persist_trace", None)
+        if tr is None:
+            return
+        self._edm_persist_trace = None
+        try:
+            ttnn.release_trace(self.dev, tr["tid"])
+        except Exception:
+            pass
+        from .esmc import _free_ttnn_tensors
+        try:
+            _free_ttnn_tensors((tr.get("x_dev"), tr.get("mrow"), tr.get("st_sc"), tr.get("st"), tr.get("cond_slots")))
+        except Exception:
+            pass
+
     @staticmethod
     def _cond_token(cond):
         """Identity token for one fold's conditioning.
@@ -2468,7 +2570,94 @@ class DiffusionModule(_KeyedWeights):
                      if eps_rm else host(eps))
             return (cached[0], cached[1], host(R), host(tr), eps_h)
 
-        x_dev = up(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
+        _COND_KEYS = ("c_la_dev", "ss_base", "Smean_dev", "S_dev", "p_dev",
+                      "atxE_bias", "atxD_bias", "atxE_terms", "atxD_terms", "dit_block_biases")
+
+        def _tree_sig(v):
+            if isinstance(v, ttnn.Tensor):
+                return ("T", tuple(int(d) for d in v.padded_shape), tuple(int(d) for d in v.shape),
+                        v.dtype, v.layout, v.storage_type() == ttnn.StorageType.DEVICE)
+            if isinstance(v, list):
+                return ("L", tuple(_tree_sig(x) for x in v))
+            if isinstance(v, tuple):
+                return ("P", type(v).__name__, tuple(_tree_sig(x) for x in v))
+            if isinstance(v, dict):
+                return ("D", tuple((k, _tree_sig(v[k])) for k in sorted(v)))
+            return ("V", type(v).__name__, v is None)
+
+        def _tree_all_dev(v):
+            if isinstance(v, ttnn.Tensor):
+                return v.storage_type() == ttnn.StorageType.DEVICE
+            if isinstance(v, (list, tuple)):
+                return all(_tree_all_dev(x) for x in v)
+            if isinstance(v, dict):
+                return all(_tree_all_dev(x) for x in v.values())
+            return True
+
+        def _tree_clone(v):
+            if isinstance(v, ttnn.Tensor):
+                return ttnn.clone(v)
+            if isinstance(v, list):
+                return [_tree_clone(x) for x in v]
+            if isinstance(v, tuple):
+                return type(v)(_tree_clone(x) for x in v)
+            if isinstance(v, dict):
+                return {k: _tree_clone(val) for k, val in v.items()}
+            return v
+
+        def _tree_copy(src, dst):
+            if isinstance(src, ttnn.Tensor):
+                ttnn.copy(src, dst)
+                return
+            if isinstance(src, (list, tuple)):
+                for s_i, d_i in zip(src, dst):
+                    _tree_copy(s_i, d_i)
+                return
+            if isinstance(src, dict):
+                for k, s_i in src.items():
+                    _tree_copy(s_i, dst[k])
+
+        # Reusing a captured rollout_device trace across calls corrupted warm folds on Mol-1
+        # (w44_dict_fix warm0=nan vs w45_trace_check no-persist warm0==cold==0.745112 at 7.39 s/f).
+        # Keep the within-fold trace (captured at step 1, replayed for steps 2..n_step-1).
+        can_persist = False and (
+            n_step >= 2
+            and not eps_rm
+            and cond.get("atxE_bias") is not None
+            and cond.get("atxD_bias") is not None
+            and cond.get("dit_block_biases") is not None
+            and _tree_all_dev([cond.get(k) for k in _COND_KEYS])
+        )
+        pkey = None
+        if can_persist:
+            pkey = (M, N, N_real, int(cond["s_inputs"].shape[0]), self.dtype, self._dit_dtype,
+                    tuple(_tree_sig(cond.get(k)) for k in _COND_KEYS))
+
+        x_init_h = host(F.pad(x, (0, 0, 0, pad), value=_pad_poison()) if pad else x)
+        tr_p = getattr(self, "_edm_persist_trace", None)
+        if can_persist and tr_p is not None and tr_p["key"] == pkey:
+            x_dev, mrow, st_sc, st, tid = tr_p["x_dev"], tr_p["mrow"], tr_p["st_sc"], tr_p["st"], tr_p["tid"]
+            try:
+                ttnn.copy_host_to_device_tensor(x_init_h, x_dev)
+                for k_c in _COND_KEYS:
+                    if cond.get(k_c) is not None:
+                        _tree_copy(cond[k_c], tr_p["cond_slots"][k_c])
+                for k in range(n_step):
+                    if progress_fn:
+                        progress_fn("diffusion", step=k, total=n_step)
+                    ins = inputs(k)
+                    for src, dst in zip(ins[0] + list(ins[1:]), st_sc + st):
+                        ttnn.copy_host_to_device_tensor(src, dst)
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                return torch.Tensor(ttnn.to_torch(x_dev)).float().reshape(M, N, 3)[:, :N_real]
+            except Exception:
+                self._release_edm_trace()
+                raise
+
+        if tr_p is not None:
+            self._release_edm_trace()
+
+        x_dev = ttnn.to_device(x_init_h, dev)
         nr_list = cond.get("n_real_atoms_list")
         mrow_h = torch.zeros(M, 1, N)
         if nr_list is not None and len(nr_list) == M:
@@ -2480,6 +2669,13 @@ class DiffusionModule(_KeyedWeights):
         first = inputs(0)
         st_sc = [ttnn.to_device(v, dev) for v in first[0]]
         st = [ttnn.to_device(v, dev) for v in first[1:]]     # fou, R, tr, eps
+
+        cond_slots = None
+        run_cond = cond
+        if can_persist:
+            cond_slots = {k_c: _tree_clone(cond[k_c]) for k_c in _COND_KEYS if cond.get(k_c) is not None}
+            run_cond = dict(cond)
+            run_cond.update(cond_slots)
 
         def stage(ins):
             for src, dst in zip(ins[0] + list(ins[1:]), st_sc + st):
@@ -2507,8 +2703,8 @@ class DiffusionModule(_KeyedWeights):
             r0 = ttnn.multiply(xn, inv_s)
             r, r_own = zero_pad(r0)                             # the denoise reads what an upload holds
             rd = ttnn.typecast(r, self.dtype) if self.dtype != f32 else r
-            out = (self._denoise_device(ttnn.reshape(rd, (N, 3)), fou, cond) if M == 1
-                   else self._denoise_device_m(rd, fou, cond, M))
+            out = (self._denoise_device(ttnn.reshape(rd, (N, 3)), fou, run_cond) if M == 1
+                   else self._denoise_device_m(rd, fou, run_cond, M))
             ru = ttnn.typecast(out, f32) if out.dtype != f32 else out
             if ru is not out:
                 ttnn.deallocate(out)
@@ -2527,6 +2723,7 @@ class DiffusionModule(_KeyedWeights):
                     ttnn.deallocate(y)
 
         tid = None
+        keep_persist = False
         try:
             for k in range(n_step):
                 if progress_fn:
@@ -2550,12 +2747,23 @@ class DiffusionModule(_KeyedWeights):
                             pass
                         ttnn.release_trace(dev, tid)
                         tid = None
-            return torch.Tensor(ttnn.to_torch(x_dev)).float().reshape(M, N, 3)[:, :N_real]
+            out_h = torch.Tensor(ttnn.to_torch(x_dev)).float().reshape(M, N, 3)[:, :N_real]
+            if can_persist and tid is not None:
+                self._edm_persist_trace = {
+                    "key": pkey, "tid": tid, "x_dev": x_dev, "mrow": mrow,
+                    "st_sc": st_sc, "st": st, "cond_slots": cond_slots,
+                }
+                keep_persist = True
+            return out_h
         finally:
-            if tid is not None:
-                ttnn.release_trace(dev, tid)
-            for y in [x_dev, mrow, *st_sc, *st]:
-                ttnn.deallocate(y)
+            if not keep_persist:
+                if tid is not None:
+                    ttnn.release_trace(dev, tid)
+                from .esmc import _free_ttnn_tensors
+                for y in [x_dev, mrow, *st_sc, *st]:
+                    ttnn.deallocate(y)
+                if cond_slots is not None:
+                    _free_ttnn_tensors(cond_slots)
 
     def denoise_traced(self, x_noisy, t_hat, cond):
         """Traced equivalent of denoise (device_dit path), at any sample count M. Falls back
@@ -2642,11 +2850,12 @@ class DiffusionModule(_KeyedWeights):
         z_h = F.layer_norm(pair_z, (pair_z.shape[-1],)).unsqueeze(0).contiguous()
         return _T.upload(z_h, ttnn.bfloat16 if _T.lever("dit_z16") else self._dit_dtype, self.dev)
 
-    def _dit_bias_fused_pack(self):
+    def _dit_bias_fused_pack(self, pre_scale: bool = False):
         """Fold all DiT AttentionPairBias z-norm+linear weights into one (c_z, B*H) matmul.
         Exact identity: (LN(z)*g_i + b_i) @ W_i = LN(z) @ (g_i * W_i) + b_i @ W_i.
+        When pre_scale=True (only safe with extra=None, raw0, not sdpa32), also folds head_dim**-0.5.
         Returns None when any block lacks pair bias or differs in heads/dtype/sdpa32."""
-        key = (len(self._dit), self._dit_dtype, self._dit_sdpa32, self.DIT_N_HEADS)
+        key = (len(self._dit), self._dit_dtype, self._dit_sdpa32, self.DIT_N_HEADS, bool(pre_scale))
         cache = self.__dict__.setdefault("_dit_bias_fused_cache", {})
         if key in cache:
             return cache[key]
@@ -2684,8 +2893,15 @@ class DiffusionModule(_KeyedWeights):
                 b_cols.append(bw)
             else:
                 b_cols.append(torch.zeros(1, H, dtype=torch.float64))
-        W_all = torch.cat(w_cols, dim=1).to(torch.float32).contiguous()
-        B_all = torch.cat(b_cols, dim=1).to(torch.float32).contiguous() if has_b else None
+        W_f64 = torch.cat(w_cols, dim=1)
+        B_f64 = torch.cat(b_cols, dim=1) if has_b else None
+        if pre_scale and raw0 and not apbs[0].sdpa32:
+            s_hd = apbs[0].head_dim ** -0.5
+            W_f64 = W_f64 * s_hd
+            if B_f64 is not None:
+                B_f64 = B_f64 * s_hd
+        W_all = W_f64.to(torch.float32).contiguous()
+        B_all = B_f64.to(torch.float32).contiguous() if B_f64 is not None else None
         w_tt = ttnn.from_torch(W_all, layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=self._dit_dtype)
         b_tt = (ttnn.from_torch(B_all, layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=self._dit_dtype)
                 if B_all is not None else None)
@@ -2746,7 +2962,7 @@ class DiffusionModule(_KeyedWeights):
             NT = _T.sdpa32_rows(NT)
         # dit_bpad: each bias staged once at the DiT's padded token axis (`_token_dit_device`).
         to = _T.dit_bias_pad_len(NT) if self._dit_bpad else NT
-        one = _T._padded_bytes((1, self.DIT_N_HEADS, to, to),
+        one = _T._padded_bytes((int(z_dev.shape[0]), self.DIT_N_HEADS, to, to),
                                4 if self._dit_dtype == ttnn.float32 else 2)
         reserve = 4 * one
         # Each DRAM reading drains the pipeline, and 48 of them cost a 20-residue fold 100 ms.
@@ -2754,9 +2970,10 @@ class DiffusionModule(_KeyedWeights):
         fits = _T.dram_free() >= reserve + len(self._dit) * one
         place = (lambda b, reserve: b) if fits else _T.place_by_reserve
         fused_pack = None
+        pre_scale_ok = (extra is None and not self._dit_sdpa32)
         if (fits and len(self._dit) >= 2
                 and _T.dram_free() >= reserve + 3 * len(self._dit) * one):
-            fused_pack = self._dit_bias_fused_pack()
+            fused_pack = self._dit_bias_fused_pack(pre_scale=pre_scale_ok)
         if fused_pack is not None:
             w_tt, b_tt, raw0, head_dim0, sdpa32_0 = fused_pack
             H = self.DIT_N_HEADS
@@ -2785,7 +3002,7 @@ class DiffusionModule(_KeyedWeights):
                         ttnn.deallocate(b_p)
                         b_p = b_m
                     b_p = _T.sdpa32_mask_lowp(b_p)
-                else:
+                elif not pre_scale_ok:
                     b_m = ttnn.multiply(b_p, head_dim0 ** -0.5)
                     ttnn.deallocate(b_p)
                     b_p = b_m
@@ -2922,10 +3139,16 @@ class DiffusionModule(_KeyedWeights):
                     and int(self._w[Cc + "linear_nobias_a2.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
                 from . import dit_mcast
-                w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=self._dit_dtype)
-                          if self._dit_fp32 else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
-                          else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4))
+                _fc_w_dt = (ttnn.bfloat8_b if (_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
+                                                and (_DIT_FC12G_W8 or os.environ.get("TT_BIO_DIT_FC12G_W8") == "1"))
+                            else self._dit_dtype)
+                w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
+                          if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
+                          else wtt(Cc + "linear_nobias_b.weight"))
+                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and _T.lever("dit_lofi")
+                                                     and (_DIT_MC_LOFI or os.environ.get("TT_BIO_DIT_MC_LOFI") == "1"))
+                          else (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
+                                else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4)))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
                 fc_ckc = (ckc_b if (bool(getattr(ckc_b, "fp32_dest_acc_en", False))
                                     and getattr(ckc_b, "math_fidelity", None) == fc_fid)
@@ -2935,13 +3158,22 @@ class DiffusionModule(_KeyedWeights):
                               fp32_dest_acc_en=True, packer_l1_acc=True))
                 _gw = W(wide[2], 2 * _bi + 1)
                 if _use_fc12_96:
-                    w2_12 = self._dit_w2_12(Cc, self._dit_dtype)
-                    fused_fc12 = dit_mcast.fc12g_b2a_8x12(
+                    w2_12 = self._dit_w2_12(Cc, _fc_w_dt)
+                    import os as _os_f12
+                    _f12_10x12 = _T.lever("dit_fc12g_b2a_120") or _os_f12.environ.get("TT_BIO_DIT_10X12") == "1"
+                    fused_fc12 = (dit_mcast.fc12g_b2a_10x12 if _f12_10x12 else dit_mcast.fc12g_b2a_8x12)(
                         an2, w2_12, w_b_fc, tuple(_gw), ao, fc_ckc,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         exact_partials=not _T.lever("dit_fc12g_f32"),
                         mul_fpu=_T.lever("dit_fc12g_fpu"),
                         two_prod=True)
+                    if fused_fc12 is None and _f12_10x12:
+                        fused_fc12 = dit_mcast.fc12g_b2a_8x12(
+                            an2, w2_12, w_b_fc, tuple(_gw), ao, fc_ckc,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            exact_partials=not _T.lever("dit_fc12g_f32"),
+                            mul_fpu=_T.lever("dit_fc12g_fpu"),
+                            two_prod=True)
                 else:
                     # fc12g_b2a_8x8 requires mul_fpu=True on WH (FP32 DST + FPU ELWMUL) and bfp8 weights for m_chunks>1.
                     w2_8 = self._dit_w2_8(Cc, ttnn.bfloat8_b)
@@ -3497,7 +3729,7 @@ class ConfidenceHead:
         return [f.result() for f in self.confidence_device_reads(s_inputs, s_trunk, z_base_dev, coords, feats,
                                                                  keep_logits)]
 
-    def confidence_device_reads(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
+    def confidence_device_reads(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False, post_submit=None):
         """One host-lane Future of `confidence_device`'s dict for each of `coords`. On return every sample is
         read off the chip and the device is free; the lane may still be post-processing.
         Sample k+1 is enqueued before sample k is read,
@@ -3519,7 +3751,7 @@ class ConfidenceHead:
             reads = [hostlane.read(t) for t in logits]
             for t in logits:
                 ttnn.deallocate(t)
-            confs.append(hostlane.submit(self._postprocess_read, reads, self._dev_res["s_t_h"], feats, keep_logits))
+            confs.append((post_submit or hostlane.submit)(self._postprocess_read, reads, self._dev_res["s_t_h"], feats, keep_logits))
 
         for c in coords:
             logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
@@ -3664,7 +3896,7 @@ class ConfidenceHead:
         out.update(self._chain_confidence(pae_logits, feats.get("asym_id"), probs=probs))
         if keep_logits:
             out.update(pae_logits=pae_logits.float(), pde_logits=pde_logits.float(),
-                       plddt_logits=plddt_logits.float())
+                       plddt_logits=plddt_logits.float(), _pae_prob=probs)
         return out
 
     @staticmethod
@@ -3927,9 +4159,47 @@ class Protenix:
         self.distogram_grid = distogram_grid
         self._levers = _TT.parse_levers(levers or ())
         self._size_levers = frozenset(size_levers) - self._levers
-        with _TT.levers(self._levers, also=self._size_levers):
+        _widths = Trunk._pair_widths(model_state_dict)
+        self._mol1_bh_fast_knobs = (
+            not _TT.is_wormhole()
+            and bool(_widths and _widths <= WS_NORMAL_WIDTHS and 448 in _widths)
+            and _MOL1_BH_FAST_3X <= self._levers
+        )
+        with _TT.levers(self._levers, also=self._size_levers), self.mol1_bh_fast_scope():
             self._build(model_state_dict, compute_kernel_config, device, c_z, msa_update_first,
                         diffusion_fp32, gated_move, softmax_scope)
+
+    @contextlib.contextmanager
+    def mol1_bh_fast_scope(self):
+        """Apply verified Mol-1 Blackhole --fast module knobs for the duration of a build or fold."""
+        if not getattr(self, "_mol1_bh_fast_knobs", False):
+            yield
+            return
+        saved = []
+        for mod_name, attr, value in _MOL1_BH_FAST_KNOBS:
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+            saved.append((mod, attr, getattr(mod, attr)))
+            setattr(mod, attr, value)
+        tt_mod = importlib.import_module("tt_bio.trimul_tail")
+        prev_nb = tt_mod.T1_NB
+        saved.append((tt_mod, "T1_NB", prev_nb))
+        tt_mod.T1_NB = {**dict(prev_nb), **_MOL1_BH_FAST_T1_NB}
+        tal_mod = importlib.import_module("tt_bio.triatt_ln")
+        saved.append((tal_mod, "LN_FIDELITY", tal_mod.LN_FIDELITY))
+        tal_mod.LN_FIDELITY = ttnn.MathFidelity.LoFi
+        trunk = getattr(self, "trunk", None)
+        pf = getattr(trunk, "PF", None) if trunk is not None else None
+        if pf is not None and len(pf.blocks) >= _MOL1_BH_TAIL_DROP[0]:
+            start, drop = _MOL1_BH_TAIL_DROP
+            for i in range(start, len(pf.blocks)):
+                blk = pf.blocks[i]
+                saved.append((blk, "drop_levers", blk.drop_levers))
+                blk.drop_levers = drop
+        try:
+            yield
+        finally:
+            for mod, attr, prev in reversed(saved):
+                setattr(mod, attr, prev)
 
     def _build(self, model_state_dict, compute_kernel_config, device, c_z, msa_update_first,
                diffusion_fp32, gated_move, softmax_scope):
@@ -4123,40 +4393,10 @@ class Protenix:
         return dict(N=N, NT=NT, nb=nb, nq=nq, nk=nk, f_in=f_in, d=d, v=v, invd=invd,
                     mt=mt.float(), a2t=a2t, S=S, ref_charge_asinh=torch.arcsinh(feats["ref_charge"]).reshape(N, 1))
 
-    def _paircond_relp_pack_codes(self, code, pdt):
-        """Build `(idx_int32 [N, W], table_bf16)` (bf16) or `(idx_int32, hi_bf16, lo_bf16)` (fp32)
-        from packed 139-channel AF3 relative-position codes (`52272` = all-zero pad)."""
-        w_key = "diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight"
-        w = self._w.get(w_key)
-        if w is None or int(w.shape[1]) != 139 or _pad_poison() != 0.0:
-            return None
-        uniq, inv = torch.unique(code.reshape(-1), return_inverse=True)
-        U = int(uniq.shape[0])
-        oh = torch.zeros(U, 139, dtype=torch.float32)
-        valid = uniq < 52272
-        if valid.any():
-            u = uniq[valid]
-            d_u = u % 6; u = u // 6
-            c_u = u % 2; u = u // 2
-            b_u = u % 66
-            a_u = u // 66
-            rows = torch.nonzero(valid, as_tuple=False).squeeze(-1)
-            oh[rows, a_u] = 1.0
-            oh[rows, 66 + b_u] = 1.0
-            oh[rows, 132] = c_u.float()
-            oh[rows, 133 + d_u] = 1.0
-        idx = inv.reshape(code.shape[0], code.shape[1]).to(torch.int32).contiguous()
-        if pdt == ttnn.bfloat16:
-            table = (oh @ w.to(torch.bfloat16).float().t()).to(torch.bfloat16).contiguous()
-            return (idx, table)
-        t32 = oh @ w.float().t()
-        hi = t32.to(torch.bfloat16).contiguous()
-        lo = (t32 - hi.float()).to(torch.bfloat16).contiguous()
-        return (idx, hi, lo)
-
-    def _paircond_relp_from_feats(self, feats, Nw, pdt):
-        """Build `relp_gather` tables directly from the 5 1D integer feature vectors without ever
-        allocating the `[Nw, Nw, 139]` one-hot tensor (583 MB at Nw=1024)."""
+    @staticmethod
+    def _relp_codes_from_feats(feats, Nw):
+        """Packed 139-channel AF3 relative-position codes `[Nw, Nw]` int64 (`52272` = zero pad)
+        built directly from the 5 1D integer feature vectors without allocating `[Nw, Nw, 139]`."""
         if _pad_poison() != 0.0:
             return None
         ai = feats["asym_id"].to(torch.int64)
@@ -4177,6 +4417,51 @@ class Protenix:
             padded = torch.full((Nw, Nw), 52272, dtype=torch.int64)
             padded[:Ns, :Ns] = code
             code = padded
+        return code
+
+    @staticmethod
+    def _relp_decode_unique(code):
+        """Decode packed relative-position codes `[N, W]` into `(idx_int32 [N, W], oh_f32 [U, 139])`."""
+        uniq, inv = torch.unique(code.reshape(-1), return_inverse=True)
+        U = int(uniq.shape[0])
+        oh = torch.zeros(U, 139, dtype=torch.float32)
+        valid = uniq < 52272
+        if valid.any():
+            u = uniq[valid]
+            d_u = u % 6; u = u // 6
+            c_u = u % 2; u = u // 2
+            b_u = u % 66
+            a_u = u // 66
+            rows = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+            oh[rows, a_u] = 1.0
+            oh[rows, 66 + b_u] = 1.0
+            oh[rows, 132] = c_u.float()
+            oh[rows, 133 + d_u] = 1.0
+        idx = inv.reshape(code.shape[0], code.shape[1]).to(torch.int32).contiguous()
+        return idx, oh
+
+    def _paircond_relp_pack_codes(self, code, pdt):
+        """Build `(idx_int32 [N, W], table_bf16)` (bf16) or `(idx_int32, hi_bf16, lo_bf16)` (fp32)
+        from packed 139-channel AF3 relative-position codes (`52272` = all-zero pad)."""
+        w_key = "diffusion_module.diffusion_conditioning.relpe.linear_no_bias.weight"
+        w = self._w.get(w_key)
+        if w is None or int(w.shape[1]) != 139 or _pad_poison() != 0.0:
+            return None
+        idx, oh = Protenix._relp_decode_unique(code)
+        if pdt == ttnn.bfloat16:
+            table = (oh @ w.to(torch.bfloat16).float().t()).to(torch.bfloat16).contiguous()
+            return (idx, table)
+        t32 = oh @ w.float().t()
+        hi = t32.to(torch.bfloat16).contiguous()
+        lo = (t32 - hi.float()).to(torch.bfloat16).contiguous()
+        return (idx, hi, lo)
+
+    def _paircond_relp_from_feats(self, feats, Nw, pdt):
+        """Build `relp_gather` tables directly from the 5 1D integer feature vectors without ever
+        allocating the `[Nw, Nw, 139]` one-hot tensor (583 MB at Nw=1024)."""
+        code = Protenix._relp_codes_from_feats(feats, Nw)
+        if code is None:
+            return None
         return self._paircond_relp_pack_codes(code, pdt)
 
     def _paircond_relp_index(self, relp, pdt=None):
@@ -4456,10 +4741,14 @@ class Protenix:
         E = "diffusion_module.atom_attention_encoder."
         ln = ttnn.layer_norm(pz, epsilon=1e-5, compute_kernel_config=D._dit_ckc)
         ttnn.deallocate(pz)
-        w = (self._w[E + "linear_no_bias_z.weight"].float() * self._w[E + "layernorm_z.weight"].float()).t()
-        w_tt = ttnn.from_torch(w.contiguous(), dtype=D._dit_dtype, layout=ttnn.TILE_LAYOUT, device=D.dev)
+        w_cache = self.__dict__.setdefault("_pair_z_seam_w_cache", {})
+        w_key = (id(D.dev), D._dit_dtype)
+        w_tt = w_cache.get(w_key)
+        if w_tt is None or not w_tt.is_allocated():
+            w = (self._w[E + "linear_no_bias_z.weight"].float() * self._w[E + "layernorm_z.weight"].float()).t()
+            w_tt = ttnn.from_torch(w.contiguous(), dtype=D._dit_dtype, layout=ttnn.TILE_LAYOUT, device=D.dev)
+            w_cache[w_key] = w_tt
         zt = ttnn.linear(ln, w_tt, compute_kernel_config=D._dit_ckc, dtype=ttnn.float32)
-        ttnn.deallocate(w_tt)
         ztok = torch.Tensor(_T.download(zt)).float().reshape(NT, NT, -1)
         ttnn.deallocate(zt)
         return self._plm_gather(ztok, a2t, nb), {"pair_z": None, "dit_z": ln}
@@ -4482,6 +4771,9 @@ class Protenix:
         `seed` may be one int/None or a length-B sequence of per-member seeds, so member b
         sees exactly the noise fold(feats_list[b], seed=seed[b]) would have drawn alone.
         """
+        if trace:
+            import tt_bio.tenstorrent as _TTd
+            _TTd.require_trace_region("fold_many(trace=True)")
         B = len(feats_list)
         member_seeds = list(seed) if isinstance(seed, (list, tuple)) else [seed] * B
         if len(member_seeds) != B:
@@ -4505,12 +4797,24 @@ class Protenix:
         conds, auxs = [], []
         merged = None
         try:
+            # Pipeline member b+1's host-only trunk inputs behind member b's trunk on hostlane.
+            next_th = hostlane.submit(self._trunk_host_inputs, feats_list[0],
+                                      int(feats_list[0]["atom_to_token_idx"].max()) + 1)
             for b, feats in enumerate(feats_list):
+                pre_th = next_th
+                if b + 1 < B:
+                    nf = feats_list[b + 1]
+                    next_th = hostlane.submit(self._trunk_host_inputs, nf,
+                                              int(nf["atom_to_token_idx"].max()) + 1)
+                else:
+                    next_th = None
                 cond, aux = self._trunk_cond(
                     feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=member_seeds[b],
                     return_confidence=return_confidence,
-                    want_distogram=bool(distogram or return_logits),
+                    want_distogram=bool(distogram),
+                    want_contact=bool(return_logits and not distogram),
                     dev_z_budget=B,
+                    pre_trunk_host=pre_th,
                 )
                 # Materialize per-block DiT biases per member so dit_z leaves DRAM before the next trunk.
                 if self.diffusion.device_dit and cond.get("dit_z") is not None and "dit_block_biases" not in cond:
@@ -4529,9 +4833,10 @@ class Protenix:
                 conds.append(cond)
                 auxs.append(aux)
             merged = merge_conds(self.diffusion, conds)
+            N = auxs[0]["N"]
+            merged["_same_n_real"] = all(a["N"] == N for a in auxs)
             _free_merged_conds(merged, conds)
             conds.clear()
-            N = auxs[0]["N"]
             # One batched forward per step: the merged conditioning covers all B members, so the
             # per-step chunking knob (max_parallel_samples) does not apply here -- a chunk would
             # slice the coordinate stream but not the conditioning. DRAM is the limit on B.
@@ -4554,20 +4859,70 @@ class Protenix:
             return out
         if progress_fn:
             progress_fn("confidence")
-        conf_items = []
-        for b in range(B):
-            ax = auxs[b]
-            zb = ax["z_base"]
-            if zb is not None:
-                zv = zb.result() if hasattr(zb, "result") else zb
-                zb = hostlane.done(_T.host_unpark(zv)) if zv is not None else None
-            conf_items.append(self._confidences(
-                ax["s_inputs"], ax["s_trunk"], ax["z_trunk"], zb,
-                [out[b][0]], feats_list[b], keep_logits=return_logits,
-                distogram=distogram, later=confidence_later, pre_dist=ax["pre_dist"]))
-        if confidence_later:
-            return out, (lambda items=conf_items: [fn()[0] for fn in items])
-        return out, [c[0] for c in conf_items]
+        if not distogram and not confidence_later:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, B), thread_name_prefix="tt-bio-conf-post") as _cpool:
+                _ps = (lambda fn, *a, **kw: _cpool.submit(hostlane.beside(fn), *a, **kw)) if hostlane.enabled() else None
+                contacts = []
+                if return_logits:
+                    from .protenix_output import contact_probs
+                    for b in range(B):
+                        _pc = auxs[b].get("pre_contact")
+                        if _pc is not None:
+                            contacts.append(_pc)
+                            continue
+                        _pd = auxs[b].get("pre_dist")
+                        _zt_fut = auxs[b]["z_trunk"]
+                        _dist = (_pd if _pd is not None else hostlane.submit(
+                            lambda _f=_zt_fut: self.distogram_logits(_f.result())))
+                        contacts.append(hostlane.submit(
+                            lambda _d=_dist: contact_probs(_d.result(), grid=self.distogram_grid)))
+                conf_futs = [self._confidence_enqueue(
+                    auxs[b], feats_list[b], out[b][0],
+                    post_submit=_ps, keep_logits=return_logits) for b in range(B)]
+                confs = [f.result() for f in conf_futs]
+                if return_logits:
+                    for b, c in enumerate(confs):
+                        c["contact_probs"] = contacts[b].result()
+        else:
+            confs = []
+            for b in range(B):
+                aux = auxs[b]
+                res = self._confidences(
+                    aux["s_inputs"], aux["s_trunk"], aux["z_trunk"], aux.get("z_base"),
+                    [out[b][0]], feats_list[b], keep_logits=return_logits,
+                    distogram=distogram, later=confidence_later, pre_dist=aux.get("pre_dist"))
+                confs.append(res if confidence_later else res[0])
+        return out, confs
+
+    def _confidence_enqueue(self, aux, feats, coords, post_submit=None, keep_logits=False):
+        """Run one prediction's confidence head on device (when enabled) and return a host-lane
+        Future of its confidence dict. Device logits are read off before returning, so resident
+        tensors are freed immediately and host post-processing overlaps the next member."""
+        s_inputs, s_trunk = aux["s_inputs"], aux["s_trunk"]
+        z_base = aux.get("z_base")
+        if z_base is not None:
+            _T.settle_shape_keyed()
+            z_base_dev = self.confidence_head.z_base_upload(z_base.result())
+            try:
+                return self.confidence_head.confidence_device_reads(
+                    s_inputs, s_trunk, z_base_dev, [coords], feats,
+                    keep_logits=keep_logits, post_submit=post_submit)[0]
+            finally:
+                self.confidence_head.drop_device_resident()
+        z_trunk = aux["z_trunk"].result()
+        if self.confidence_head.device_confidence_enabled() and aux["NT"] >= 128:
+            z_base_dev = self.confidence_head.z_base_device(s_inputs, s_trunk, z_trunk)
+            try:
+                return self.confidence_head.confidence_device_reads(
+                    s_inputs, s_trunk, z_base_dev, [coords], feats,
+                    keep_logits=keep_logits, post_submit=post_submit)[0]
+            finally:
+                self.confidence_head.drop_device_resident()
+        if keep_logits:
+            return hostlane.done(self._confidences(
+                s_inputs, s_trunk, hostlane.done(z_trunk), None, [coords], feats, keep_logits=True)[0])
+        return hostlane.done(self.confidence_head.confidence(s_inputs, s_trunk, z_trunk, coords, feats))
 
     def _confidence_for(self, aux, feats, coords):
         """Confidence head for one prediction's coords (N,3). Same device/host split and the
@@ -4591,12 +4946,26 @@ class Protenix:
         return self.confidence_head.confidence(s_inputs, s_trunk, z_trunk, coords, feats)
 
     def _trunk_host_inputs(self, feats, NT):
-        """relp and `Trunk.host_inputs`: the host-only part of the trunk's input, for the lane."""
+        """relp (or prepacked paircond gather tuple) and `Trunk.host_inputs`, for the host lane."""
+        if (_T.lever("relp_gather") and _pad_poison() == 0.0 and "relp" not in feats
+                and getattr(self.trunk.trunk_input, "dtype", ttnn.bfloat16) == ttnn.bfloat16):
+            from .token_axis import pad_amount
+            pad = pad_amount(NT, _token_pad_multiple()) if _token_bucket() else 0
+            Nw = NT + pad
+            code = Protenix._relp_codes_from_feats(feats, Nw)
+            if code is not None:
+                pdt = ttnn.bfloat16 if _T.lever("dit_z16") else self.diffusion.dtype
+                relp_g = self.trunk.trunk_input.relp_index_from_codes(code)
+                relp_pc = self._paircond_relp_pack_codes(code, pdt)
+                if relp_g is not None and relp_pc is not None:
+                    return relp_pc, self.trunk.host_inputs(
+                        feats, None, feats["token_bonds"], NT, relp_g=relp_g)
         relp = feats["relp"] if "relp" in feats else self._generate_relp(feats)
         return relp, self.trunk.host_inputs(feats, relp, feats["token_bonds"], NT)
 
     def _trunk_cond(self, feats, *, progress_fn=None, n_cycles=None, seed=None,
-                    return_confidence=True, want_distogram=False, dev_z_budget=1):
+                    return_confidence=True, want_distogram=False, want_contact=False,
+                    dev_z_budget=1, pre_trunk_host=None):
         """Trunk plus the t-independent diffusion conditioning for one target: everything
         fold() does before the sampler. Returns (cond, aux); aux carries what the confidence
         head needs. fold() and fold_many() share this so a batched fold runs the same trunk
@@ -4607,7 +4976,7 @@ class Protenix:
             _d.mkdir(parents=True, exist_ok=True)
             torch.save(feats, _d / "feats_dump.pt")
         st = self._trunk_stage(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
-                               keep_padded=True)
+                               keep_padded=True, pre_trunk_host=pre_trunk_host)
         fi, s_inputs, c_l, p_lm, relp = st["fi"], st["s_inputs"], st["c_l"], st["p_lm"], st["relp"]
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
         mt = fi["mt"]; S = fi["S_pad"]
@@ -4619,19 +4988,24 @@ class Protenix:
         ch = self.confidence_head
         z_base = None
         pre_dist = None
+        pre_contact = None
         if not return_confidence:
             z_trunk = hostlane.done(None)
         elif (ch.device_confidence_enabled() and NT >= 128
               and z_tt.dtype == ttnn.bfloat16
-              and z_tt.volume() * 2 * 8 <= _T.concat_host_bytes()):
+              and z_tt.volume() * 2 * dev_z_budget
+              <= _T.concat_host_bytes() // (
+                  8 if dev_z_budget == 1 else (2 if _T.concat_host_bytes() >= 3 * (1 << 30) else 4))):
             # Keep trunk z on device across the seam: build resident bf16 z_base (and
-            # distogram logits if requested) directly from z_tt before _diffusion_pair_cond
+            # distogram logits / contact_probs if requested) directly from z_tt before _diffusion_pair_cond
             # consumes and deallocates z_tt, avoiding the full (Np, Np, C_Z) PCIe round trip.
             # Safe under fold_many (dev_z_budget > 1) because z_tt is freed before the next
             # member starts and fold_many parks z_base via place_by_reserve when DRAM tightens.
-            z_base = hostlane.done(ch.z_base_from_device(s_inputs, z_tt, NT))
+            z_base = hostlane.done(ch.z_base_from_device(s_inputs, z_tt, NT, fp32=not _ZB_BF16))
             if want_distogram:
                 pre_dist = hostlane.done(self.distogram_logits_device(z_tt, NT))
+            elif want_contact:
+                pre_contact = hostlane.done(self.contact_probs_device(z_tt, NT, grid=self.distogram_grid))
             z_trunk = hostlane.done(None)
         else:
             # Raw trunk z, for the confidence head only. Read now, while z_tt exists, but untilized on
@@ -4639,7 +5013,17 @@ class Protenix:
             z_trunk = hostlane.to_torch(ttnn.from_device(z_tt),
                                         lambda z: z.float().reshape(Np, Np, C_Z)[:NT, :NT])
         F = torch.nn.functional
-        relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else relp
+        if isinstance(relp, tuple):
+            if int(relp[0].shape[0]) == Np:
+                relp_p = relp
+            else:
+                pdt = ttnn.bfloat16 if _T.lever("dit_z16") else self.diffusion.dtype
+                relp_p = self._paircond_relp_from_feats(feats, Np, pdt)
+                if relp_p is None:
+                    rf = self._generate_relp(feats)
+                    relp_p = F.pad(rf, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else rf
+        else:
+            relp_p = F.pad(relp, (0, 0, 0, Np - NT, 0, Np - NT), value=_pad_poison()) if Np > NT else relp
         try:
             # diffusion pair conditioning (once, t-independent): conditioned pair_z
             pz = self._diffusion_pair_cond(z_tt, relp_p, device=self._pz_device())
@@ -4664,10 +5048,10 @@ class Protenix:
         cond = {"s_trunk": s_trunk_pad, "s_inputs": s_inputs_c, "c_l": c_l,
                 "p_lm": p_lm, "S": S_c, "mask_trunked": mt.float(), "n_real_atoms": N, **pz_cond}
         return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk,
-                          z_base=z_base, pre_dist=pre_dist)
+                          z_base=z_base, pre_dist=pre_dist, pre_contact=pre_contact)
 
     def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None,
-                     keep_padded=False):
+                     keep_padded=False, pre_trunk_host=None):
         """Input embedder, the diffusion's atom cache (c_l, p_lm) and the trunk, with the trunk's
         host inputs on the host lane: everything before the trunk is read back. Protenix and
         OpenDDE (which diffuses on its own token axis) both start here. Returns a dict with fi,
@@ -4677,8 +5061,9 @@ class Protenix:
         # host lane while the main thread builds the atom features and the chip runs the input
         # embedder and the diffusion atom cache below. The lane is the longer of the two, so it
         # starts first; NT as `_atom_feat_inputs` derives it.
-        trunk_host = hostlane.submit(self._trunk_host_inputs, feats,
-                                     int(feats["atom_to_token_idx"].max()) + 1)
+        trunk_host = (pre_trunk_host if pre_trunk_host is not None
+                      else hostlane.submit(self._trunk_host_inputs, feats,
+                                           int(feats["atom_to_token_idx"].max()) + 1))
         fi = self._atom_feat_inputs(feats)
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
         tt = self._tt
@@ -4793,6 +5178,56 @@ class Protenix:
         d = F.linear(z_trunk.float(), self._w["distogram_head.linear.weight"].float(),
                      self._w["distogram_head.linear.bias"].float())
         return d + d.transpose(0, 1)
+
+    def contact_probs_device(self, z_tt, NT, thres=8.0, grid=None):
+        """Device DistogramHead + contact probability P(distance < thres) on resident `z_tt`.
+        Downloads only (Nr, Nr, 1) instead of (Nr, Nr, n_bins) (64x smaller transfer) and skips
+        the host CPU softmax over the full distogram logits."""
+        import ttnn
+        from .protenix_output import DISTOGRAM_BINS, bin_centers
+        cache = getattr(self, "_distogram_dev", None)
+        if cache is None:
+            w_d = ttnn.from_torch(
+                self._w["distogram_head.linear.weight"].t().to(torch.bfloat16).contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            b_d = ttnn.from_torch(
+                self._w["distogram_head.linear.bias"].reshape(1, 1, 1, -1).to(torch.bfloat16).contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            cache = (w_d, b_d)
+            self._distogram_dev = cache
+        w_d, b_d = cache
+        n_bins = int(w_d.shape[-1])
+        mkey = (thres, grid, n_bins)
+        mcache = getattr(self, "_contact_mask_dev", None)
+        if mcache is None:
+            mcache = {}
+            self._contact_mask_dev = mcache
+        w_m = mcache.get(mkey)
+        if w_m is None:
+            if grid is None:
+                m = (bin_centers(*DISTOGRAM_BINS) < thres).to(torch.bfloat16)
+            else:
+                if n_bins != grid[2]:
+                    raise ValueError(f"distogram has {n_bins} bins, its grid {grid[2]}")
+                tops = torch.cat([torch.linspace(grid[0], grid[1], grid[2] - 1), torch.tensor([float("inf")])])
+                m = (tops <= thres).to(torch.bfloat16)
+            w_m = ttnn.from_torch(m.reshape(n_bins, 1).contiguous(),
+                                  layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
+            mcache[mkey] = w_m
+        c_z = int(z_tt.shape[-1])
+        Nr = int(z_tt.shape[-2])
+        z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
+        dl = ttnn.linear(z4, w_d, bias=b_d)
+        dlt = ttnn.permute(dl, (0, 2, 1, 3))
+        ds = ttnn.add(dl, dlt)
+        ttnn.deallocate(dl); ttnn.deallocate(dlt)
+        pr = ttnn.softmax(ds, dim=-1)
+        ttnn.deallocate(ds)
+        cp = ttnn.matmul(pr, w_m)
+        ttnn.deallocate(pr)
+        cp_host = _T.download(cp)
+        ttnn.deallocate(cp)
+        return torch.Tensor(cp_host).float().reshape(Nr, Nr)[:NT, :NT].contiguous()
 
     def distogram_logits_device(self, z_tt, NT):
         """Device DistogramHead on resident trunk pair `z_tt`: L(z) + L(z)^T downloaded as fp32
@@ -5355,7 +5790,19 @@ class Trunk(_KeyedWeights):
             dram_peak("trunk msa block: after opm")
             if not self._msa_update_first:
                 m_feat = update_msa(m_feat, z3, pwa, tm)
+            from .tenstorrent import lever as _msa_lev
+            _msa_z8 = (_msa_lev("of3_pair_bfp8z") and _msa_lev("pair_bfp8z") and not ops.taping()
+                       and z3.dtype == ttnn.bfloat16 and int(z3.shape[-1]) in (128, 320, 448, 512)
+                       and int(z3.shape[-2]) % 32 == 0)
+            if _msa_z8:
+                _z8 = ttnn.typecast(z3, ttnn.bfloat8_b)
+                ttnn.deallocate(z3)
+                z3 = _z8
             z3 = pl(None, z3, pmask_tt, attn_tt, attn_tt)[1]
+            if _msa_z8 and z3.dtype == ttnn.bfloat8_b:
+                _z16 = ttnn.typecast(z3, ttnn.bfloat16)
+                ttnn.deallocate(z3)
+                z3 = _z16
             dram_peak(f"trunk msa block {_bi} done")
             if not torch.is_tensor(m_feat):
                 trunk_tap(f"block{_bi}:m_feat", m_feat)
@@ -5369,7 +5816,7 @@ class Trunk(_KeyedWeights):
         _TRUNK_TAP_CALL += 1
         return z3
 
-    def host_inputs(self, feat, relp, token_bonds, n_real):
+    def host_inputs(self, feat, relp, token_bonds, n_real, relp_g=None):
         """Everything the trunk builds from its inputs on the host alone: the token-axis padding,
         the template features, the MSA feature, each rounded to the dtype it is uploaded in. No
         device call, so fold() runs it on the host lane while the chip computes the input
@@ -5399,7 +5846,8 @@ class Trunk(_KeyedWeights):
         if pad:
             N = n_real + pad
             q = _pad_poison()
-            relp = F.pad(relp, (0, 0, 0, pad, 0, pad), value=q)
+            if relp is not None:
+                relp = F.pad(relp, (0, 0, 0, pad, 0, pad), value=q)
             token_bonds = F.pad(token_bonds, (0, 0, 0, pad, 0, pad), value=q)
             feat = dict(feat)
             # -1 matches no real chain, so the padded rows and columns are never "same chain".
@@ -5447,16 +5895,17 @@ class Trunk(_KeyedWeights):
         msa = F.one_hot(feat["msa"].long(), 32).to(bf)
         ms = torch.cat([msa, feat["has_deletion"].to(bf).unsqueeze(-1),
                         feat["deletion_value"].float().to(bf).unsqueeze(-1)], -1).unsqueeze(0)
-        relp_g = (self.trunk_input.relp_index(relp)
-                  if _T.lever("relp_gather") and getattr(self.trunk_input, "dtype", ttnn.bfloat16) == ttnn.bfloat16
-                  else None)
+        if relp_g is None and relp is not None:
+            relp_g = (self.trunk_input.relp_index(relp)
+                      if _T.lever("relp_gather") and getattr(self.trunk_input, "dtype", ttnn.bfloat16) == ttnn.bfloat16
+                      else None)
         # OpenDDE v2's distance constraint: upstream adds constraint_embedder(distance) to z_init beside
         # relpos and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold,
         # so it is built here on the host lane in fp32; padded rows get 0, an additive no-op.
         z_constraint = constraint_pair_term(getattr(self, "constraint", None), feat, pad)
         if z_constraint is not None:
             z_constraint = self._host_cast(z_constraint)
-        return dict(N=N, pad=pad, feat=feat, relp=self._host_cast(relp), relp_g=relp_g,
+        return dict(N=N, pad=pad, feat=feat, relp=None if relp is None else self._host_cast(relp), relp_g=relp_g,
                     token_bonds=self._host_cast(token_bonds), z_constraint=z_constraint,
                     pm_pad=pm_pad, at_pad=at_pad, nt=nt, tslot=tslot,
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
@@ -5843,25 +6292,14 @@ def merge_conds(diffusion_module, conds):
         m.pop("dit_z", None)
         m["dit_block_biases"] = diffusion_module._dit_block_biases(z_all)
     elif conds[0].get("dit_block_biases") is not None:
-        # Merge block-by-block, freeing each member's unmerged bias and any host-unpark copy
-        # immediately, and parking merged blocks by reserve so peak DRAM stays ~1x instead of 2x.
-        n_blocks = len(conds[0]["dit_block_biases"])
-        sample_b = conds[0]["dit_block_biases"][0]
-        bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
-        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape)[1:]), bpe)
-        merged_biases = []
-        for b in range(n_blocks):
-            origs = [c["dit_block_biases"][b] for c in conds]
-            parts = [_T.host_unpark(o) for o in origs]
-            mb = cat(parts)
-            for part_t, o, c in zip(parts, origs, conds):
-                if part_t is not o:
-                    ttnn.deallocate(part_t)
-                if o is not None and o.storage_type() == ttnn.StorageType.DEVICE:
-                    ttnn.deallocate(o)
-                c["dit_block_biases"][b] = None
-            merged_biases.append(_T.place_by_reserve(mb, reserve))
-        m["dit_block_biases"] = merged_biases
+        merged_b = []
+        for b in range(len(conds[0]["dit_block_biases"])):
+            raw = [c["dit_block_biases"][b] for c in conds]
+            unp = [_T.host_unpark(t) for t in raw]
+            merged_b.append(cat(unp))
+            _free_list(raw)
+            _free_list(unp)
+        m["dit_block_biases"] = merged_b
     if all("n_real_atoms" in c for c in conds):
         nr_list = [int(c["n_real_atoms"]) for c in conds]
         if len(set(nr_list)) > 1:
@@ -6190,6 +6628,15 @@ class TrunkInput(_KeyedWeights, Module):
     # ((d_res * 66 + d_tok) * 2 + same_entity) * 6 + d_chain. Exact in fp32 (max 52271).
     _RELP_CODE = torch.cat([torch.arange(66) * 792, torch.arange(66) * 12, torch.tensor([6]),
                             torch.arange(6)]).float()
+
+    def relp_index_from_codes(self, code):
+        """Host half of `relp_gather` built directly from packed 139-channel codes `[N, N]` int64."""
+        w = self._w.get("relative_position_encoding.linear_no_bias.weight")
+        if w is None or int(w.shape[1]) != 139 or _pad_poison() != 0.0:
+            return None
+        index, oh = Protenix._relp_decode_unique(code)
+        table = (oh @ w.to(torch.bfloat16).float().t()).to(torch.bfloat16).contiguous()
+        return index, table
 
     def relp_index(self, relp):
         """Host half of `relp_gather`, run on the host lane: `(index [N, N] int32, table [U, c_z])`.

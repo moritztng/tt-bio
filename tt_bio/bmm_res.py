@@ -174,8 +174,72 @@ def _bh_dram_512_b1(transpose_a: bool, transpose_b: bool, out_dtype=None) -> dic
     }
 
 
+#: Blackhole 512 b1 c_z=320 ([1, 320, 512, 512] bfp8, 12x10=120 cores, Mol-1 Pairformer) split-B configs
+#: from perf/bxf_mol1_3x/sweep_mol1_bmm_res.py (.33, 160 W, 15 reps x 3 interleaved rounds, torch.equal bit-exact):
+#:   tri_out rot=True:  0.8549 -> 0.7534 ms (354.91 GB/s, 1.135x); rot=False: 0.9521 -> 0.8111 ms (1.174x)
+#:   tri_in  rot=True:  0.9913 -> 0.8409 ms (317.98 GB/s, 1.179x); rot=False: 1.0095 -> 0.8575 ms (1.177x)
+def _bh_dram_512_c320_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 8,
+            "tail_split": 2,
+            "a_depth": 16,
+            "a_bulk": True,
+            "ta_rows": 8,
+            "out_depth": 4,
+            "out_batch": True,
+            "b_pace": 16,
+            "a_pace": 32,
+            "b_ovlp": True,
+            "m2n2": True,
+            "a_first": True,
+            "defer_bwait": True,
+        }
+    return {
+        "b_split_cols": 6,
+        "tail_split": 1,
+        "a_depth": 2,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "m2n2": True,
+    }
+
+
+#: Blackhole 512 b1 c_z=448 ([1, 448, 512, 512] bfp8, 12x10=120 cores, Mol-1 PairMixer/MSA/conf) split-B configs
+#: from perf/bxf_mol1_3x/sweep_mol1_bmm_res.py (.33, 160 W, 15 reps x 3 interleaved rounds, torch.equal bit-exact):
+#:   tri_out rot=True:  1.1448 -> 1.0416 ms (359.39 GB/s, 1.099x)
+#:   tri_in  rot=True:  1.3025 -> 1.1612 ms (322.37 GB/s, 1.122x)
+def _bh_dram_512_c448_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 8,
+            "tail_split": 2,
+            "a_depth": 16,
+            "a_bulk": True,
+            "ta_rows": 8,
+            "out_depth": 4,
+            "out_batch": True,
+            "b_pace": 32,
+            "a_pace": 64,
+            "b_ovlp": True,
+            "m2n2": True,
+            "a_first": True,
+            "defer_bwait": True,
+        }
+    return {
+        "b_split_cols": 6,
+        "tail_split": 2,
+        "a_depth": 2,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "m2n2": True,
+    }
+
+
 BH_DRAM_CFG: dict = {
     (4, 256, 512, 512): _bh_dram_512_b4,
+    (1, 320, 512, 512): _bh_dram_512_c320_b1,
+    (1, 448, 512, 512): _bh_dram_512_c448_b1,
     (1, 256, 512, 512): _bh_dram_512_b1,
 }
 

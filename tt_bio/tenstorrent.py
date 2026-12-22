@@ -3208,6 +3208,7 @@ _DIT_COND_STEPS_ROWS = 4096
 # The trunk's 264 calls are deliberately NOT rerouted -- the trunk hands its pair bias over in
 # L1, where ttnn SDPA TT_FATALs, and the forced spill is what confounded the predecessor's arm.
 _B2_TOKEN_DIT_SDPA = env_flag("BOLTZ2_TOKEN_DIT_SDPA", True)
+_DIT_QKVG_LOFI = False
 B2_TOKEN_DIT_SDPA_STATS = [0, 0]     # [served, declined] at the token-DiT site
 
 # One-op head re-assembly. Coming out of attention the heads sit in (B, n_heads, S, padded_head_dim)
@@ -16092,12 +16093,19 @@ class AttentionPairBias(Module):
                 if _res_aqg is not None:
                     qkv, g_pre = _res_aqg
             _qkvg_wh = is_wormhole() and lever("dit_qkvg_64")
-            if (g_pre is None and tok_qkv_l1 and (lever("dit_qkvg_104") or _qkvg_wh) and not self.recentre
-                    and lp is None
-                    and (not _FAST_MODE or _qkvg_wh or os.environ.get("TT_BIO_WH_QKVG_FAST", "0") == "1")
-                    and self.dtype == ttnn.bfloat16
-                    and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
-                                 1.5, _DIT_L1_RESERVE)):
+            _qkvg_bh = (not is_wormhole() and lever("dit_qkvg_104")
+                        and self.token_dit and _B2_TOKEN_DIT_SDPA and bias_precomputed
+                        and seq_mask is None and lever("dit_qkvf")
+                        and cat_w is not None and z is not None
+                        and not self.kq_norm and not self._raw_fp32()
+                        and int(z.shape[-1]) == int(s.shape[-2]))
+            _qkvg_l1_fits = (tok_qkv_l1 and _l1_fits(
+                _padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
+                1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
+            if (g_pre is None and (_qkvg_bh or _qkvg_wh) and not self.recentre
+                    and lp is None and self.dtype == ttnn.bfloat16
+                    and ((_qkvg_wh and _qkvg_l1_fits)
+                         or (_qkvg_bh and (tok_qkv_l1 or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE))))):
                 from tt_bio import dit_mcast
                 _qg_ckc = self.compute_kernel_config
                 if _qkvg_wh and not bool(getattr(_qg_ckc, "fp32_dest_acc_en", False)):
@@ -16107,8 +16115,15 @@ class AttentionPairBias(Module):
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True,
                     )
+                if (not is_wormhole() and (_DIT_QKVG_LOFI or os.environ.get("TT_BIO_DIT_QKVG_LOFI") == "1")
+                        and getattr(_qg_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi):
+                    _qg_ckc = ttnn.init_device_compute_kernel_config(
+                        s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                        math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
+                        fp32_dest_acc_en=True, packer_l1_acc=True)
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
-                    s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc
+                    s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc,
+                    **({} if is_wormhole() else {"memory_config": ttnn.L1_MEMORY_CONFIG if _qkvg_l1_fits else ttnn.DRAM_MEMORY_CONFIG}),
                 )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
@@ -17219,7 +17234,7 @@ WS_LN_L1 = True
 WS_PSILU = None  # tri-state override for lever ws_psilu (None = follow lever, True/False = force)
 
 
-def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
+def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None, out_dtype=None):
     """`fc3(silu(LN(x) w1) * (LN(x) w2))` as `pair_swiglu_ws` programs over the hidden chunks `parts`
     (`pair_swiglu_ws.weights`), their outputs summed; or None where the kernel does not take the shape (a chunk
     over its L1 budget, a hidden width it cannot tile).
@@ -17242,8 +17257,9 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None, stats=None):
     ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
     sp = 3 if lever("ws_lut2") else None     # SFPLUTFP32 LUT2 silu (silu_poly=3; WH B0 uses ADDR_MOD_3+base)
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
-            and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
-        return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
+            and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5), out_dtype=out_dtype)):
+        return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps,
+                                           out_dtype=out_dtype)
     resid2 = (resid is not None and len(parts) > _WS_RESID_CHUNKS and lever("ws_resid2") and lever("ws_chain")
               and all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=x) for w12, w3 in parts[1:-1])
               and _pair_ws.eligible(x, *parts[-1], l1acc=acc, resid=resid, resid2=x))
@@ -17383,7 +17399,8 @@ class Transition(Module):
 
     def __call__(self, x: ttnn.Tensor, memory_config: ttnn.MemoryConfig | None = None,
                  add_to_input: bool = False,
-                 mask: ttnn.Tensor | None = None) -> ttnn.Tensor:
+                 mask: ttnn.Tensor | None = None,
+                 out_dtype: ttnn.DataType | None = None) -> ttnn.Tensor:
         """`mask` zeroes the output on padded positions, the way upstream's `_mask_trans` does.
 
         It broadcasts against `x`, so it carries x's rank with 1 in the channel axis: [1,S,S,1]
@@ -17398,9 +17415,25 @@ class Transition(Module):
         if mask is not None and add_to_input:
             raise ValueError("Transition: mask with add_to_input would mask the residual "
                              "on padded positions; upstream masks t(x) only")
+        if out_dtype is not None and out_dtype != x.dtype and add_to_input and mask is None:
+            out = self._weight_stationary(x, memory_config, add_to_input=True, out_dtype=out_dtype)
+            if out is not None and out.dtype == out_dtype:
+                if out is not x:
+                    ttnn.deallocate(x)
+                return out
+            if out is not None:
+                res = ttnn.typecast(out, out_dtype)
+                if res is not out:
+                    ttnn.deallocate(out)
+                return res
         out = host_acc_after_refusal(
             ("transition", tuple(x.padded_shape)), x, lambda: _inplace_guarded(
                 "transition", lambda: self._transition_fit(x, memory_config, add_to_input)))
+        if out_dtype is not None and out.dtype != out_dtype:
+            casted = ttnn.typecast(out, out_dtype)
+            if casted is not out:
+                ttnn.deallocate(out)
+            out = casted
         if mask is None:
             return out
         masked = ttnn.multiply(out, mask)
@@ -17432,7 +17465,7 @@ class Transition(Module):
             lofi=lever("pair_trans_pb_lofi"),
         )
 
-    def _weight_stationary(self, x, memory_config, add_to_input=False):
+    def _weight_stationary(self, x, memory_config, add_to_input=False, out_dtype=None):
         """`transition_ws`: layer norm, then the whole swiglu as one `pair_swiglu_ws` program, or None
         where the kernel does not take the shape (a hidden width it cannot tile, an L1 destination, a tape).
         Weights over its L1 budget (OpenDDE's c_z 384) run in hidden chunks. On Wormhole, bf16 weights only up
@@ -17464,8 +17497,12 @@ class Transition(Module):
             return None
         from tt_bio.size_limits import is_alloc_refusal
         try:
+            if out_dtype is not None and out_dtype != x.dtype:
+                if not (add_to_input and len(self._ws) > 1 and lever("ws_hsplit")
+                        and _pair_ws.hsplit_eligible(x, self._ws, (self.norm_weight, self.norm_bias, 1e-5), out_dtype=out_dtype)):
+                    return None
             return ws_swiglu(x, self.norm_weight, self.norm_bias, self.compute_kernel_config, self._ws,
-                             resid=x if add_to_input else None)
+                             resid=x if add_to_input else None, out_dtype=out_dtype)
         except RuntimeError as exc:
             if not is_alloc_refusal(exc) or not x.is_allocated():
                 raise
@@ -18084,6 +18121,8 @@ class PairformerLayer(Module):
         # (8.38e-03 against upstream bf16's 2.31e-03 at the 64-token crop, 3.26e-03 with the
         # residual in fp32; perf/of3t_msafwd). Every op still receives a bf16 copy.
         self.z_fp32_residual = z_fp32_residual
+        # Precision/speed levers dropped for this block alone (e.g. Mol-1 BH tail bf16).
+        self.drop_levers: frozenset[str] = frozenset()
         # Triangle attention is the biggest softmax site in the stack, and the accurate-softmax
         # chain only reaches it on the fp32_softmax route. `None` keeps whatever the layer's
         # `accurate_softmax` says, so no existing caller changes; a caller that measured the
@@ -18220,6 +18259,18 @@ class PairformerLayer(Module):
         """`trans_mask_z` / `trans_mask_s` are upstream's `pair_trans_mask` / `single_trans_mask`
         (D174), already shaped to broadcast. `Pairformer` builds them once per stack call rather
         than once per block; a caller that passes neither computes exactly what it does today."""
+        drop = self.drop_levers
+        if drop:
+            global _LEVERS
+            prev = _LEVERS
+            _LEVERS = prev - drop
+            self.drop_levers = frozenset()
+            try:
+                return self(s, z, mask, attn_mask_start, attn_mask_end,
+                            extra_attn_bias, trans_mask_z, trans_mask_s)
+            finally:
+                self.drop_levers = drop
+                _LEVERS = prev
         wide = self.z_fp32_residual and ops.taping()
         if not ops.taping() and trans_mask_z is None:
             # Each op returns z + its update. Where its blocks join on the host they carry their own
@@ -18231,6 +18282,7 @@ class PairformerLayer(Module):
             _layer_tap("tmul_out", z)
             z = self.triangle_multiplication_end(z, mask, add_to_input=True)
             _layer_tap("tmul_in", z)
+            z_out_b8 = False
             if self.triangle_attention_start is not None:
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
@@ -18243,9 +18295,8 @@ class PairformerLayer(Module):
                     else:
                         z16 = ttnn.typecast(z, ttnn.bfloat16)
                     ttnn.deallocate(z)
-                    z16 = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
-                    z = ttnn.typecast(z16, ttnn.bfloat8_b)
-                    ttnn.deallocate(z16)
+                    z = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
+                    z_out_b8 = True
                 else:
                     z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
@@ -18264,10 +18315,15 @@ class PairformerLayer(Module):
                     ptpb_out = self.transition_z.pair_trans_pb(z, pb=pb_w, add_to_input=True, pb_l1=pb_l1)
                     if ptpb_out is not None:
                         z, z_pb = ptpb_out
+            if z_pb is not None and z_out_b8:
+                z8 = ttnn.typecast(z, ttnn.bfloat8_b)
+                ttnn.deallocate(z)
+                z = z8
             if z_pb is None:
                 z = self.transition_z(
                     z, memory_config=_residual_update_memory_config(z.shape, z.dtype)
-                    if _RESIDUAL_L1 else None, add_to_input=True)
+                    if _RESIDUAL_L1 else None, add_to_input=True,
+                    out_dtype=ttnn.bfloat8_b if z_out_b8 else None)
             _layer_tap("transition", z)
         else:
             z_pb = None
@@ -18462,7 +18518,7 @@ class Pairformer(Module):
             MASK_TRANS_STATS["stacks"] += 1
             MASK_TRANS_STATS["blocks"] += len(self.blocks)
         _cast_z8 = (lever("of3_pair_bfp8z") and lever("pair_bfp8z") and not ops.taping()
-                    and z.dtype == ttnn.bfloat16 and int(z.shape[-1]) == 128 and int(z.shape[-2]) % 32 == 0)
+                    and z.dtype == ttnn.bfloat16 and int(z.shape[-1]) in (128, 320, 448, 512) and int(z.shape[-2]) % 32 == 0)
         if _cast_z8:
             z8 = ttnn.typecast(z, ttnn.bfloat8_b)
             ttnn.deallocate(z)
@@ -18493,7 +18549,7 @@ class Pairformer(Module):
         return s, z
 
     def _adapt(self, z: ttnn.Tensor, i: int) -> ttnn.Tensor:
-        out = ttnn.linear(z, self.adapters[i], compute_kernel_config=self.compute_kernel_config)
+        out = ttnn.linear(z, self.adapters[i], compute_kernel_config=self.compute_kernel_config, dtype=z.dtype)
         ttnn.deallocate(z)
         return out
 
@@ -19518,13 +19574,14 @@ class ConditionedTransitionBlock(Module):
                 and residual is not None and isinstance(s_out, _ColWin)
                 and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
                 and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
-                and prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512
+                and (prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512 or lever("dit_fc12g_b2a_120"))
                 and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
                 and int(b_to_a_w.shape[-1]) == 768):
             from tt_bio import dit_mcast
             if not is_wormhole() and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9:
                 w3_12 = self._w123_12()
-                fused_out = (dit_mcast.fc12g_b2a_8x12(
+                _fc_fn = dit_mcast.fc12g_b2a_10x12 if lever("dit_fc12g_b2a_120") else dit_mcast.fc12g_b2a_8x12
+                fused_out = (_fc_fn(
                     a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
                     exact_partials=not lever("dit_fc12g_f32"),
@@ -19532,6 +19589,15 @@ class ConditionedTransitionBlock(Module):
                     sig_bf16=isinstance(s_out, _SigBf16ColWin),
                     mul_fpu=lever("dit_fc12g_fpu"),
                 ) if w3_12 is not None else None)
+                if fused_out is None and w3_12 is not None and _fc_fn is dit_mcast.fc12g_b2a_10x12:
+                    fused_out = dit_mcast.fc12g_b2a_8x12(
+                        a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
+                        memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not lever("dit_fc12g_f32"),
+                        sig_gate=isinstance(s_out, _SigColWin),
+                        sig_bf16=isinstance(s_out, _SigBf16ColWin),
+                        mul_fpu=lever("dit_fc12g_fpu"),
+                    )
             else:
                 w3_8 = self._w123_8()
                 fused_out = (dit_mcast.fc12g_b2a_8x8(

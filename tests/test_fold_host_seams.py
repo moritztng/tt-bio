@@ -169,3 +169,79 @@ def test_confidence_for_uses_resident_z_base(monkeypatch):
     out = p._confidence_for(aux, {}, "coords")
     assert out == {"plddt": 0.75}
     assert calls == [("settle",), ("upload", "dev_z"), ("conf", "dev_z"), ("drop",)]
+
+
+def test_rollout_ok_allows_members_only_when_same_n_real():
+    from tt_bio.protenix import DiffusionModule
+    dm = object.__new__(DiffusionModule)
+    dm.device_dit = True
+    dm._atom_cond = lambda cond: None
+    dm._dit_block_biases = lambda z, bias: []
+    base = {"dit_z": object(), "dit_block_biases": []}
+    assert dm.rollout_ok(dict(base), 1) is True
+    assert dm.rollout_ok(dict(base, _members=4), 4) is False
+    assert dm.rollout_ok(dict(base, _members=4, _same_n_real=False), 4) is False
+    assert dm.rollout_ok(dict(base, _members=4, _same_n_real=True), 4) is True
+
+
+def test_fold_many_forwards_trace_and_same_n_real(monkeypatch):
+    import tt_bio.protenix as P
+    import tt_bio.tenstorrent as Tt
+    monkeypatch.setattr(Tt, "require_trace_region", lambda msg: None)
+    monkeypatch.setattr(Tt, "program_cache_for", lambda *a, **k: None)
+    monkeypatch.setattr(Tt, "input_shapes", lambda f: (1,))
+    monkeypatch.setattr(P, "merge_conds", lambda diff, conds: {"_members": len(conds)})
+    seen = {}
+    def fake_edm(diff, cond, N, **kw):
+        seen["same_n_real"] = cond.get("_same_n_real")
+        seen["trace"] = kw.get("trace")
+        return torch.zeros(kw["multiplicity"], N, 3)
+    monkeypatch.setattr(P, "edm_sample", fake_edm)
+    p = object.__new__(P.Protenix)
+    p.dev = None
+    p.diffusion = None
+    p._trunk_host_inputs = lambda f, nt: (None, None)
+    p._trunk_cond = lambda f, **kw: ({}, {"N": 32})
+    feats = [{"atom_to_token_idx": torch.zeros(4, dtype=torch.long)} for _ in range(2)]
+    p.fold_many(feats, n_step=2, seed=0, return_confidence=False, trace=True)
+    assert seen == {"same_n_real": True, "trace": True}
+    # Mixed N_real disables rollout_device
+    ns = iter([32, 30])
+    p._trunk_cond = lambda f, **kw: ({}, {"N": next(ns)})
+    p.fold_many(feats, n_step=2, seed=0, return_confidence=False, trace=True)
+    assert seen == {"same_n_real": False, "trace": True}
+
+
+def test_cif_text_write_concurrent_same_path(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import pytest
+    pdbx = pytest.importorskip("biotite.structure.io.pdbx")
+    import biotite.structure as struc
+    import numpy as np
+    from tt_bio import cif_text
+    arr = struc.AtomArray(64)
+    arr.coord = np.zeros((64, 3), dtype=np.float32)
+    arr.chain_id = np.full(64, "A")
+    arr.res_id = np.arange(64) // 4 + 1
+    arr.res_name = np.full(64, "ALA")
+    arr.atom_name = np.tile(np.array(["N", "CA", "C", "O"]), 16)
+    arr.element = np.tile(np.array(["N", "C", "C", "O"]), 16)
+    arr.hetero = np.zeros(64, bool)
+    f = pdbx.CIFFile()
+    pdbx.set_structure(f, arr)
+    want = f.serialize()
+    out = tmp_path / "same.cif"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: cif_text.write(f, out), range(8)))
+    assert out.read_text() == want
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_dit_cond_allows_precomputed_biases_without_dit_z():
+    from tt_bio.protenix import DiffusionModule
+    dm = object.__new__(DiffusionModule)
+    dm.device_dit = True
+    dm._atom_cond = lambda cond: None
+    dm._dit_block_biases = lambda z, bias: []
+    cond = {"dit_block_biases": []}
+    assert dm.rollout_ok(cond, 4) is True

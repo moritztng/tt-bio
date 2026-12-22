@@ -100,12 +100,13 @@ void seed_res(uint32_t cb_res, uint32_t in0, uint32_t in1, uint32_t K, uint32_t 
     reconfig_data_format(cb_res, in1, cb_res2, in0);
 #else
     copy_tile_to_dst_init_short(cb_res);
-    reconfig_data_format_srca(in1, cb_res);
+    // Unconditional 1-arg reconfig: when in1 and cb_res share a dtype (e.g. both bfp8), 2-arg is a no-op and leaves srcA stale.
+    reconfig_data_format_srca(cb_res);
     for (uint32_t i = 0; i < N; ++i) {
         copy_tile(cb_res, i0 + i, i);
     }
     mm_block_init_short(in0, in1, false, N, 1, K);
-    reconfig_data_format_srca(cb_res, in1);
+    reconfig_data_format_srca(in1);
 #endif
 }
 #include "../trimul_gin_moved/sigmoid_poly.hpp"

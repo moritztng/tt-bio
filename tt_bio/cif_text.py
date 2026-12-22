@@ -83,6 +83,21 @@ def serialize(cif_file: "_cif.CIFFile") -> str:
 
 
 def write(cif_file: "_cif.CIFFile", path) -> None:
-    """``cif_file.write(path)`` for a path, through :func:`serialize`."""
-    with open(path, "w") as f:
-        f.write(serialize(cif_file))
+    """``cif_file.write(path)`` for a path, through :func:`serialize`, written atomically."""
+    import os
+    import threading
+    import time
+
+    text = serialize(cif_file)
+    target = os.fspath(path)
+    tmp = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}"
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise

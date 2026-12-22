@@ -86,6 +86,21 @@ def _tile_bytes(dtype) -> int:
 _CACHE: dict = {}
 
 
+HSPLIT_EQUAL_H = int(os.environ.get("TT_BIO_HSPLIT_EQUAL_H", "0") or 0)
+
+
+def equal_hsplit_chunks(kt, nh, ct, dtype, h_ov=None):
+    """Equal hidden chunks for `pair_swiglu_hsplit` when `hidden_chunks` is ragged (e.g. Mol-1 c_z=448 bfp8:
+    [16, 16, 12, 12] -> [8]*7 exact, or [20]*3 / [12]*5 / [16]*4 zero-padded). Returns None if disabled or invalid."""
+    h = int(HSPLIT_EQUAL_H if h_ov is None else h_ov)
+    if h <= 0 or h % _SW != 0 or kt != ct:
+        return None
+    p = (nh + h - 1) // h
+    if p < 2 or _hs_plan(kt, h, ct, dtype) is None:
+        return None
+    return [h] * p
+
+
 def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=ttnn.bfloat16):
     """`[w1 | w2]` ([C, 2H]) and `w3` ([H, C]) as `dtype` TILE tensors, from torch [in, out] matrices, in as few
     hidden chunks as keep each chunk's weights inside the L1 budget: a list of (w12, w3) pairs whose
@@ -93,9 +108,20 @@ def weights(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, device, dtype=
     in bf16 and OpenDDE's c_z 384 take two or more, each re-reading x."""
     up = lambda t: ttnn.from_torch(t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT,  # noqa: E731
                                    device=device)
-    kt, ct = w1.shape[0] // 32, w3.shape[1] // 32
+    kt, nh, ct = w1.shape[0] // 32, w1.shape[1] // 32, w3.shape[1] // 32
+    chunks = hidden_chunks(kt, nh, ct, dtype)
+    if len(set(chunks)) > 1:
+        eq = equal_hsplit_chunks(kt, nh, ct, dtype)
+        if eq is not None:
+            chunks = eq
+    tot = sum(chunks) * 32
+    if tot > w1.shape[1]:
+        pad = tot - w1.shape[1]
+        w1 = torch.nn.functional.pad(w1, (0, pad))
+        w2 = torch.nn.functional.pad(w2, (0, pad))
+        w3 = torch.nn.functional.pad(w3, (0, 0, 0, pad))
     out, i = [], 0
-    for h in hidden_chunks(kt, w1.shape[1] // 32, ct, dtype):
+    for h in chunks:
         j = i + 32 * h
         out.append((up(torch.cat([w1[:, i:j], w2[:, i:j]], 1)), up(w3[i:j])))
         i = j
@@ -767,10 +793,14 @@ def _hs_plan(kt, h, ct, wdtype, seed=False):
     return None
 
 
-def hsplit_eligible(x, parts, ln) -> bool:
-    """bf16 TILE interleaved DRAM x [..., C], a c -> c transition in 2..ncores equal hidden chunks of one weight dtype,
-    a LayerNorm (gamma, beta[, eps]) the prologue takes, and every role inside the budget."""
-    if len(parts) < 2 or ln is None or ln[1] is None or x.dtype != ttnn.bfloat16:
+def hsplit_eligible(x, parts, ln, out_dtype=None) -> bool:
+    """bf16 (or bfloat8_b under pair_bfp8z, or bf16->bfp8) TILE interleaved DRAM x [..., C], a c -> c transition in 2..ncores
+    equal hidden chunks of one weight dtype, a LayerNorm (gamma, beta[, eps]) the prologue takes, and every role inside the budget."""
+    from .tenstorrent import lever
+    out_dt = x.dtype if out_dtype is None else out_dtype
+    x_ok = ((x.dtype == ttnn.bfloat16 and out_dt == ttnn.bfloat16)
+            or (lever("pair_bfp8z") and out_dt == ttnn.bfloat8_b and x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)))
+    if len(parts) < 2 or ln is None or ln[1] is None or not x_ok:
         return False
     if (x.layout != ttnn.TILE_LAYOUT or x.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
             or x.memory_config().buffer_type != ttnn.BufferType.DRAM):
@@ -820,7 +850,7 @@ def _hs_wmc_args(device, c, gx, n, nb):
 
 
 def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
-              rings=None, mmred=False):
+              rings=None, mmred=False, out_dt=None, out=None):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
@@ -869,23 +899,24 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=where, format_descriptors=[fmt])
 
-    f32, b16 = ttnn.float32, ttnn.bfloat16
+    f32, b16, xdt = ttnn.float32, ttnn.bfloat16, x.dtype
+    odt = xdt if out_dt is None else out_dt
     cbs = [cb(W12_CB, kt * 2 * h, wdtype, allc), cb(W3_CB, h * ct, wdtype, allc), cb(GATE_CB, 2 * _SW, b16, allc)]
     fr = crs["first"]
-    cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, dr * kt, b16, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
+    cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, dr * kt, xdt, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
             cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 4, f32, fr), cb(_HS_TOK_CB, 1, b16, fr), cb(HID_CB, h, b16, fr)]
     cbs += [cb(i, kt if m is None else m, f32, fr) for i, m in LN_F32_CBS]
     for r in ("mid", "last"):
         if r in crs:
             cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
-                    cb(OUT_CB, 4 * (1 + seed), f32, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, b16, crs[r])]
+                    cb(OUT_CB, 4 * (1 + seed), f32, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, odt, crs[r])]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
     scaler = (inv << 16) | inv
     eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
     w12, w3 = parts[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     rct = [kt, ct, scaler, eps_bits, dx, h] + acc(x) + acc(w12) + acc(w3)
-    wct = [kt, ct, dx, dp] + acc(x)
+    wct = [kt, ct, dx, dp] + acc(x if out is None else out)
     src = lambda name: str(KERNEL_DIR / name)  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     base = ([] if not pack_silu else [("WS_PACK_SILU", "1")]) + list(defines)
@@ -898,7 +929,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
                        ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"), ("LN_BLK", "4")]
                       + ([("LN_MMRED", "1")] if mmred else []),
              "mid": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_HS_OUT32", "1")],
-             "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")]}
+             "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")] + ([("WS_Z8", "1")] if odt == ttnn.bfloat8_b else [])}
     over = {k for k, _ in defines}   # a caller's define (attribution: LN_FIDELITY) replaces the role default
     cdefs = {r: [d for d in v if d[0] not in over] for r, v in cdefs.items()}
     if seed:   # the partial seeds fc3's dest (one fp32 copy), so fc3 runs four output tiles a pass and no SFPU add
@@ -917,7 +948,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
         kernels.append(ttnn.KernelDescriptor(
             kernel_source=src("hs_writer.cpp"), source_type=path, core_ranges=where, compile_time_args=wct,
             runtime_args=wr, common_runtime_args=[0], defines=tag, config=ttnn.WriterConfigDescriptor()))
-        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, bfp8_pack_precise=("WS_Z8", "1") in cdefs[r])
+        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, bfp8_pack_precise=(r == "last" and odt == ttnn.bfloat8_b))
         if r != "first":
             modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
             modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -930,7 +961,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
 
 
 def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly=None, pack_silu=False, defines=(),
-                       rings=None):
+                       rings=None, out_dtype=None):
     """`x + fc3(silu(LN(x) w1) * (LN(x) w2))` over all hidden chunks `parts` (`weights`) as one program, written over x
     and returned (x itself). `ln` = (gamma, beta, eps) as `pair_swiglu`'s. Check `hsplit_eligible` first.
     The partial sums and the residual stay float32 until the one bf16 rounding at the end. `defines`: extra compute
@@ -948,17 +979,20 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     pack_silu = pack_silu and silu_poly in (1, 2)
     from .tenstorrent import lever
     wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed"), lever("ws_hsplit_mmred")
-    key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu, wmc,
+    odt = x.dtype if out_dtype is None else out_dtype
+    out = x if odt == x.dtype else ttnn.allocate_tensor_on_device(
+        x.shape, odt, x.layout, device, x.memory_config())
+    key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, x.dtype, odt, silu_poly, float(ln[2]), pack_silu, wmc,
            seed, tuple(defines), rings, mmred)
     if key not in _CACHE:
         _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
-                                defines, rings, mmred)
+                                defines, rings, mmred, out_dt=odt, out=out)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:
         k.common_runtime_args = [x.buffer_address(), ln[0].buffer_address(), ln[1].buffer_address()] + waddr
     for k in kernels[1::3]:
-        k.common_runtime_args = [x.buffer_address()]
+        k.common_runtime_args = [out.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-    ttnn.generic_op([x] + [t for pair in parts for t in pair] + list(ln[:2]) + [x], pd)
-    return x
+    ttnn.generic_op([x] + [t for pair in parts for t in pair] + list(ln[:2]) + [out], pd)
+    return out

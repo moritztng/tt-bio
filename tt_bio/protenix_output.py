@@ -65,25 +65,33 @@ def _tm_weight(n, bins):
     return 1 / (1 + (bin_centers(*bins) / _norm(n)) ** 2)
 
 
-def calculate_ptm(pae_prob, has_frame, token_mask=None):
+def _pair_tm(pae_prob, n, bins=PAE_BINS):
+    return pae_prob @ _tm_weight(n, bins).to(device=pae_prob.device, dtype=pae_prob.dtype)
+
+
+def calculate_ptm(pae_prob, has_frame, token_mask=None, _tt=None):
     has_frame = has_frame.bool()
     if token_mask is not None:
         m = token_mask.bool()
-        pae_prob, has_frame = pae_prob[..., m, :, :][..., :, m, :], has_frame[m]
+        if not bool(m.all()):
+            pae_prob, has_frame = pae_prob[..., m, :, :][..., :, m, :], has_frame[m]
+            _tt = None
     if has_frame.sum() == 0:
         return torch.zeros(pae_prob.shape[:-3])
-    tt = (pae_prob * _tm_weight(has_frame.shape[-1], PAE_BINS)).sum(-1)
+    tt = _pair_tm(pae_prob, has_frame.shape[-1], PAE_BINS) if _tt is None else _tt
     return tt.mean(-1)[..., has_frame].max(-1).values
 
 
-def calculate_iptm(pae_prob, has_frame, asym_id, token_mask=None, eps=1e-8):
+def calculate_iptm(pae_prob, has_frame, asym_id, token_mask=None, eps=1e-8, _tt=None):
     has_frame = has_frame.bool()
     if token_mask is not None:
         m = token_mask.bool()
-        pae_prob, has_frame, asym_id = pae_prob[..., m, :, :][..., :, m, :], has_frame[m], asym_id[m]
+        if not bool(m.all()):
+            pae_prob, has_frame, asym_id = pae_prob[..., m, :, :][..., :, m, :], has_frame[m], asym_id[m]
+            _tt = None
     if has_frame.sum() == 0:
         return torch.zeros(pae_prob.shape[:-3])
-    tt = (pae_prob * _tm_weight(has_frame.shape[-1], PAE_BINS)).sum(-1)
+    tt = _pair_tm(pae_prob, has_frame.shape[-1], PAE_BINS) if _tt is None else _tt
     diff = asym_id[None, :] != asym_id[:, None]
     iptm = (tt * diff).sum(-1) / (eps + diff.sum(-1))
     return iptm[..., has_frame].max(-1).values
@@ -95,12 +103,18 @@ def _dense(asym_id):
     return torch.unique(asym_id, return_inverse=True)[1]
 
 
-def chain_ptm(pae_prob, has_frame, asym_id, token_is_ligand):
+def chain_ptm(pae_prob, has_frame, asym_id, token_is_ligand, _tt=None):
     has_frame, a = has_frame.bool(), _dense(asym_id)
     n = int(a.max()) + 1
+    B = pae_prob.shape[:-3]
+    if n == 1:
+        p = calculate_ptm(pae_prob, has_frame, _tt=_tt)
+        return {"chain_ptm": p.unsqueeze(-1),
+                "chain_iptm": torch.zeros(B + (1,)),
+                "chain_pair_iptm": torch.zeros(B + (1, 1)),
+                "chain_pair_iptm_global": torch.zeros(B + (1, 1))}
     masks = [a == c for c in range(n)]
     is_lig = [token_is_ligand[m].sum() >= m.sum() // 2 for m in masks]
-    B = pae_prob.shape[:-3]
     # calculate_iptm over the tokens of chains i and j, from each row's PAE probabilities summed over every chain's
     # columns: only the inter-chain blocks count there, and gathering the pair block per chain pair cost ~3 s a fold
     # at 1024 tokens (11 chains). Equal to it up to float summation order.
@@ -117,7 +131,7 @@ def chain_ptm(pae_prob, has_frame, asym_id, token_is_ligand):
             pair[:, i, j] = pair[:, j, i] = row[..., f].max(-1).values
     cptm = torch.zeros(B + (n,))
     for c in range(n):
-        cptm[:, c] = calculate_ptm(pae_prob, has_frame, token_mask=masks[c])
+        cptm[:, c] = calculate_ptm(pae_prob, has_frame, token_mask=masks[c], _tt=_tt)
     framed = [bool((masks[i] & has_frame).any()) for i in range(n)]
     ciptm = torch.zeros(B + (n,))
     for c in range(n):
@@ -234,30 +248,41 @@ def token_frames(feats) -> torch.Tensor:
 
 
 def summarize(pae_logits, plddt_logits, pde_logits, contact, token_asym_id, token_has_frame, coords,
-              atom_to_token_idx, atom_is_polymer, n_recycle):
+              atom_to_token_idx, atom_is_polymer, n_recycle,
+              *, pae_prob=None, atom_plddt=None, token_pair_pae=None, token_pair_pde=None):
     """Upstream ``compute_full_data_and_summary`` for N_s samples: lists of per-sample summary and full-data dicts.
 
     pae/pde logits [N_s, N_tok, N_tok, 64], plddt logits [N_s, N_atom, 50], contact [N_tok, N_tok] or
     [N_s, N_tok, N_tok], coords [N_s, N_atom, 3]. Computed per sample, in float32, like upstream. Full data is
-    always built (upstream's model calls this with return_full_data=True): it carries the B-factors."""
-    n_s = pae_logits.shape[0]
+    always built (upstream's model calls this with return_full_data=True): it carries the B-factors.
+    Optional keyword tensors reuse already-computed float32 softmax/expected scores from the confidence head."""
+    n_s = coords.shape[0] if pae_logits is None else pae_logits.shape[0]
     if contact.dim() == 2:
         contact = contact.unsqueeze(0).expand(n_s, -1, -1)
     atom_to_token_idx = atom_to_token_idx.long()
     atom_is_polymer = atom_is_polymer.long()
     tok_lig = torch.zeros_like(token_asym_id.long()).scatter_add(0, atom_to_token_idx, 1 - atom_is_polymer) > 0
     summaries, fulls = [], []
+    has_any_frame = bool(token_has_frame.bool().any())
     for i in range(n_s):
-        fd = {"atom_plddt": logits_to_score(plddt_logits[i:i + 1].float(), PLDDT_BINS),
-              "token_pair_pde": logits_to_score(pde_logits[i:i + 1].float(), PDE_BINS),
-              "contact_probs": contact[i].float().clone()}
-        fd["token_pair_pae"], pae_prob = logits_to_score(pae_logits[i:i + 1].float(), PAE_BINS, return_prob=True)
+        fd = {
+            "atom_plddt": (logits_to_score(plddt_logits[i:i + 1].float(), PLDDT_BINS)
+                           if atom_plddt is None else atom_plddt[i:i + 1].float()),
+            "token_pair_pde": (logits_to_score(pde_logits[i:i + 1].float(), PDE_BINS)
+                               if token_pair_pde is None else token_pair_pde[i:i + 1].float()),
+            "contact_probs": contact[i].float().clone(),
+        }
+        if pae_prob is None or token_pair_pae is None:
+            fd["token_pair_pae"], pp = logits_to_score(pae_logits[i:i + 1].float(), PAE_BINS, return_prob=True)
+        else:
+            fd["token_pair_pae"], pp = token_pair_pae[i:i + 1].float(), pae_prob[i:i + 1].float()
+        tt = _pair_tm(pp, int(token_has_frame.shape[-1]), PAE_BINS) if has_any_frame else None
         sm = {"plddt": fd["atom_plddt"].mean(-1) * 100,
               "gpde": (fd["token_pair_pde"] * fd["contact_probs"]).sum((-1, -2)) / fd["contact_probs"].sum((-1, -2)),
-              "ptm": calculate_ptm(pae_prob, token_has_frame),
-              "iptm": calculate_iptm(pae_prob, token_has_frame, token_asym_id)}
+              "ptm": calculate_ptm(pp, token_has_frame, _tt=tt),
+              "iptm": calculate_iptm(pp, token_has_frame, token_asym_id, _tt=tt)}
         sm.update(chain_gpde(fd["token_pair_pde"], fd["contact_probs"], token_asym_id))
-        sm.update(chain_ptm(pae_prob, token_has_frame, token_asym_id, tok_lig))
+        sm.update(chain_ptm(pp, token_has_frame, token_asym_id, tok_lig, _tt=tt))
         sm.update(chain_plddt(fd["atom_plddt"], token_asym_id, atom_to_token_idx))
         sm["has_clash"] = has_clash(coords[i:i + 1].float(), token_asym_id, atom_to_token_idx, atom_is_polymer)
         sm["disorder"] = torch.zeros_like(sm["ptm"])
