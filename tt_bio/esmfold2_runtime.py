@@ -2472,6 +2472,8 @@ _WH_NORMAL_KNOBS = (
     ("trimul_tail", "T1_H_OUTER", True),
     ("trimul_tail", "T1_RR", True),
     ("trimul_tail", "T1_LN_BATCH", 2),
+    ("trimul_tail", "T1_GOUT_FL", 2),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
     ("trimul_tail", "T1_ZPRE", 3),
     ("trimul_tail", "T1_LN_FUSED", 3),
     ("trimul_tail", "T2_GPACE", 2),

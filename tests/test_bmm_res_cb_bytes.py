@@ -309,4 +309,28 @@ def test_wh_dram_lever_is_wh_default_and_odd_tail_slice_balances(monkeypatch):
         assert need_in <= bmm_res.L1_BUDGET and need_in <= WH_BANK
         assert need_out <= bmm_res.L1_BUDGET and need_out <= WH_BANK
 
+    # WH 1280 b1 ([1, 256, 1280, 1280], mt=40): bit-exact tail-split configs for bfp8 and bf16.
+    ts16 = [bmm_res._tail_slice(40, 16, p) for p in range(16)]
+    assert sum(rc for _, rc in ts16) == 40 and all(rc in (2, 3) for _, rc in ts16)
+    mk_1280_b8 = SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(1, 256, 1280, 1280),
+        padded_shape=(1, 256, 1280, 1280), memory_config=lambda: mc,
+    )
+    mk_1280_b16 = SimpleNamespace(
+        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, shape=(1, 256, 1280, 1280),
+        padded_shape=(1, 256, 1280, 1280), memory_config=lambda: mc,
+    )
+    assert bmm_res.dram_kwargs(mk_1280_b8, mk_1280_b8, False, True) == {
+        "tail_split": 16, "res_a": False, "b_pace": 16,
+    }
+    assert bmm_res.dram_kwargs(mk_1280_b8, mk_1280_b8, True, True) == {
+        "tail_split": 8, "res_a": False,
+    }
+    assert bmm_res.dram_kwargs(mk_1280_b16, mk_1280_b16, False, True) == {
+        "tail_split": 4, "res_a": False, "b_pace": 8,
+    }
+    assert bmm_res.dram_kwargs(mk_1280_b16, mk_1280_b16, True, True) == {
+        "tail_split": 4, "res_a": False, "b_pace": 8,
+    }
+
 

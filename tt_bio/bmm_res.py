@@ -327,10 +327,21 @@ def _wh_dram_512_b1(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: Wormhole 1280 b1 ([1, 256, 1280, 1280] bfp8 HiFi3, 8x9=72 cores) tail-split configs from
+#: w69c + w69e-bmm1280-v4 (`.108`, AICLK 1000 MHz, max_abs=0.0 vs tail_split=1):
+#:   tri_out (ta=False, tb=True): 15.7922 -> 13.5695 ms (-14.1%, min 13.4262, ts=16, b_pace=16)
+#:   tri_in  (ta=True,  tb=True): 16.5505 -> 15.1384 ms (-8.5%,  min 14.6112, ts=8)
+def _wh_dram_1280_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if not transpose_a and transpose_b:
+        return {"tail_split": 16, "b_pace": 16}
+    return {"tail_split": 8}
+
+
 #: Per-shape overrides used only when the opt-in `trimul_bres_wh_dram` lever is enabled on Wormhole.
 WH_DRAM_CFG: dict = {
     (4, 256, 352, 352): _wh_dram_352_b4,
     (1, 256, 512, 512): _wh_dram_512_b1,
+    (1, 256, 1280, 1280): _wh_dram_1280_b1,
 }
 
 
@@ -383,11 +394,20 @@ def _wh_dram_wide_512_b1_bf16(transpose_a: bool, transpose_b: bool, out_dtype=No
     return cfg
 
 
+#: Wormhole 1280 b1 ([1, 256, 1280, 1280] bf16 HiFi4, 8x9=72 cores) tail-split configs from
+#: w69c + w69e-bmm1280-v4 (`.108`, AICLK 1000 MHz, max_abs=0.0 vs tail_split=1):
+#:   tri_out (ta=False, tb=True): 35.8704 -> 32.4051 ms (-9.7%,  min 32.0387, ts=4, b_pace=8)
+#:   tri_in  (ta=True,  tb=True): 36.3127 -> 29.7962 ms (-17.9%, min 29.0791, ts=4, b_pace=8)
+def _wh_dram_1280_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    return {"tail_split": 4, "b_pace": 8}
+
+
 WH_DRAM_CFG_BF16: dict = {
     (1, 256, 512, 512): _wh_dram_512_b1_bf16,
     (1, 320, 512, 512): _wh_dram_wide_512_b1_bf16,
     (1, 448, 512, 512): _wh_dram_wide_512_b1_bf16,
     (1, 512, 512, 512): _wh_dram_wide_512_b1_bf16,
+    (1, 256, 1280, 1280): _wh_dram_1280_b1_bf16,
 }
 
 
