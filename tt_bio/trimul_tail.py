@@ -1976,7 +1976,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         nu = int(xcm.shape[0]) * retile * retile
         if T2PK_MB is None:
             unsplit_bal = nu / (((nu + ncores - 1) // ncores) * ncores)
-            if unsplit_bal < 0.85:
+            if unsplit_bal < T2PK_MIN_BAL:
                 # Defer exact tail-split balance check until Mb is selected below.
                 pass
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
@@ -1989,7 +1989,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
                 continue
-            if T2PK_MB is None and _t2pk_tail_split(nu, ncores, mb)[1] < 0.85:
+            if T2PK_MB is None and _t2pk_tail_split(nu, ncores, mb)[1] < T2PK_MIN_BAL:
                 continue
             for rin in ins:
                 cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=False,
@@ -2002,7 +2002,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             if picked is not None:
                 break
         if picked is None:
-            if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs if TILE % mb == 0 and (mb * nt) % 4 == 0):
+            if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL for mb in mbs if TILE % mb == 0 and (mb * nt) % 4 == 0):
                 T2PK_WHY["balance"] = T2PK_WHY.get("balance", 0) + 1
                 T2_STATS[1] += 1
                 return None
@@ -2182,6 +2182,8 @@ def _t2pk_mbs(block, bh_t2_ok: bool, wh_h3_m4: bool = False, wdt=ttnn.bfloat16) 
 
 
 T2PK_TAIL_SPLIT = None  # None = auto (split remainder units when unsplit balance < 0.85); int = force (1, 2, 4, 8)
+# Minimum unit balance required for T2PK (default 0.85; opt-in TT_BIO_T2PK_MIN_BAL=0.84 unlocks WH 352 b1: 121/144=0.8403).
+T2PK_MIN_BAL = float(os.environ.get("TT_BIO_T2PK_MIN_BAL", "0.85"))
 T2_SBW = None
 
 
@@ -2236,7 +2238,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     if check_free_l1 and all_dram:
         cap = min(cap, _t2_free_l1(TT.get_device()))
     return any(TILE % mb == 0 and (mb * nt) % 4 == 0
-               and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
+               and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL)
                and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
                                   psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
                                   rt_alias=rt_alias, mr_alias=bool(T2_MR_ALIAS or bh_v3),
@@ -2325,7 +2327,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=xcm)
         bh_v3 = _t2_bh_v3_ok(resid=resid, retile=xcm)
         mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4, wdt=wdt)
-        if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs):
+        if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL for mb in mbs):
             why = "balance"
     if why is None:
         ins = (_t2pk_ins(bh_t2_ok, retile, bh_v3=True) if bh_v3
@@ -2343,7 +2345,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                 res_b += -(-_tiles // ncores) * MG.tile_bytes(_t.dtype)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes()) - res_b
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
-                   and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
+                   and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL)
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
                                       psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
                                       rt_alias=bool(T2_RT_ALIAS or wh_h3_m4 or bh_v3 or (_lever("t2_rt_alias") and bh_t2_ok)),
