@@ -145,8 +145,8 @@ def test_bres_t2_fuse_precision_defaults_and_kernel_invariants() -> None:
     assert 'os.environ.get("BRES_T2_FID", "hifi4")' in py_src
     assert 'os.environ.get("BRES_T2_P1_FID", "hifi2")' in py_src
     assert 'os.environ.get("BRES_T2_P2_FID", "hifi2")' in py_src
-    assert 'os.environ.get("BRES_T2_Z8_FP32", "1")' in py_src
-    assert 'os.environ.get("BRES_T2_BFP8_PRECISE", "1")' in py_src
+    assert 'env_flag("BRES_T2_Z8_FP32", True)' in py_src
+    assert 'env_flag("BRES_T2_BFP8_PRECISE", True)' in py_src
     assert "bfp8_pack_precise=bfp8_precise" in py_src
     assert "defines=compute_defines" in py_src
 

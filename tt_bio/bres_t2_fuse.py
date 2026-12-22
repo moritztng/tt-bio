@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from tt_bio.envflags import env_flag
+
 TILE = 32
 BFP8_TILE_BYTES = 1088
 BF16_TILE_BYTES = 2048
@@ -559,7 +561,7 @@ def fused_bres_t2(
             return None
         bc = min(bc, batch)
     pl_pw = pool_layout_bytes(st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc, persist_w=True)
-    allow_pw = os.environ.get("BRES_T2_NO_PERSIST_W", "0") != "1"
+    allow_pw = not env_flag("BRES_T2_NO_PERSIST_W", False)
     persist_w = bool(allow_pw and pl_pw["total_l1"] <= cap and pl_pw["xc_need"] <= pl_pw["p2_p"])
     pl = pl_pw if persist_w else pool_layout_bytes(
         st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc, persist_w=False
@@ -589,8 +591,8 @@ def fused_bres_t2(
     math_fid = fid_map.get(fid_name, ttnn.MathFidelity.HiFi4)
     p1_fid = fid_map.get(p1_fid_name, ttnn.MathFidelity.HiFi2)
     p2_fid = fid_map.get(p2_fid_name, ttnn.MathFidelity.HiFi2)
-    bfp8_precise = os.environ.get("BRES_T2_BFP8_PRECISE", "1") != "0"
-    z8_fp32 = os.environ.get("BRES_T2_Z8_FP32", "1") != "0"
+    bfp8_precise = env_flag("BRES_T2_BFP8_PRECISE", True)
+    z8_fp32 = env_flag("BRES_T2_Z8_FP32", True)
     key = (
         dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b),
         gx, gy, sbw, persist_w, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
@@ -702,7 +704,7 @@ def fused_bres_t2(
         c0_x, c0_y = xs[0], ys[0]
         x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
         is_rect = ((x1 - x0 + 1) * (y1 - y0 + 1) == ncores)
-        wp_mcast = 1 if (is_rect and ncores > 1 and os.environ.get("BRES_T2_NO_WP_MCAST", "0") != "1") else 0
+        wp_mcast = 1 if (is_rect and ncores > 1 and not env_flag("BRES_T2_NO_WP_MCAST", False)) else 0
         sender_xy = ((c0_x & 0xFFFF) << 16) | (c0_y & 0xFFFF)
 
         rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb, b_chunk=bc)
