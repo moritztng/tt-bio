@@ -180,12 +180,12 @@
           "when": "2026-12-21T01:39:16Z",
           "parity": "Passes all 6 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 5.786,
+            "s_per_fold": 4.168,
             "n": 4,
-            "spread_pct": 9.66,
+            "spread_pct": 2.47,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main b5302c5a8, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-20T10:54:26Z"
+            "versions": "tt-bio main 970596c0e, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-22T01:22:57Z"
           }
         },
         "h200": {
@@ -276,12 +276,12 @@
           "when": "2026-12-21T23:05:24Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio acbce1322)",
           "fast": {
-            "s_per_fold": 4.785,
+            "s_per_fold": 3.728,
             "n": 4,
-            "spread_pct": 5.04,
+            "spread_pct": 2.23,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 4e68067a3, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-19T00:18:25Z"
+            "versions": "tt-bio main 970596c0e, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-22T01:20:47Z"
           }
         },
         "h200": {
@@ -1099,12 +1099,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_design": 22.963,
+            "s_per_design": 18.718,
             "n": 4,
-            "spread_pct": 18.05,
+            "spread_pct": 1.61,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 5410af1d2 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-20T15:59:10Z",
+            "versions": "tt-bio main 970596c0e + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-22T01:25:45Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_design": 17.801,
