@@ -15,6 +15,7 @@ A row the bound cannot prove is computed in full on the card, so the result is t
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +30,16 @@ KERNEL = str(Path(__file__).resolve().parent / "kernels" / "dknn" / "dknn.cpp")
 # Read the index back behind an event (read_later) instead of with a blocking to_torch at .result(). A blocking read
 # waits for everything queued before it, which by then includes the token encoder; the event waits for the index only.
 ASYNC_READ = env_flag("RFD3_DKNN_ASYNC_READ", True)
-_CB = (0, 8)   # first CB of BRISC's and NCRISC's six
+def _cbox_defaults():
+    """Call-time defaults: bit-exact cbox+aabb enabled on Blackhole, off on Wormhole until screened."""
+    from .tenstorrent import is_wormhole
+    on_bh = not is_wormhole()
+    use_box = env_flag("RFD3_DKNN_CBOX_BOX", on_bh) if os.environ.get("RFD3_DKNN_CBOX_BOX") is not None else on_bh
+    use_cbox = (env_flag("RFD3_DKNN_CBOX", on_bh) if os.environ.get("RFD3_DKNN_CBOX") is not None else on_bh) or use_box
+    return use_cbox, use_box
+_MAX_BOX = 128
+_BOX_BYTES = _MAX_BOX * 24
+_CB = (0, 8)   # first CB of BRISC's and NCRISC's six (+6 = optional AABB buffer)
 _CACHE: dict = {}
 _MASKS: dict = {}
 
@@ -84,10 +94,16 @@ def _cb_sizes(L, MW, WO, CW=0):
 def fits(L, k):
     """True when both RISC-Vs' buffers fit one core's L1 (about 18k atoms at k 128)."""
     MW, WO, CW = _align(1 + (L + 31) // 32), _align(k), _align(4 + k + SLACK)
-    return len(_CB) * sum(_cb_sizes(L, MW, WO, CW)) + PROGRAM_RESERVE <= L1_PER_CORE
+    return len(_CB) * (sum(_cb_sizes(L, MW, WO, CW)) + _BOX_BYTES) + PROGRAM_RESERVE <= L1_PER_CORE
 
 
-def _build(device, L, K, MW, WO, xt, mt, ot, ct=None, rows=None):
+def _build(device, L, K, MW, WO, xt, mt, ot, ct=None, rows=None, use_cbox=None, use_box=None):
+    if use_cbox is None or use_box is None:
+        d_cbox, d_box = _cbox_defaults()
+        if use_box is None:
+            use_box = d_box
+        if use_cbox is None:
+            use_cbox = d_cbox or use_box
     g = device.compute_with_storage_grid_size()
     CW = int(ct.shape[1]) if ct is not None else 0
     r0, r1 = rows or (0, L)
@@ -98,6 +114,9 @@ def _build(device, L, K, MW, WO, xt, mt, ot, ct=None, rows=None):
         for i, size in enumerate(sizes):
             fmt = ttnn.CBFormatDescriptor(buffer_index=base + i, data_format=ttnn.uint32, page_size=size)
             cbs.append(ttnn.CBDescriptor(total_size=size, core_ranges=grid, format_descriptors=[fmt]))
+        if use_box:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=base + 6, data_format=ttnn.uint32, page_size=_BOX_BYTES)
+            cbs.append(ttnn.CBDescriptor(total_size=_BOX_BYTES, core_ranges=grid, format_descriptors=[fmt]))
     rts = [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]
     first = r0
     for group, per in ((cg1, work1), (cg2, work2)):
@@ -111,9 +130,14 @@ def _build(device, L, K, MW, WO, xt, mt, ot, ct=None, rows=None):
     assert first == r1, (first, r1)
     acc = [a for t in (xt, mt, ot, mt if ct is None else ct) for a in ttnn.TensorAccessorArgs(t).get_compile_time_args()]
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    defines = []
+    if use_box:
+        defines = [("DKNN_CBOX", "1"), ("DKNN_CBOX_BOX", "1")]
+    elif use_cbox and CW > 0:
+        defines = [("DKNN_CBOX", "1")]
     kernels = [ttnn.KernelDescriptor(kernel_source=KERNEL, source_type=path, core_ranges=grid,
                                      compile_time_args=[L, K, MW, WO, base, CW] + acc, runtime_args=rt,
-                                     common_runtime_args=[0] * 7, config=cfg)
+                                     common_runtime_args=[0] * 7, config=cfg, defines=defines)
                for base, rt, cfg in zip(_CB, rts, (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()))]
     return kernels, cbs
 
@@ -123,15 +147,22 @@ def _upload(a, device):
                            device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def _launch(device, L, k, xt, mt, WO, ot, o0, rows=None, cand=None):
+def _launch(device, L, k, xt, mt, WO, ot, o0, rows=None, cand=None, use_cbox=None, use_box=None):
     """One dknn program: rows (r0, r1) in full into ot from row o0, or (cand = (ct, m0, m1)) the candidate table's
     rows, each against its candidates and the movers [m0, m1)."""
+    if use_cbox is None or use_box is None:
+        d_cbox, d_box = _cbox_defaults()
+        if use_box is None:
+            use_box = d_box
+        if use_cbox is None:
+            use_cbox = d_cbox or use_box
     MW = int(mt.shape[1])
     ct, m0, m1 = cand or (None, 0, 0)
     rows = (0, int(ct.shape[0])) if ct is not None else rows or (0, L)
-    ck = (device.id(), L, k, MW, WO, rows, None if ct is None else int(ct.shape[1]))
+    key_cbox = (use_cbox if ct is not None else False, use_box)
+    ck = (device.id(), L, k, MW, WO, rows, None if ct is None else int(ct.shape[1]), key_cbox)
     if ck not in _CACHE:
-        _CACHE[ck] = _build(device, L, k, MW, WO, xt, mt, ot, ct, rows)
+        _CACHE[ck] = _build(device, L, k, MW, WO, xt, mt, ot, ct, rows, use_cbox=use_cbox, use_box=use_box)
     kernels, cbs = _CACHE[ck]
     for kd in kernels:
         kd.common_runtime_args = [xt.buffer_address(), mt.buffer_address(), ot.buffer_address(), o0,
