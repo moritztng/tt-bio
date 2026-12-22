@@ -454,6 +454,19 @@ _PAIR_WS_RESID = env_flag("RFD3_PAIR_WS_RESID", True)
 # fold. Wormhole @1000 A/B/A/B (seeds 60,61): normal 50.15 -> 49.15 s/design, fast flat (49.52 vs 49.55); p150a
 # @1350 normal 29.31 -> 28.87.
 _PAIR_WS_PSILU = env_flag("RFD3_PAIR_WS_PSILU", True)
+# 5-op SFPLUTFP32 TABLE1 LUT2 SiLU in pair_swiglu_ws (silu_poly=3, replacing the degree-6 polynomial;
+# works on BH and WH B0 via ADDR_MOD_3+base).
+# BH p300c page cell @1350 MHz (4 interleaved reps):
+#   normal 16.064 -> 15.430 s (-3.95%, -3.27% vs clean 15.952 s);
+#   fast 15.552 -> 14.987 s (-3.63% pooled, median 15.581 -> 14.966 s = -3.95%).
+# 8 paired BH normal seeds (62..69): drift 4.4-11.6 A vs 14.3-19.9 A floor, in_band 0.984->0.989,
+# breaks 3->3, clashes 395->376, unk 0.
+# On by default on Blackhole; RFD3_PAIR_WS_LUT2=0/1 forces it off/on (WH stays off until graded).
+_PAIR_WS_LUT2 = env_flag("RFD3_PAIR_WS_LUT2", False) if os.environ.get("RFD3_PAIR_WS_LUT2") is not None else None
+
+
+def _pair_ws_lut2_on():
+    return (not is_wormhole()) if _PAIR_WS_LUT2 is None else _PAIR_WS_LUT2
 # The token encoder's pair path (process_z, transition_2 x2, each Pairformer block's z_transition) is pointwise per
 # token pair, a function of Z_init (fixed for a design) and that pair's distance bin (and self-conditioning bin).
 # Bit-exact memo: per recycle slot the outputs after block 0 and block 1 stay on the card, and a step recomputes only
@@ -1472,14 +1485,15 @@ class Transition(Module):
                else self.compute_kernel_config.math_fidelity)
         # The input RMSNorm as the program's prologue: bit-identical to ttnn.rms_norm first, and the normalised
         # tensor never goes to DRAM. p150a @1350 2.65 -> 2.39 ms (hidden 256), 4.38 -> 4.09 (512); flat on WH.
+        sp = 3 if _pair_ws_lut2_on() else None
         if _WS.eligible(x, self._ws12, self._ws3, ln=(self.norm_w, None), resid=r):
-            return _WS.pair_swiglu(x, self._ws12, self._ws3, fid, ln=(self.norm_w, None, 1e-6), resid=r,
+            return _WS.pair_swiglu(x, self._ws12, self._ws3, fid, silu_poly=sp, ln=(self.norm_w, None, 1e-6), resid=r,
                                   pack_silu=_PAIR_WS_PSILU, rows=rows,
                                   resid_src=None if r is None or r is x else x)
         if rows is not None:
             return None
         xn = ttnn.rms_norm(x, weight=self.norm_w, epsilon=1e-6, compute_kernel_config=self.compute_kernel_config)
-        out = _WS.pair_swiglu(xn, self._ws12, self._ws3, fid, resid=r, pack_silu=_PAIR_WS_PSILU)
+        out = _WS.pair_swiglu(xn, self._ws12, self._ws3, fid, silu_poly=sp, resid=r, pack_silu=_PAIR_WS_PSILU)
         ttnn.deallocate(xn)
         return out
 
