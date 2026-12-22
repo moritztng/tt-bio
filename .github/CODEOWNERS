@@ -1,0 +1,4 @@
+# Default owners (replace with Tenstorrent org team after transfer)
+* @moritztng
+/.github/ @moritztng
+/.github/CODEOWNERS @moritztng

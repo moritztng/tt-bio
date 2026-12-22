@@ -1289,6 +1289,10 @@ Tools other people built that use tt-bio as the fold engine:
 
 Built something? Open an issue and we'll add it.
 
+## Responsible Use
+
+TT-Bio is provided for research use only and is not intended for clinical, diagnostic, or therapeutic use. Users are responsible for complying with applicable laws, biosafety guidelines, and upstream model licenses when running structure prediction or biomolecular design models.
+
 ## Contact
 
 To run TT-Bio on your own hardware, or for a model it does not run yet, write to bio@tenstorrent.com or use the form

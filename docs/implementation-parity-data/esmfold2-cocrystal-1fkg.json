@@ -2,7 +2,7 @@
   "_about": "ESMFold2 protein-ligand cocrystal parity, the leg that answers whether the ttnn port folds a co-fold and puts the ligand in the right pocket. Same harness as every other esmfold2 row (scripts/esmfold2_e2e_parity.py), plus the ligand-placement metrics that row cannot carry: pLDDT/distogram/coordinates are dominated by the L^2 protein block and barely move if the ligand ends up in solvent. Target PDB 1FKG (FKBP12 107 aa + SB3), examples/fkg_ligand.yaml, 140 tokens. The protein-only entry is the control: same protein, no ligand, 107 tokens, and slightly WORSE on every parity metric, so the ligand costs no parity. The nucleic entry is a path check at reduced settings (1 recycle, 20 steps) on an arbitrary DNA duplex, not an accuracy claim. Pocket scores come from scripts/esmfold2_ligand_pocket.py against the deposited 1FKG; its controls are 0.000 A / recall 1.0 for identical files and exactly 30.000 A / recall 0.0 for a 30 A displaced ligand.",
   "run": {
     "date": "2026-09-09",
-    "host": "japanfold-ssh (Wormhole Galaxy UF-EV-A13-GWH02)",
+    "host": "<galaxy-ssh> (Wormhole Galaxy <galaxy-host>)",
     "device": 1,
     "config": {
       "checkpoint": "esmfold2",
@@ -473,7 +473,7 @@
   },
   "token_axis_census": {
     "_about": "tests/test_token_axis_bucketing_hw.py::test_a_ligand_token_axis_is_not_ragged_either, added here because every existing census row feeds a protein FASTA and no model's ligand axis had ever been censused. 98 aa + BTN = 114 tokens.",
-    "host": "japanfold-ssh card 1",
+    "host": "<galaxy-ssh> card 1",
     "result": "3 passed, 0 masked_ragged calls",
     "rows": [
       "esmfold2 (ligand axis)",

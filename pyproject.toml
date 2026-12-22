@@ -48,8 +48,7 @@ dependencies = [
     # >=5.5.0 clears all 3 open dependabot alerts (#3 Trainer RCE fixed 5.0.0rc3,
     # #4 config.json RCE fixed 5.3.0, #5 LightGlue RCE fixed 5.5.0 -- N/A to tt-bio,
     # no LightGlue usage). CPU-level bit-exact parity verified (transformers
-    # 4.57.6 -> 5.5.0/5.14.1, same torch, same weights, same seed):
-    # ~/.coworker/state/tt-bio-dependabot-transformers-triage.md.
+    # 4.57.6 -> 5.5.0/5.14.1, same torch, same weights, same seed).
     "transformers>=5.5.0,<6.0",  # the vendored ESMFold2 model runs on the stock transformers core
     "zstd",                  # esm MSA utils (vendored)
     "msgpack-numpy",         # esm structure serialization (vendored)

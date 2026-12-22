@@ -146,7 +146,7 @@ MIT-licensed and credited in the top-level LICENSE.
    Note:          only params_model_1_ptm.npz is extracted and kept; downloaded on first
                   use, not redistributed here
 
-13. RFD4 evidence and grading method — four checks in our own code follow the
+12. RFD4 evidence and grading method — four checks in our own code follow the
    method of an independent RFD4 port by Magnus Bauer (IPD / Baker Lab): counting
    the trunk passes that ran instead of deriving them from the schedule, a digest
    on every evidence line, the preregistered paired sign test on a frozen holdout
@@ -160,7 +160,7 @@ MIT-licensed and credited in the top-level LICENSE.
    License:       MIT, the same licence as tt-bio
    Credit:        Magnus Bauer <magnusb@uw.edu>
 
-14. RFD4 reward validity and weight completeness. Two checks in tt_bio/rfd4/ follow
+13. RFD4 reward validity and weight completeness. Two checks in tt_bio/rfd4/ follow
    the stricter checks of Magnus Bauer's independent RFD4 port. A NaN, infinite or
    non-numeric weighted metric now makes a candidate invalid with a reason naming the
    key, and invalid candidates rank last, the way his release reward does; beam rewards
@@ -173,7 +173,7 @@ MIT-licensed and credited in the top-level LICENSE.
    License:       MIT, the same licence as tt-bio
    Credit:        Magnus Bauer <magnusb@uw.edu>
 
-15. tt_bio/_vendor/mol1/ — Mol-1's input pipeline: the numpy MSA assembly line
+14. tt_bio/_vendor/mol1/ — Mol-1's input pipeline: the numpy MSA assembly line
    (deduplication, species pairing, row caps) and the template pipeline (.a3m/.hhr
    hit parsing, release-date filter, kalign realignment, template features) and the
    hmmsearch template and nhmmer RNA MSA searches, so a
@@ -191,7 +191,7 @@ MIT-licensed and credited in the top-level LICENSE.
    Modifications: imports rewritten to the tt_bio._vendor.mol1 namespace, logging via
                   the standard library; load_json_cached keeps only its JSON branch.
 
-16. tt_bio/diffdock/constants.py — DiffDock-L's categorical vocabularies and residue
+15. tt_bio/diffdock/constants.py — DiffDock-L's categorical vocabularies and residue
    tables: the ligand- and receptor-atom feature lists, the amino-acid name maps, the
    14-slot side-chain atom order and the chi-angle atom quadruples. These are the
    released checkpoint's own vocabularies, so an index means what it means only if the
@@ -206,7 +206,7 @@ MIT-licensed and credited in the top-level LICENSE.
                   restriction of ProDy's residue map to the residues upstream's C-alpha
                   selection can admit.
 
-17. OpenDDE and OpenDDE v2 (tt_bio/opendde.py, opendde_data.py, tt_bio/opendde_v2/,
+16. OpenDDE and OpenDDE v2 (tt_bio/opendde.py, opendde_data.py, tt_bio/opendde_v2/,
    tt_bio/tfg/). An independent ttnn reimplementation for Tenstorrent; no upstream
    OpenDDE source is vendored. The architecture, the input format and the
    checkpoints are by Aureka Biotechnologies; tt-bio downloads the checkpoints upstream publishes on
@@ -216,7 +216,7 @@ MIT-licensed and credited in the top-level LICENSE.
                   publishes with them
    Credit:        Aureka Biotechnologies, who gave us early access to OpenDDE v2
 
-18. CellGemma (tt_bio/cellgemma/). An independent ttnn reimplementation of
+17. CellGemma (tt_bio/cellgemma/). An independent ttnn reimplementation of
    Google DeepMind's CellGemma (Gemma 4 E4B virtual-cell perturbation model)
    for Tenstorrent; no upstream CellGemma source is vendored. tt-bio downloads
    the weights, tokenizer, knowledge-graph sentences, and ExpressionDecoders
@@ -225,18 +225,56 @@ MIT-licensed and credited in the top-level LICENSE.
    License:       Apache-2.0 — Copyright Google DeepMind (model weights and
                   ExpressionDecoders, for research use per upstream model card)
 
-19. BioEmu-2 (tt_bio/bioemu2/). An independent ttnn reimplementation of
+18. BioEmu-2 (tt_bio/bioemu2/). An independent ttnn reimplementation of
    Microsoft Research's BioEmu-2 all-atom biomolecular equilibrium ensemble
    model for Tenstorrent, with polymer reference conformer templates exported
    to tt_bio/bioemu2/polymer_templates.json from upstream bioemu2. tt-bio
    downloads the weights directly from Hugging Face on first use.
    Source:        https://github.com/microsoft/bioemu2
                   https://huggingface.co/microsoft/bioemu2
-   License:       MIT — Copyright (c) Microsoft Corporation
+   License:       MIT - Copyright (c) Microsoft Corporation
+
+19. tt_bio/_vendor/nesso/ - Nesso-1 host-side support.
+   Source:        https://github.com/recursionpharma/nesso @ f0156e9
+   License:       Apache-2.0 - Copyright Recursion Pharmaceuticals
+                  (tt_bio/_vendor/nesso/LICENSE)
+
+20. tt_bio/_vendor/atomworks/experimental/protonation/external/dimorphite_dl/ -
+   dimorphite-dl 1.2.4 protonation helper bundled with AtomWorks.
+   Source:        Durrant Lab (dimorphite-dl 1.2.4)
+   License:       Apache-2.0
+                  (tt_bio/_vendor/atomworks/experimental/protonation/external/dimorphite_dl/LICENSE)
+
+21. tt_bio/_vendor/atomworks/external/xyz2mol_tm/ - xyz2mol_tm bond-order helper
+   bundled with AtomWorks.
+   License:       MIT - Copyright (c) 2024 Jensen Group
+                  (tt_bio/_vendor/atomworks/external/xyz2mol_tm/LICENSE)
+
+22. TMol-derived internal coordinates -
+   tt_bio/_vendor/atomworks/experimental/protonation/hydrogen_icoors.json.
+   License:       Apache-2.0
+
+23. SaProt (tt_bio/saprot.py) - independent ttnn reimplementation.
+   Source:        https://huggingface.co/westlake-repl
+   Weights:       westlake-repl/SaProt_*_AF2 (MIT, downloaded on demand).
+   External tool: foldseek CLI is GPL-3.0, NOT vendored or linked (invoked as
+                  a user-installed subprocess only).
+
+24. RFdiffusion3 (tt_bio/rfd3/) - independent ttnn reimplementation.
+   Source:        https://files.ipd.uw.edu/pub/rfd3/
+   License:       BSD-3-Clause - Institute for Protein Design, University of Washington.
+
+25. ESM-2 650M (used by Nesso-1 and SaProt).
+   Source:        https://huggingface.co/facebook/esm2_t33_650M_UR50D
+   License:       MIT - Copyright (c) Meta Platforms, Inc.
+
+26. ABodyBuilder3 (tt_bio/abodybuilder3*.py, tt_bio/train/abb3_*.py).
+   Note:          Upstream license and weight attribution pending verification
+                  before org transfer.
 
 Not included
 
-12. BindCraft 2 — tt-bio contains none of its code and does not distribute or serve it.
+BindCraft 2 - tt-bio contains none of its code and does not distribute or serve it.
    tt_bio.bindcraft2 is an adapter that binds to a copy of BindCraft 2 you install
    yourself, and runs that copy's own design loop with tt-bio's AlphaFold 2 trunk.
    BindCraft 2 stays under its own licence; tt-bio grants no rights in it.
@@ -253,3 +291,10 @@ Not included
                   Running it yourself and sharing the designs it produces does not.
    Name:          "BindCraft2" is a trademark of the University of Zurich. tt-bio is
                   not affiliated with or endorsed by the BindCraft 2 authors.
+
+Research Use and Biosecurity Disclaimer
+
+tt-bio is provided for research use only and is not intended for clinical,
+diagnostic, or therapeutic use. Users are responsible for complying with all
+applicable laws, institutional biosafety policies, and third-party model licenses
+when using structure prediction or de novo biomolecular design workflows.

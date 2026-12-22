@@ -26,6 +26,9 @@ ALLOWED = {
     "README.md",          # entry point
     "LICENSE",            # MIT
     "NOTICE",             # third-party attribution, required by the licences we bundle
+    "SECURITY.md",        # private vulnerability reporting policy
+    "CONTRIBUTING.md",    # contribution guidelines
+    "CODE_OF_CONDUCT.md", # community standards
     "CHANGELOG.md",       # release history
     "RELEASING.md",       # release runbook
     "pyproject.toml",     # package definition

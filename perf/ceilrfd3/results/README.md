@@ -52,14 +52,14 @@ the new one.
 
 ## served_2026_09_09.jsonl — the same ladder through the production platform
 
-`ws:japanfold-rfd3-1024-uncap`, the pass that shipped `adf0ec6c` to JapanFold and moved the
+`<rfd3-1024-uncap>`, the pass that shipped `adf0ec6c` to JapanFold and moved the
 platform's published wall 704 -> 1024. Eight rows: the before state, two staging legs on the new
 pin, and the real keyless-API jobs either side of the flip.
 
 What the rows are for, beyond the record:
 
 * **704 served == 704 on the ladder, to the byte.** `7805635d`, a real job through
-  `https://api.japanfold.aiand.com/v1/designs` on the OLD pin, returns md5
+  `<api-endpoint>/v1/designs` on the OLD pin, returns md5
   `8e3713364d1e29b0661330f828a83443` — the same file as `../whverify/wh_cap704.cif`. So the
   served path and the bench are the same computation here, and the pin bump is bit-exact at 704.
 * **1024 was a real failure before the pin, not just a misleading warning.** `2a772d9e` was

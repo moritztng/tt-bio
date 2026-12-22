@@ -78,10 +78,10 @@ A run's status is `ok` only if every job was `ok`, and `failed` if any was not.
 
 ```json
 {"online_workers": 31, "total_workers": 32,
- "workers": [{"worker_id": "gwh01:tenstorrent:7", "host": "gwh01", "accelerator": "tenstorrent",
-              "device_id": "7", "label": "gwh01:tt7", "model": "esmfold2",
+ "workers": [{"worker_id": "galaxy-01:tenstorrent:7", "host": "galaxy-01", "accelerator": "tenstorrent",
+              "device_id": "7", "label": "galaxy-01:tt7", "model": "esmfold2",
               "online": true, "idle_s": 0.4, "running": [{"run_id": "job-42", "job_id": "t3"}]}],
- "hosts": [{"host": "gwh01", "devices": 31, "accelerators": ["tenstorrent"]}],
+ "hosts": [{"host": "galaxy-01", "devices": 31, "accelerators": ["tenstorrent"]}],
  "runs": {"running": 1, "ok": 17}, "jobs": {"running": 3, "ok": 20}}
 ```
 
