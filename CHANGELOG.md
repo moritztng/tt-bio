@@ -6,6 +6,18 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **Opt-in Blackhole `trimul_t2pk` v3 lever `t2_bh_v3`** (`rfn-bh-t2-v3`; in `LEVERS`, `UNGRADED_LEVERS`,
+  and `TRAIN_DROPS` only, zero changes to `BH_*`, `WH_*`, `NORMAL_LEVERS`, or `FAST_LEVERS`): bundles
+  `rt_alias`, `drop_var`, `mr_alias`, `xc_p_alias`, `pk_in=(4, 2, 1)`, and `xpace=4` (`1,228,800 B` L1,
+  scoped to Blackhole, `retile is not None`, and `bfloat8_b` residual `z`, bit-exact), and fixes the
+  dead `T2_PK_PREFETCH` placement in `tt_bio/kernels/trimul_tail_res/reader_ln.cpp` under `T2_RETILE`.
+  Stacked with existing opt-in `t2_retile_batch`, 3-pair alternating whole-design ABBA on `qb2:0`
+  (`p300c-dev`, `BH 69`, `AICLK 1225..1293 MHz`, bit-exact across all 3 shapes, `2,069` CIFs /
+  `2,801,367` atoms / `0` nonfinite / `0` zero-atom): `512 b4` `+1.38%` raw / `+2.17% @1350`, `256 b32`
+  `+0.29%` raw / `+1.46% @1350`, `128 b128` `+0.64%` raw / `+1.26% @1350` (`B` clocked `-8..-15 MHz`
+  lower at `+0.7..+3.7 W` higher power). Non-bit-exact `t2_lofi` probe on top regressed `@1350` (`512 b4`
+  `-1.47%` vs `cand_be`, `256 b32` `-0.91%` vs `cand_be`) despite lower power boosting `AICLK`
+  ([details](docs/tuning-flags.md#tt_bio_levers)).
 - **Opt-in Blackhole `trimul_t2pk` v2 levers** (`t2_pk_all`, `t2_pk_in2`, `t2_z8_fpu`; all in `LEVERS`,
   `UNGRADED_LEVERS`, and `TRAIN_DROPS`, zero changes to any default lever set). On `qb2:0` (`p300c-dev`,
   `AICLK 1218..1287 MHz`, alternating ABBA `design_s`): `256 b32` (`t2_pk_all`, `n=3v3`) `+2.39%` raw /
