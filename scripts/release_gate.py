@@ -2737,6 +2737,67 @@ def run_rfd4_trunk(keep: bool) -> dict:
     return row
 
 
+# RFD4's Wormhole parity leg: runs the self-contained float64 trunk parity suite (no goldens
+# needed, unlike tests/test_rfd4_trunk_golden.py which stays on Blackhole) plus the on-card
+# rfd4_pair_init kernel unit test against float64 (including the WH 336 bfp8 masked case).
+RFD4_WH_PARITY_TESTS = ("tests/test_rfd4_trunk_parity.py",)
+RFD4_PAIR_INIT_UNIT = ("perf/rfd4/pair_init/unit_test.py", "--quick")
+RFD4_WH_TIMEOUT_S = 1800
+
+
+def run_rfd4_wh(keep: bool) -> dict:
+    """Run RFD4 Wormhole parity (float64 trunk suite + rfd4_pair_init unit test) on the pinned card."""
+    import xml.etree.ElementTree as ET
+    work = RUN_DIR / "perf" / "rfd4" / "gate_parity_wh"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    junit = work / "junit.xml"
+    cmd = [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+           f"--junitxml={junit}", *RFD4_WH_PARITY_TESTS]
+    print(f"\n{'='*70}\n[rfd4-wh] trunk parity vs float64 "
+          f"({', '.join(RFD4_WH_PARITY_TESTS)})\n{'='*70}", flush=True)
+    row = {"model": "rfd4", "seconds": None, "tests": None, "failed": None, "skipped": None,
+           "pair_init_ok": None, "gate": False, "error": None}
+    t0 = time.monotonic()
+    rc, timed_out = _run_fold(cmd, RFD4_WH_TIMEOUT_S, cwd=REPO_ROOT)
+    if timed_out:
+        row["seconds"] = time.monotonic() - t0
+        row["error"] = f"pytest timed out after {RFD4_WH_TIMEOUT_S}s"
+        return row
+    if not junit.exists():
+        row["seconds"] = time.monotonic() - t0
+        row["error"] = f"pytest exited {rc} and wrote no junit report"
+        return row
+    s = ET.parse(junit).getroot()
+    s = s if s.tag == "testsuite" else s.find("testsuite")
+    n, fail, err, skip = (int(s.get(k, 0)) for k in ("tests", "failures", "errors", "skipped"))
+    row.update(tests=n, failed=fail + err, skipped=skip)
+    trunk_ok = n > 0 and fail + err == 0 and skip == 0
+
+    print(f"\n{'='*70}\n[rfd4-wh] rfd4_pair_init on-card parity vs float64 "
+          f"({' '.join(RFD4_PAIR_INIT_UNIT)})\n{'='*70}", flush=True)
+    pi_cmd = [sys.executable, *RFD4_PAIR_INIT_UNIT]
+    pi_rc, pi_timed_out = _run_fold(pi_cmd, RFD4_WH_TIMEOUT_S, cwd=REPO_ROOT)
+    row["seconds"] = time.monotonic() - t0
+    row["pair_init_ok"] = (pi_rc == 0 and not pi_timed_out)
+
+    row["gate"] = trunk_ok and row["pair_init_ok"]
+    if not row["gate"]:
+        parts = []
+        if not trunk_ok:
+            parts.append(f"trunk {fail + err} failed, {skip} skipped of {n}")
+        if not row["pair_init_ok"]:
+            parts.append(
+                f"pair_init timed out after {RFD4_WH_TIMEOUT_S}s" if pi_timed_out
+                else f"pair_init exited {pi_rc}"
+            )
+        row["error"] = "; ".join(parts) + " (log above)"
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
 # CellGemma's parity leg: reuses tests/test_cellgemma_parity.py (CellGemmaTTNN vs
 # CellGemmaReference on non-multiple-of-32 prefill, per-layer intermediates, KV-cached
 # decode, and DEG parser; plus the Wormhole smoke test when running on WH). Requires no
@@ -2784,6 +2845,67 @@ def run_cellgemma_parity(keep: bool) -> dict:
             row["error"] = f"required test(s) missing or skipped: {', '.join(missing_req)}"
         else:
             row["error"] = f"{fail + err} failed, {skip} skipped of {n} (log above)"
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
+# BioEmu-2's parity leg: reuses scripts/bioemu2_wh_parity.py on the pinned public
+# bioemu2-preview checkpoint (Chignolin 10 aa, 20-step EDM rollout vs CPU fp32 reference).
+# Reference readings on WH 1000 MHz: pair cos 0.99987, denoise_step cos 0.99952,
+# denoise_step_kabsch_rmsd_A 0.161 A, 20-step rollout_kabsch_rmsd_A 0.224 A.
+BIOEMU2_PARITY_SCRIPT = REPO_ROOT / "scripts" / "bioemu2_wh_parity.py"
+BIOEMU2_PARITY_MIN_COS = 0.99
+BIOEMU2_PARITY_MAX_RMSD_A = 1.0
+BIOEMU2_PARITY_STEPS = 20
+BIOEMU2_PARITY_TIMEOUT_S = 600
+
+
+def run_bioemu2_parity(keep: bool) -> dict:
+    """Run BioEmu-2 Chignolin parity against the CPU fp32 reference. Returns a row."""
+    work = RUN_DIR / "bioemu2" / "gate_parity"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    report_path = work / "report.json"
+    cmd = [sys.executable, str(BIOEMU2_PARITY_SCRIPT),
+           "--name", "chignolin",
+           "--steps", str(BIOEMU2_PARITY_STEPS),
+           "--bench-steps", "2",
+           "--out", str(work)]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (f"{REPO_ROOT}:{env['PYTHONPATH']}"
+                         if env.get("PYTHONPATH") else str(REPO_ROOT))
+    print(f"\n{'='*70}\n[bioemu2] Chignolin {BIOEMU2_PARITY_STEPS}-step parity vs CPU fp32 ref "
+          f"({BIOEMU2_PARITY_SCRIPT.name})\n{'='*70}", flush=True)
+    row = {"model": "bioemu2", "seconds": None, "parity": None, "gate": False, "error": None}
+    t0 = time.monotonic()
+    rc, timed_out = _run_fold(cmd, BIOEMU2_PARITY_TIMEOUT_S, cwd=REPO_ROOT, env=env)
+    row["seconds"] = time.monotonic() - t0
+    if timed_out:
+        row["error"] = f"bioemu2_wh_parity timed out after {BIOEMU2_PARITY_TIMEOUT_S}s"
+        return row
+    if rc != 0 or not report_path.exists():
+        row["error"] = f"bioemu2_wh_parity exited {rc} (report exists={report_path.exists()})"
+        return row
+    data = json.loads(report_path.read_text())
+    p = data.get("parity")
+    row["parity"] = p
+    if not p:
+        row["error"] = "report.json missing parity section"
+        return row
+    fails = []
+    for k in ("s_inputs", "single", "pair", "denoise_step"):
+        cos = p[k]["cosine"]
+        if not math.isfinite(cos) or cos < BIOEMU2_PARITY_MIN_COS:
+            fails.append(f"{k}.cosine={cos:.5f} < {BIOEMU2_PARITY_MIN_COS}")
+    for k in ("denoise_step_kabsch_rmsd_A", "rollout_kabsch_rmsd_A"):
+        rmsd = p[k]
+        if not math.isfinite(rmsd) or rmsd > BIOEMU2_PARITY_MAX_RMSD_A:
+            fails.append(f"{k}={rmsd:.4f} > {BIOEMU2_PARITY_MAX_RMSD_A}")
+    row["gate"] = not fails
+    if fails:
+        row["error"] = "; ".join(fails)
     if not keep:
         shutil.rmtree(work, ignore_errors=True)
     return row

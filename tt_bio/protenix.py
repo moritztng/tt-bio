@@ -2199,7 +2199,7 @@ class DiffusionModule(_KeyedWeights):
                     and tuple(self._w[Cc + "linear_nobias_a2.weight"].shape) == (1536, 768)
                     and tuple(self._w[Cc + "linear_nobias_b.weight"].shape) == (768, 1536)):
                 if fc12g_96:
-                    _fc_w_dt = (ttnn.bfloat8_b if (_T.lever("dit_w8") and (_DIT_FC12G_W8 or os.environ.get("TT_BIO_DIT_FC12G_W8") == "1"))
+                    _fc_w_dt = (ttnn.bfloat8_b if (_T.lever("dit_w8") and (_DIT_FC12G_W8 or env_flag("TT_BIO_DIT_FC12G_W8", False)))
                                 else self._dit_dtype)
                     self._dit_w2_12(Cc, _fc_w_dt)
                     if _fc_w_dt != self._dit_dtype:
@@ -3146,13 +3146,13 @@ class DiffusionModule(_KeyedWeights):
                     and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
                 from . import dit_mcast
                 _fc_w_dt = (ttnn.bfloat8_b if (_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
-                                                and (_DIT_FC12G_W8 or os.environ.get("TT_BIO_DIT_FC12G_W8") == "1"))
+                                                and (_DIT_FC12G_W8 or env_flag("TT_BIO_DIT_FC12G_W8", False)))
                             else self._dit_dtype)
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
                           else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and (_DIT_FC12G_LOFI or os.environ.get("TT_BIO_DIT_FC12G_LOFI") == "1"
-                                                     or (_T.lever("dit_lofi") and (_DIT_MC_LOFI or os.environ.get("TT_BIO_DIT_MC_LOFI") == "1"))))
+                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and (_DIT_FC12G_LOFI or env_flag("TT_BIO_DIT_FC12G_LOFI", False)
+                                                     or (_T.lever("dit_lofi") and (_DIT_MC_LOFI or env_flag("TT_BIO_DIT_MC_LOFI", False)))))
                           else (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                                 else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4)))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
@@ -3166,7 +3166,7 @@ class DiffusionModule(_KeyedWeights):
                 if _use_fc12_96:
                     w2_12 = self._dit_w2_12(Cc, _fc_w_dt)
                     import os as _os_f12
-                    _f12_10x12 = _T.lever("dit_fc12g_b2a_120") or _os_f12.environ.get("TT_BIO_DIT_10X12") == "1"
+                    _f12_10x12 = _T.lever("dit_fc12g_b2a_120") or env_flag("TT_BIO_DIT_10X12", False)
                     fused_fc12 = (dit_mcast.fc12g_b2a_10x12 if _f12_10x12 else dit_mcast.fc12g_b2a_8x12)(
                         an2, w2_12, w_b_fc, tuple(_gw), ao, fc_ckc,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -3220,8 +3220,8 @@ class DiffusionModule(_KeyedWeights):
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
         dt = s_t.dtype
-        _sh_w8 = _DIT_SHOIST_W8 or os.environ.get("TT_BIO_DIT_SHOIST_W8", "0") == "1"
-        _sh_lofi = _DIT_SHOIST_LOFI or os.environ.get("TT_BIO_DIT_SHOIST_LOFI", "0") == "1"
+        _sh_w8 = _DIT_SHOIST_W8 or env_flag("TT_BIO_DIT_SHOIST_W8", False)
+        _sh_lofi = _DIT_SHOIST_LOFI or env_flag("TT_BIO_DIT_SHOIST_LOFI", False)
         w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
         w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
         ckc = self._dit_lp.ckc if w8 else self._dit_ckc
@@ -3274,7 +3274,7 @@ class DiffusionModule(_KeyedWeights):
 
     def _dit_shoist_weights(self, dt):
         """`_dit_shoist`'s five device weights at `dt` (bfp8 matrices under `dit_lp_w8`), uploaded once."""
-        _sh_w8 = _DIT_SHOIST_W8 or os.environ.get("TT_BIO_DIT_SHOIST_W8", "0") == "1"
+        _sh_w8 = _DIT_SHOIST_W8 or env_flag("TT_BIO_DIT_SHOIST_W8", False)
         w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole())
         ck = (dt, w8)
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
@@ -6015,7 +6015,7 @@ class Trunk(_KeyedWeights):
         failed = self.__dict__.setdefault("_pf_trace_failed", set())
         if key in failed:
             return self.PF(s, z, pair_mask, attn_mask, attn_mask)
-        noclone = bool(getattr(self, "PF_TRACE_NOCLONE", False) or os.environ.get("TT_BIO_PTX_PF_TRACE_NOCLONE", "0") == "1")
+        noclone = bool(getattr(self, "PF_TRACE_NOCLONE", False) or env_flag("TT_BIO_PTX_PF_TRACE_NOCLONE", False))
         tr = traces.get(key)
         if tr is not None:
             for ci in range(len(spans)):
@@ -6297,7 +6297,7 @@ class Trunk(_KeyedWeights):
             else:
                 sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
                 s = ttnn.add(s_init, sc, dtype=ttnn.float32)
-            if (getattr(self, "PF_TRACE", False) or os.environ.get("TT_BIO_PTX_PF_TRACE", "0") == "1") and not ops.taping():
+            if (getattr(self, "PF_TRACE", False) or env_flag("TT_BIO_PTX_PF_TRACE", False)) and not ops.taping():
                 s, z3 = self._pairformer_traced(
                     ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt,
                     same_masks=(cyc > 0), allow_noclone=(cyc < n_cycles - 1))
@@ -6529,14 +6529,25 @@ def merge_conds(diffusion_module, conds):
         m.pop("dit_z", None)
         m["dit_block_biases"] = diffusion_module._dit_block_biases(z_all)
     elif conds[0].get("dit_block_biases") is not None:
-        merged_b = []
-        for b in range(len(conds[0]["dit_block_biases"])):
-            raw = [c["dit_block_biases"][b] for c in conds]
-            unp = [_T.host_unpark(t) for t in raw]
-            merged_b.append(cat(unp))
-            _free_list(raw)
-            _free_list(unp)
-        m["dit_block_biases"] = merged_b
+        # Merge block-by-block, freeing each member's unmerged bias and any host-unpark copy
+        # immediately, and parking merged blocks by reserve so peak DRAM stays ~1x instead of 2x.
+        n_blocks = len(conds[0]["dit_block_biases"])
+        sample_b = conds[0]["dit_block_biases"][0]
+        bpe = 4 if sample_b.dtype == ttnn.float32 else (1 if sample_b.dtype == ttnn.bfloat8_b else 2)
+        reserve = 4 * _T._padded_bytes((B, *tuple(int(d) for d in sample_b.shape)[1:]), bpe)
+        merged_biases = []
+        for b in range(n_blocks):
+            origs = [c["dit_block_biases"][b] for c in conds]
+            parts = [_T.host_unpark(o) for o in origs]
+            mb = cat(parts)
+            for part_t, o, c in zip(parts, origs, conds):
+                if part_t is not o:
+                    ttnn.deallocate(part_t)
+                if o is not None and o.storage_type() == ttnn.StorageType.DEVICE:
+                    ttnn.deallocate(o)
+                c["dit_block_biases"][b] = None
+            merged_biases.append(_T.place_by_reserve(mb, reserve))
+        m["dit_block_biases"] = merged_biases
     if all("n_real_atoms" in c for c in conds):
         nr_list = [int(c["n_real_atoms"]) for c in conds]
         if len(set(nr_list)) > 1:

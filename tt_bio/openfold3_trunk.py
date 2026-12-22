@@ -40,6 +40,7 @@ Fully-device scope (see docs/openfold3-port.md):
     Pairformer; the real number is reported by the test, not assumed).
 """
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 import os
 
@@ -267,11 +268,11 @@ class OF3Trunk(Module):
         """
         pf_trace = ((os.environ["TT_BIO_OF3_PF_TRACE"] == "1" if "TT_BIO_OF3_PF_TRACE" in os.environ else bool(PF_TRACE))
                     and trace_region_size() > 0 and not ops.taping())
-        pre_trace = (os.environ.get("TT_BIO_OF3_PRE_TRACE", "0") == "1"
+        pre_trace = (env_flag("TT_BIO_OF3_PRE_TRACE", False)
                      and trace_region_size() > 0 and not ops.taping())
-        tmpl_trace = (os.environ.get("TT_BIO_OF3_TMPL_TRACE", "0") == "1"
+        tmpl_trace = (env_flag("TT_BIO_OF3_TMPL_TRACE", False)
                       and trace_region_size() > 0 and not ops.taping())
-        msa_trace = (os.environ.get("TT_BIO_OF3_MSA_TRACE", "0") == "1"
+        msa_trace = (env_flag("TT_BIO_OF3_MSA_TRACE", False)
                      and trace_region_size() > 0 and not ops.taping())
         skip_c0_zeros = not pre_trace
         s = None if skip_c0_zeros else self._zeros_like(s_init)
@@ -390,9 +391,9 @@ class OF3Trunk(Module):
         tr = traces.get(key)
         if tr is not None:
             ttnn.copy(z, tr["z"])
-            if not (same_masks and os.environ.get("TT_BIO_OF3_MSA_TRACE_SKIP_M", "0") == "1"):
+            if not (same_masks and env_flag("TT_BIO_OF3_MSA_TRACE_SKIP_M", False)):
                 ttnn.copy(m, tr["m"])
-            if not (same_masks and os.environ.get("TT_BIO_OF3_MSA_TRACE_SKIP_MASK", "0") == "1"):
+            if not (same_masks and env_flag("TT_BIO_OF3_MSA_TRACE_SKIP_MASK", False)):
                 if pair_mask is not None:
                     ttnn.copy(pair_mask, tr["pm"])
                 if attn_mask is not None:

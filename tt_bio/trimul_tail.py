@@ -1197,7 +1197,7 @@ T2_WMC_512 = False
 
 def _t2_mcast(kt, nt, gate, extra, grid, rows):
     _wmc_max = T2_WMC_MAX_ROWS.get((kt, nt), -1)
-    if (kt, nt) == (16, 16) and (T2_WMC_512 or os.environ.get("TT_BIO_T2_WMC_512", "0") == "1"):
+    if (kt, nt) == (16, 16) and (T2_WMC_512 or env_flag("TT_BIO_T2_WMC_512", False)):
         _wmc_max = max(_wmc_max, 512 * 512)
     on = (kt, nt) in T2_MCAST or (rows <= _wmc_max and _lever("trimul_t2_wmc"))
     return on and not gate and not extra and grid[0] * grid[1] > 1
@@ -1870,7 +1870,7 @@ def _lever(name):
 T2_MV_CACHE = False
 _T2_MV_CACHE = {}
 def _t2_free_l1(dev):
-    if T2_MV_CACHE or os.environ.get("TT_BIO_T2_MV_CACHE", "0") == "1":
+    if T2_MV_CACHE or env_flag("TT_BIO_T2_MV_CACHE", False):
         k = dev.id()
         v = _T2_MV_CACHE.get(k)
         if v is None:
@@ -3595,7 +3595,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         if _qc > 1 and qn % _qc == 0:
             ws_qc = _qc
             abl.append(("T1_WS_QC", str(ws_qc)))
-        ws_wo_res = bool(T1_WS_WO_RES or os.environ.get("TT_BIO_T1_WS_WO_RES", "0") == "1")
+        ws_wo_res = bool(T1_WS_WO_RES or env_flag("TT_BIO_T1_WS_WO_RES", False))
         if ws_wo_res:
             abl.append(("T1_WS_WO_RES", "1"))
     sp = [("T1SPLIT", "1"), ("T1ZPRE", str(int(opt_zpre))), ("T1ZIL", str(opt_zil))] if split else []
@@ -3711,9 +3711,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if ws_req and not pair and stats is None and (groups > 1 or int(T1_WSTREAM) == 2):
         _l1_bank_bytes = _tt()._l1_bank_bytes
         l1_gate = float(os.environ.get("TT_BIO_T1_L1_FRAC", str(T1_L1_FRAC)) or T1_L1_FRAC) * _l1_bank_bytes()
-        _ws_xn8 = bool(xn8 or T1_XN8) if (T1_WS_XN8 or os.environ.get("TT_BIO_T1_WS_XN8", "0") == "1") else False
+        _ws_xn8 = bool(xn8 or T1_XN8) if (T1_WS_XN8 or env_flag("TT_BIO_T1_WS_XN8", False)) else False
         _ws_qc = int(os.environ.get("TT_BIO_T1_WS_QC", str(T1_WS_QC)) or T1_WS_QC)
-        _ws_wo_res = bool(T1_WS_WO_RES or os.environ.get("TT_BIO_T1_WS_WO_RES", "0") == "1")
+        _ws_wo_res = bool(T1_WS_WO_RES or env_flag("TT_BIO_T1_WS_WO_RES", False))
         _ws_il_force = int(os.environ.get("TT_BIO_T1_WS_IL", str(T1_WS_IL)) or T1_WS_IL)
         for ws_il in ((_ws_il_force,) if _ws_il_force else (32, 16, 8)):
             if t1_cb_bytes(*pkey, mask is not None, nb=GIN_MOVE_NB, w8=w8, split=bool(sp or _t1_knob(T1_SPLIT, pkey, 0)),
@@ -4036,7 +4036,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         _l2zf = int(p_half) if (p_half and fg and mask is None and sp_sig == 4) else 0
         _fb = bool(fold_bias and no_gb)
         _ws_qc = int(os.environ.get("TT_BIO_T1_WS_QC", str(T1_WS_QC)) or T1_WS_QC) if wstream else 1
-        _ws_wo_res = bool(T1_WS_WO_RES or os.environ.get("TT_BIO_T1_WS_WO_RES", "0") == "1") if wstream else False
+        _ws_wo_res = bool(T1_WS_WO_RES or env_flag("TT_BIO_T1_WS_WO_RES", False)) if wstream else False
         _t1_ln_fids = (os.environ.get("TT_BIO_T1_LN_FID", "").strip() or T1_LN_FID,)
         launch_key = key + (_dl1b8, _l2zf, _fb, _ws_qc, _ws_wo_res, _t1_ln_fids, g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
                             row_stats.memory_config() if row_stats is not None else None,

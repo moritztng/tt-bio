@@ -7120,8 +7120,8 @@ class Boltz2(nn.Module):
         tt_mod.T1_NB = {**dict(prev_nb), **_B2_T1_NB_8}
         tln_mod = importlib.import_module("tt_bio.triatt_ln")
         saved.append((tln_mod, "LN_FIDELITY", tln_mod.LN_FIDELITY))
-        import ttnn as _ttnn
-        tln_mod.LN_FIDELITY = _ttnn.MathFidelity.LoFi
+        importlib_ttnn = importlib.import_module("ttnn")
+        tln_mod.LN_FIDELITY = importlib_ttnn.MathFidelity.LoFi
         try:
             yield
         finally:

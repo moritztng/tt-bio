@@ -1223,7 +1223,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
            "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "ae_fast_decoder", "cond_b1", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
                "dit_gres_64", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_64", "dit_qkvg_64", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns", "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1247,7 +1247,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
                              "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "ae_fast_decoder", "cond_b1", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -3669,7 +3669,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             and nt == 24 and mt >= 20 and mt % 2 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)):
         from tt_bio import dit_mcast
         _gr_ckc = ckc
-        if (_DIT_GRES_LOFI or os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1") and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+        if (_DIT_GRES_LOFI or env_flag("TT_BIO_DIT_GRES_LOFI", False)) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
             _gr_ckc = ttnn.init_device_compute_kernel_config(
                 x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                 math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
@@ -3691,7 +3691,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
         _mga_fn = dit_mcast.matmul_gate_add_10x12 if lever("dit_10x12") else dit_mcast.matmul_gate_add_8x12v3
         _ig_kw = {"in_gate": in_gate, "in_gate_presig": in_gate_presig} if in_gate is not None else {}
         _gr_ckc = ckc
-        if os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1" and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+        if env_flag("TT_BIO_DIT_GRES_LOFI", False) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
             _gr_ckc = ttnn.init_device_compute_kernel_config(
                 x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                 math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
@@ -4005,13 +4005,13 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             return (bs[0] * chunk, bs[1]) if bs and bs[0] * chunk < rows(chunk) else (rows(chunk), None)
         best, boxes = boxed(q_chunk)
         _keep_q256 = (not is_wormhole() and big == 256 and B >= 4 and n == 512
-                      and os.environ.get("TT_BIO_SDPA32_Q256") == "1")
+                      and env_flag("TT_BIO_SDPA32_Q256", False))
         if big == 256 and q_chunk == 256 and lever("dit_q128") and not _keep_q256:
             r128, b128 = boxed(128)
             if r128 < best:
                 q_chunk, boxes = 128, b128
                 best = r128
-        if big == 256 and n % 64 == 0 and not is_wormhole() and not _keep_q256 and (_SDPA32_Q64 or os.environ.get("TT_BIO_SDPA32_Q64") == "1"):
+        if big == 256 and n % 64 == 0 and not is_wormhole() and not _keep_q256 and (_SDPA32_Q64 or env_flag("TT_BIO_SDPA32_Q64", False)):
             r64, b64 = boxed(64)
             if r64 < best:
                 q_chunk, boxes = 64, b64
@@ -4019,11 +4019,11 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             r32, b32 = boxed(32)
             if r32 < best:
                 q_chunk, boxes = 32, b32
-        if not is_wormhole() and os.environ.get("TT_BIO_SDPA32_K1024") == "1" and n == 1024:
+        if not is_wormhole() and env_flag("TT_BIO_SDPA32_K1024", False) and n == 1024:
             k_chunk = 1024
-        elif not is_wormhole() and (_SDPA32_K512_ANY or os.environ.get("TT_BIO_SDPA32_K512_ANY") == "1") and n % 512 == 0:
+        elif not is_wormhole() and (_SDPA32_K512_ANY or env_flag("TT_BIO_SDPA32_K512_ANY", False)) and n % 512 == 0:
             k_chunk = 512
-        elif _keep_q256 and q_chunk == 256 and os.environ.get("TT_BIO_SDPA32_K512") == "1":
+        elif _keep_q256 and q_chunk == 256 and env_flag("TT_BIO_SDPA32_K512", False):
             k_chunk = 512
     return q_chunk, k_chunk, (g.x, g.y), boxes
 
@@ -12083,7 +12083,7 @@ class TriangleMultiplication(Module):
             return None
         fold = mask is not None and TT1.t1_mask_ok(mask, x)
         want_fb = bool(not gx and not self._t1_zero_ln_b
-                       and (TT1.T1_LN_FOLD_BIAS or os.environ.get("TT_BIO_T1_FOLD_BIAS") == "1")
+                       and (TT1.T1_LN_FOLD_BIAS or env_flag("TT_BIO_T1_FOLD_BIAS", False))
                        and outer_res is None)
         _ph_req = TT1.t1_lut2z_phalf()
         want_ph = (_ph_req if (not gx and outer_res is None and not fold and lever("trimul_t1_fgate")
@@ -13336,7 +13336,7 @@ class TriangleMultiplication(Module):
                             # ~269 KB so bmm_res must use split=2 (b half = 139 KB, total ~183 KB).
                             use_ta_b8 = bool(ll_b8 and defer_a and getattr(_bmm_res, "TA_B8", False))
                             try_res_a = getattr(_bmm_res, "RES_A", False) and not (ll_b8 and g_in_l1) and (
-                                not (ll_b8 and defer_a) or use_ta_b8 or os.environ.get("BR_LL_TI_RESA", "0") == "1")
+                                not (ll_b8 and defer_a) or use_ta_b8 or env_flag("BR_LL_TI_RESA", False))
                             if try_res_a:
                                 _ra_kw = dict(
                                     depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
@@ -16210,7 +16210,7 @@ class AttentionPairBias(Module):
             if g_pre is None and adaln_fallback is not None:
                 s = adaln_fallback()
                 _owned_s = True
-            if (g_pre is None and apb_bf16 and os.environ.get("TT_BIO_OF3_APB_QKVG") == "1"
+            if (g_pre is None and apb_bf16 and env_flag("TT_BIO_OF3_APB_QKVG", False)
                     and not is_wormhole() and lp is None and s.dtype == ttnn.bfloat16):
                 from tt_bio import dit_mcast
                 _apb_ckc_qg = self._apb_lin_ckc()
@@ -16246,7 +16246,7 @@ class AttentionPairBias(Module):
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True,
                     )
-                if (not is_wormhole() and (_DIT_QKVG_LOFI or os.environ.get("TT_BIO_DIT_QKVG_LOFI") == "1")
+                if (not is_wormhole() and (_DIT_QKVG_LOFI or env_flag("TT_BIO_DIT_QKVG_LOFI", False))
                         and getattr(_qg_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi):
                     _qg_ckc = ttnn.init_device_compute_kernel_config(
                         s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
@@ -16335,7 +16335,7 @@ class AttentionPairBias(Module):
             ttnn.deallocate(qkv)
             # bias_precomputed: z is ALREADY finish_bias(compute_bias(z)), (1,n_heads,S,S) -> skip recompute
             if self.compute_pair_bias and not bias_precomputed:
-                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and os.environ.get("TT_BIO_PLN_DRAM") != "1")), True
+                z, owned_z = self._pair_bias(z, l1_out=(lever("pair_ln_hm") and (not env_flag("TT_BIO_PLN_DRAM", False)))), True
             # Named once so the census counter below cannot drift from the branch it counts.
             token_dit_sdpa = (self.token_dit and _B2_TOKEN_DIT_SDPA and z is not None
                               and seq_mask is None
@@ -16708,7 +16708,7 @@ class AttentionPairBias(Module):
         return self.compute_kernel_config
 
     def _apb_w8(self, key, w):
-        if os.environ.get("TT_BIO_OF3_APB_W8") != "1" or w.dtype != ttnn.bfloat16:
+        if (not env_flag("TT_BIO_OF3_APB_W8", False)) or w.dtype != ttnn.bfloat16:
             return w
         gen = device_generation()
         ck = (gen, id(w.device()), key)
@@ -19589,8 +19589,8 @@ class AdaLN(Module):
                       and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
             out = _ln_split.adaln(a, s_terms[0], s_terms[1], sig_w=isinstance(s_terms[0], _SigColWin),
                                   memory_config=ttnn.L1_MEMORY_CONFIG if l1_tok else None, fast=l1_tok,
-                                  g1_fast=(_ADALN_G1_FAST or os.environ.get("TT_BIO_ADALN_G1_FAST") == "1"),
-                                  fast_sig=(_ADALN_FSIG or os.environ.get("TT_BIO_ADALN_FSIG") == "1"))
+                                  g1_fast=(_ADALN_G1_FAST or env_flag("TT_BIO_ADALN_G1_FAST", False)),
+                                  fast_sig=(_ADALN_FSIG or env_flag("TT_BIO_ADALN_FSIG", False)))
             if out is not None:
                 return out
         if (not self.atom_level and lever("dit_adaln_m5") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
@@ -20734,7 +20734,7 @@ class DiffusionTransformer(Module):
             if _B2_ADALN_ADDCMUL or lever("adaln_mod"):
                 sw, sb, bw = self._cond_weights_split()
                 sc_cons = (shoist and not grid and lever("dit_sig_cons") and lever("adaln_at")
-                           and (not is_wormhole() or os.environ.get("TT_BIO_WH_SIG_CONS", "0") == "1")
+                           and (not is_wormhole() or env_flag("TT_BIO_WH_SIG_CONS", False))
                            and s_hat.dtype == ttnn.bfloat16 and _ln_split.can_adaln(a))
                 sc_t = (ttnn.linear(s_hat, sw, bias=sb, compute_kernel_config=ckc) if sc_cons
                         else self._sig_linear(s_hat, sw, sb, ckc, grid))
@@ -23104,7 +23104,7 @@ class PairformerModule(TorchWrapper):
         pm_tt = self._cache_get("mask_tt")
         ams_tt = self._cache_get("attn_mask_start_tt")
         ame_tt = self._cache_get("attn_mask_end_tt")
-        pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_CONF_PF_TRACE", "0") == "1")
+        pf_trace = (bool(self.PF_TRACE or env_flag("TT_BIO_CONF_PF_TRACE", False))
                     and trace_region_size() > 0 and not is_wormhole())
         if pf_trace:
             s_out, z_out = self._call_traced(s_in, z_in, pm_tt, ams_tt, ame_tt, allow_noclone=keep_z_device)
@@ -24452,7 +24452,7 @@ class DiffusionModule(TorchWrapper):
         """
         if not items or not _B2_PERSISTENT_DIFF_TRACE:
             return None
-        if is_wormhole() and os.environ.get("TT_BIO_WH_LANE_PERSIST", "0") != "1":
+        if is_wormhole() and (not env_flag("TT_BIO_WH_LANE_PERSIST", False)):
             return None
         owner = items[0][0]
         if owner.module.token_transformer_fp32:
@@ -25974,7 +25974,7 @@ class ConfidenceHeadsDevice:
                                dtype=ttnn.bfloat16)
 
     def _ckc(self):
-        if self.LOFI or os.environ.get("TT_BIO_CONF_LOFI", "0") == "1":
+        if self.LOFI or env_flag("TT_BIO_CONF_LOFI", False):
             ckc = getattr(self, "_lofi_ckc", None)
             if ckc is None:
                 ckc = ttnn.init_device_compute_kernel_config(
@@ -26637,7 +26637,7 @@ class TrunkModule(TorchWrapper):
         # z = z + msa(z). The inner MSA mutates its z argument in place, so clone
         # z_rec first to preserve it for the residual add (matches the wrapper,
         # which passes a fresh upload each call).
-        msa_trace = (bool(self.MSA_TRACE or os.environ.get("TT_BIO_MSA_TRACE", "0") == "1")
+        msa_trace = (bool(self.MSA_TRACE or env_flag("TT_BIO_MSA_TRACE", False))
                      and trace_region_size() > 0 and not is_wormhole())
         if msa_trace:
             z = self._msa_traced(z_rec, st, same_masks=(cyc > 0))
@@ -26662,7 +26662,7 @@ class TrunkModule(TorchWrapper):
                 ttnn.deallocate(z_msa)
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
-        pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
+        pf_trace = (bool(self.PF_TRACE or env_flag("TT_BIO_PF_TRACE", False))
                     and trace_region_size() > 0 and not is_wormhole())
         if pf_trace:
             s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"],

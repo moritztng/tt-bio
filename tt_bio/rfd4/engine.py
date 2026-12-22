@@ -199,7 +199,12 @@ class DesignEngine:
         self.trunk = load_trunk(self.glue, state, cfg)
         # The bundle stores the AE under `autoencoder.`; it is byte-identical to the AE's own
         # checkpoint (699/699 tensors), which is what the AE was graded on.
-        self.autoencoder = RFD4AutoEncoder(_network._sub(state, "autoencoder."), parts=("decoder",))
+        ae_fast_decoder = "ae_fast_decoder" in getattr(self.trunk, "_levers", ())
+        self.autoencoder = RFD4AutoEncoder(
+            _network._sub(state, "autoencoder."),
+            parts=("decoder",),
+            fast_decoder=ae_fast_decoder,
+        )
         # "auto" batches as many designs a device step as `auto_width` allows. A batched design is not
         # bit-identical to the same design alone (the token transition's matmul config moves with M), and
         # the 31-seed grade puts the difference far under the seed floor (state/rfd4/bets/b128.md).
@@ -351,7 +356,8 @@ class DesignEngine:
                                        plan=_sampler.step_plan(spec, start),
                                        conditioning=self.conditioning,
                                        cfg=cfg_spec, max_branch_batch=cap,
-                                       save_trajectory_every=save_trajectory_every)
+                                       save_trajectory_every=save_trajectory_every,
+                                       cond_b1=("cond_b1" in getattr(self.trunk, "_levers", ())))
         # Keep on-card heads enabled for interleaved lanes too: collect() otherwise downloads the
         # full [width, n, 768] fp32 token stream (25 MB/step at 128 b64) before launching the next
         # lane instead of the [width, n, 35] head outputs (~12x smaller), and lanes would differ

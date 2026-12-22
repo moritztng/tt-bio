@@ -10,6 +10,7 @@ Two modes sharing one stage-major batched fp32-statistics LayerNorm kernel (`ker
 """
 
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 import math
 import struct
@@ -39,7 +40,7 @@ LN_CFID = None      # None -> LN_FIDELITY
 LN_GFID = None      # None -> LN_FIDELITY
 ABL = 0             # bench-only ablation: 1=skip compute body, 2=skip reader x DRAM reads
 import os as _os
-HM_FOLD = _os.environ.get("TT_BIO_PAIR_LN_FOLD", "0") == "1"     # fold gamma/beta into w_g/b_w for HM&&NW==1
+HM_FOLD = env_flag("TT_BIO_PAIR_LN_FOLD", False)     # fold gamma/beta into w_g/b_w for HM&&NW==1
 
 _CACHE: dict = {}
 _FOLD_CACHE: dict = {}

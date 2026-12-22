@@ -30,6 +30,7 @@ so each group's bfp8 tiles form one run that ends on a DST block.
 """
 
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 import math
 import struct
@@ -72,13 +73,13 @@ def head_pitch(MT) -> int:
 BIAS_HEADS = {"wormhole": True, "blackhole": True}
 import os as _os
 #: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
-BIAS_B8 = _os.environ.get("TT_BIO_TRIATT_LN_BIAS_B8", "0") == "1"
+BIAS_B8 = env_flag("TT_BIO_TRIATT_LN_BIAS_B8", False)
 BIAS_B8_MULTI = False
 MV_CACHE = False
 _LCF_CACHE = {}
 HB8_ALLOW_L1 = True
 #: allow TR (transposed=True) on bfloat8_b x (bit-exact: row k -> row q preserves face exps)
-TR_B8 = _os.environ.get("TT_BIO_TRIATT_TR_B8", "0") == "1"
+TR_B8 = env_flag("TT_BIO_TRIATT_TR_B8", False)
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
 #: reader NOC pacing: in-flight tile reads per noc_async_read_barrier in plain x reads (None = arch default, 0 = off)
@@ -276,7 +277,7 @@ def _tt():
 
 
 def _lcf(dev):
-    if MV_CACHE or _os.environ.get("TT_BIO_TLN_MV_CACHE", "0") == "1":
+    if MV_CACHE or env_flag("TT_BIO_TLN_MV_CACHE", False):
         k = dev.id()
         v = _LCF_CACHE.get(k)
         if v is not None:

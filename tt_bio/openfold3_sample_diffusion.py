@@ -759,7 +759,7 @@ class OF3SampleDiffusion:
         sp_kspan = 0
         mean_upload = mean_stacked
         _compact_mean = ((os.environ["TT_BIO_OF3_COMPACT_MEAN"] == "1" if "TT_BIO_OF3_COMPACT_MEAN" in os.environ else COMPACT_MEAN)
-                         or os.environ.get("TT_BIO_OF3_SKIP_DENSE_MEAN") == "1")
+                         or env_flag("TT_BIO_OF3_SKIP_DENSE_MEAN", False))
         if use_sparse:
             from . import sparse_bmm as _sbmm
             _sp_buf, _sp_ks = _sbmm.window_starts(mean_stacked)
@@ -801,7 +801,7 @@ class OF3SampleDiffusion:
             and act == ttnn.bfloat16 and NP % 32 == 0 and B >= 1
         )
         use_edm_bulk = (
-            use_edm_fused and os.environ.get("TT_BIO_OF3_EDM_BULK", "0") == "1"
+            use_edm_fused and env_flag("TT_BIO_OF3_EDM_BULK", False)
             and not _T.CAPTURING[0]
         )
         stage_mode = os.environ["TT_BIO_OF3_STAGE_MODE"] if "TT_BIO_OF3_STAGE_MODE" in os.environ else STAGE_MODE
@@ -927,7 +927,7 @@ class OF3SampleDiffusion:
         traced = TRACE and trace_region_size() > 0
         persist_on = (
             traced
-            and os.environ.get("OF3_DIFFUSION_PERSIST_TRACE", "0") == "1" and not use_nproj_pre and not use_alg_upd and not use_edm_fused and not use_edm_bulk
+            and env_flag("OF3_DIFFUSION_PERSIST_TRACE", False) and not use_nproj_pre and not use_alg_upd and not use_edm_fused and not use_edm_bulk
             and kidx_host is not None
             and self.dm.enc_at._sdpa32
             and self.dm.dec.at._sdpa32
@@ -1108,7 +1108,7 @@ class OF3SampleDiffusion:
         mean_B = bufs["mean_B"]
         sp_meta = (bufs["sp_starts_B"], sp_kspan) if (bufs["sp_starts_B"] is not None and sp_kspan > 0) else None
         tm_host_B = None
-        if tok_masks_host is not None and os.environ.get("TT_BIO_OF3_HOST_TM", "1") == "1":
+        if tok_masks_host is not None and env_flag("TT_BIO_OF3_HOST_TM", True):
             tm_host_B = torch.zeros(B, n_tok_pad, dtype=torch.float32)
             for _k in range(B):
                 _tmk = tok_masks_host[_k].float().reshape(-1)

@@ -17,6 +17,7 @@ the activation instead of two, and each bias seeds its matmul's dest.
 """
 
 from __future__ import annotations
+from tt_bio.envflags import env_flag
 
 from pathlib import Path
 
@@ -843,7 +844,7 @@ def hs_layout(gx, gy, n, wmc=False):
         nb = gy // n
         tail = [(cx, cy) for cy in range(nb * n, gy) for cx in range(gx)]
         groups = [[(cx, b * n + j) for j in range(n)] for b in range(nb) for cx in range(gx)]
-        if (HS_TAIL_WMC or os.environ.get("TT_BIO_HS_TAIL_WMC", "0") == "1") and gx >= n and gx % n == 0 and gy > nb * n:
+        if (HS_TAIL_WMC or env_flag("TT_BIO_HS_TAIL_WMC", False)) and gx >= n and gx % n == 0 and gy > nb * n:
             tw = gx // n
             groups += [[(j * tw + k, nb * n + r) for j in range(n)] for r in range(gy - nb * n) for k in range(tw)]
             if len(groups) == total:
@@ -1029,19 +1030,19 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     from .tenstorrent import lever, unpack_to_dest_fp32_ok
     bf16_part = not unpack_to_dest_fp32_ok()
     wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed") and not bf16_part, lever("ws_hsplit_mmred")
-    x8 = HS_X8 or os.environ.get("TT_BIO_HS_X8", "0") == "1"
+    x8 = HS_X8 or env_flag("TT_BIO_HS_X8", False)
     wblk = int(os.environ.get("TT_BIO_HS_WBLK", str(HS_WBLK)) or HS_WBLK)
-    tail_wmc = HS_TAIL_WMC or os.environ.get("TT_BIO_HS_TAIL_WMC", "0") == "1"
+    tail_wmc = HS_TAIL_WMC or env_flag("TT_BIO_HS_TAIL_WMC", False)
     pipe = int(os.environ.get("TT_BIO_HS_PIPE", str(HS_PIPE)) or HS_PIPE)
     extra = list(defines)
-    if (HS_LUT2 or os.environ.get("TT_BIO_HS_LUT2", "0") == "1") and not any(k == "WS_SILU_LUT2" for k, _ in extra):
+    if (HS_LUT2 or env_flag("TT_BIO_HS_LUT2", False)) and not any(k == "WS_SILU_LUT2" for k, _ in extra):
         extra.append(("WS_SILU_LUT2", "1"))
-    if (HS_MUL_LOFI or os.environ.get("TT_BIO_HS_MUL_LOFI", "0") == "1") and not any(k == "WS_MUL_LOFI" for k, _ in extra):
+    if (HS_MUL_LOFI or env_flag("TT_BIO_HS_MUL_LOFI", False)) and not any(k == "WS_MUL_LOFI" for k, _ in extra):
         extra.append(("WS_MUL_LOFI", "1"))
     lnf = os.environ.get("TT_BIO_HS_LNFID", HS_LNFID)
     if lnf and not any(k == "LN_FIDELITY" for k, _ in extra):
         extra.append(("LN_FIDELITY", f"MathFidelity::{lnf}"))
-    if (HS_LN_FAST or os.environ.get("TT_BIO_HS_LN_FAST", "0") == "1") and mmred:
+    if (HS_LN_FAST or env_flag("TT_BIO_HS_LN_FAST", False)) and mmred:
         import struct as _st
         _eb = _st.unpack("<I", _st.pack("<f", float(ln[2])))[0]
         for _k, _v in (("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_FUSE_RSTD", "1"), ("LN_EPS_BITS", f"0x{_eb:08x}")):

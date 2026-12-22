@@ -29,4 +29,4 @@ def test_cols_cover_once(H, g, gate):
 def test_declines():
     assert TL.b8_cols(1, 33, 9) is None            # 3H = 27 straddles a DST block
     assert TL.b8_cols(2, 19, 6) is None            # H = 6: group 1's v run ends mid-block
-    assert TL.b8_cols(4, 13, 12) is None
+    assert TL.b8_cols(4, 13, 9) is None            # 3H = 27 is not a multiple of 4

@@ -2433,7 +2433,7 @@ class ESMCHiddenStatesModel(Module):
                 nonlocal w_sum
                 wk = float(w[k])
                 w_sum += wk
-                if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
+                if env_flag("TT_BIO_ESMC_COMBINE_ORIG", False):
                     y = ttnn.layer_norm(t, weight=ln_w, bias=ln_b, epsilon=1e-5,
                                         compute_kernel_config=self.compute_kernel_config)
                     y = ttnn.multiply(ttnn.typecast(y, ttnn.float32), wk)
@@ -2471,7 +2471,7 @@ class ESMCHiddenStatesModel(Module):
             return hidden
         keep(norm_x, self.n_layers)
         ttnn.deallocate(norm_x)
-        if os.environ.get("TT_BIO_ESMC_COMBINE_ORIG", "") == "1":
+        if env_flag("TT_BIO_ESMC_COMBINE_ORIG", False):
             return [self._to_host(acc[0])]
         if not apply_affine and keep_device:
             return [acc[0]]

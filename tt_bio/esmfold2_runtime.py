@@ -411,7 +411,7 @@ def _disto_from_dev(dh_wrap, z):
     nb = int(z.t.shape[1])
     c = int(z.t.shape[-1])
     n_bins = int(dm.w.shape[-1])
-    _bfold = os.environ.get("TT_BIO_ESMFOLD2_DISTO_BFOLD", "0") == "1"
+    _bfold = env_flag("TT_BIO_ESMFOLD2_DISTO_BFOLD", False)
     _bh = None
     if _bfold:
         _bh = getattr(dm, "_b_half", None)
@@ -545,7 +545,7 @@ def _read_narrow(t, ftw=None):
     total = 1
     for d in orig_shape:
         total *= d
-    if (os.environ.get("TT_BIO_ESMFOLD2_WIDE_D2H", "1") != "0"
+    if (env_flag("TT_BIO_ESMFOLD2_WIDE_D2H", True)
             and len(orig_shape) >= 3 and orig_shape[-1] * elem_b < 128 and total >= 65536):
         w_shape = None
         for h in (256, 512, 1024, 128, 2048):
@@ -573,7 +573,7 @@ def _expectations_proj_dev(lg, vecs, ck):
     """[1,L,L,64] logits on the device -> unnormalized [1,L,L,K+1] projection on the device."""
     import ttnn
     from .tenstorrent import lever
-    if (os.environ.get("TT_BIO_ESMFOLD2_CONF_EXP_BF16", "0") == "1"
+    if (env_flag("TT_BIO_ESMFOLD2_CONF_EXP_BF16", False)
             or lever("ef2_conf_exp_bf16")):
         x = lg if lg.dtype == ttnn.bfloat16 else ttnn.typecast(lg, ttnn.bfloat16)
         m = ttnn.max(x, dim=-1, keepdim=True)
@@ -694,7 +694,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
                 and int(p.shape[0]) == 1 and int(p.shape[1]) == int(p.shape[2])
                 and int(p.shape[1]) % 32 == 0 and len(ftw.module.blocks) >= 4
                 and lever("pair_bfp8z") and not is_wormhole()
-                and os.environ.get("TT_BIO_ESMFOLD2_CONF_TYPECAST", "1") != "0"):
+                and env_flag("TT_BIO_ESMFOLD2_CONF_TYPECAST", True)):
             x = ttnn.typecast(p, ttnn.bfloat8_b)
             delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)
             if delta.dtype != p.dtype:
@@ -712,7 +712,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
             if t is not pair and t.is_allocated():
                 ttnn.deallocate(t)
         sc = lin(pair, w["ap"])
-        if os.environ.get("TT_BIO_ESMFOLD2_CONF_DEV_POOL", "1") != "0":
+        if env_flag("TT_BIO_ESMFOLD2_CONF_DEV_POOL", True):
             sc_rm = ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(sc)
             sc_sl = ttnn.slice(sc_rm, (0, 0, 0, 0), (1, nb, nb, 1))
@@ -742,14 +742,14 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         if v_pae is None:
             v_pae = up(centres, _tm_cpu, one)
             w[_vpk] = v_pae
-        if os.environ.get("TT_BIO_ESMFOLD2_CONF_CAT_EXP", "1") != "0":
+        if env_flag("TT_BIO_ESMFOLD2_CONF_CAT_EXP", True):
             xn_a = ln(pair, w["pae_ln"], head.pae_ln)
             lg_a = swap(xn_a, lin(xn_a, w["pae"]))
             pj_a = swap(lg_a, _expectations_proj_dev(lg_a, v_pae, ck))
             xn_d = ln(pair, w["pde_ln"], head.pde_ln)
             lg_d = swap(xn_d, lin(xn_d, w["pde"]))
             pj_d = swap(lg_d, _expectations_proj_dev(lg_d, v_pde, ck))
-            if os.environ.get("TT_BIO_ESMFOLD2_CONF_NO_CAT", "0") == "1":
+            if env_flag("TT_BIO_ESMFOLD2_CONF_NO_CAT", False):
                 pae_h = _read_narrow(pj_a).float()[:, :L, :L, :]
                 ttnn.deallocate(pj_a)
                 pde_h = _read_narrow(pj_d).float()[:, :L, :L, :]
@@ -2789,7 +2789,7 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
         z = model.parcae_readout(z)
         z = model.parcae_coda(z, pair_attention_mask=pair_mask)
         z = z.float()
-        if (os.environ.get("TT_BIO_ESMFOLD2_FAST_DISTO", "1") != "0"
+        if (env_flag("TT_BIO_ESMFOLD2_FAST_DISTO", True)
                 and isinstance(z, _DevPair)
                 and isinstance(model.distogram_head, _Adapter)
                 and isinstance(model.distogram_head.m, E.DistogramHeadModel)):
@@ -2804,7 +2804,7 @@ def _run_trunk_stage(model, features, *, num_loops=3, seed=0):
         if isinstance(z, _DevPair):
             nb = int(z.t.shape[1])
             if _device_conf():
-                if os.environ.get("TT_BIO_ESMFOLD2_CLONE_ZKEEP", "0") == "1":
+                if env_flag("TT_BIO_ESMFOLD2_CLONE_ZKEEP", False):
                     z_keep = ttnn.clone(z.t)
                 else:
                     z_keep = z.t
@@ -2924,7 +2924,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
         # skipping the 47.4 ms [B, Lb, 2560] fp32 D2H + 15 ms H2D roundtrip and 6x separate matmuls.
         _esmc_ad = model._esmc
         _shim_ad = getattr(model, "language_model", None)
-        if (os.environ.get("TT_BIO_ESMFOLD2_LM_DEV_HANDOFF", "1") != "0"
+        if (env_flag("TT_BIO_ESMFOLD2_LM_DEV_HANDOFF", True)
                 and _DEVICE_LM_HANDOFF
                 and getattr(_esmc_ad, "_persistent", False)
                 and E.gate(LM_COMBINE, "ef2_lm_combine")
@@ -2959,7 +2959,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
                                          layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
             _cf_env = os.environ.get("TT_BIO_ESMFOLD2_LM_COMB_FOLD")
             _use_comb_fold = WH_LM_COMB_FOLD if _cf_env is None else (_cf_env == "1")
-            _use_lm_trace = os.environ.get("TT_BIO_ESMFOLD2_LM_TRACE", "0") == "1"
+            _use_lm_trace = env_flag("TT_BIO_ESMFOLD2_LM_TRACE", False)
             _cc = None
             if _use_comb_fold:
                 _cw, _ln_w, _ln_b = _combine
@@ -3088,7 +3088,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
     try:
         with fold_scope(getattr(model, "_tt_fast", False)):
             def _batch_inp_emb():
-                if os.environ.get("TT_BIO_ESMFOLD2_BATCH_INP_EMB", "1") == "0":
+                if (not env_flag("TT_BIO_ESMFOLD2_BATCH_INP_EMB", True)):
                     return None
                 from tt_bio._vendor.esmfold2_hf.modeling_esmfold2 import (
                     CHAR_VOCAB_SIZE, MAX_ATOMIC_NUMBER, NUM_RES_TYPES,
