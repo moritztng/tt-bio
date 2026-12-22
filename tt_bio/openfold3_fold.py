@@ -310,23 +310,90 @@ _OF3_BH_FAST_25X = frozenset({
 })
 _OF3_T1_NB_8 = {(4, 8, 4): 8, (4, 16, 4): 8, (8, 16, 8): 8, (12, 16, 12): 8}
 SASA_PN = 1000
+_OF3_BH_FAST_3X = frozenset({
+    "atom_sdpa", "pair_bfp8z",
+    "dit_lofi", "trimul_t2_lofi", "trimul_t2_w8", "triatt_ln_w8", "t1_ln_nogb", "t2_ln_nogb",
+})
 _OF3_BH_FAST_KNOBS = (
+    ("triatt_ln", "L1_OUTS", "qkvb"),
+    ("triatt_ln", "MIN_FREE_L1", 400000),
+    ("triatt_ln", "LN_FIDELITY", "LoFi"),
+    ("triatt_ln", "BIAS_B8", True),
+    ("triatt_ln", "TR_B8", True),
+    ("triatt_sdpa_tail", "Q_LOOP_GROUPS", True),
+    ("triatt_sdpa_tail", "Q_CHUNK_OVERRIDE", 128),
+    ("triatt_sdpa_tail", "ZT_NCRISC_TILES", 1),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
     ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
     ("triatt_sdpa_tail", "FAST_RECIP", 2),
+    ("triatt_sdpa_tail", "OUT_T_B8", True),
+    ("pair_ln", "HM_FOLD", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("pair_trans_pb", "B_MODE", 1),
+    ("pair_trans_pb", "FC3_SEP", 0),
+    ("pair_trans_pb", "R_PACE", 2),
+    ("pair_trans_pb", "W8", True),
+    ("pair_trans_pb", "ACT8", 3),
+    ("pair_trans_pb", "LN_FIDELITY", "LoFi"),
+    ("pair_trans_pb", "LN_RFID", "LoFi"),
+    ("pair_trans_pb", "PB_FID", "LoFi"),
+    ("pair_trans_pb", "MEAN_FID", "LoFi"),
+    ("pair_trans_pb", "GATE_FID", "LoFi"),
     ("trimul_tail", "T1_GATH_WR", 1),
-    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_ZPIPE", 0),
     ("trimul_tail", "T1_WPAIR_OP", 1),
     ("trimul_tail", "T1_GOUT_FL", 3),
     ("trimul_tail", "GIN_MOVE_NB", 8),
-    ("trimul_tail", "T1_LUT2Z_PIPE", True),
+    ("trimul_tail", "T1_LUT2Z_PIPE", False),
     ("trimul_tail", "T1_FG_G8", True),
+    ("trimul_tail", "T1_FG_B8", True),
+    ("trimul_tail", "T1_FG_AB", True),
+    ("trimul_tail", "T1_FG_IL", 16),
+    ("trimul_tail", "T1_LN_FUSED", 1),
+    ("trimul_tail", "T1_Q_ORDER", 1),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_LUT2Z_PHALF", 1),
+    ("trimul_tail", "T2_SBW", 4),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_Z8_FPU", True),
     ("trimul_tail", "T2_STAGE_DBL", True),
     ("trimul_tail", "T2_WOVERLAP", True),
     ("trimul_tail", "T2_RD_GZ", 1),
     ("trimul_tail", "T2_PSIG_FIRST", True),
     ("bmm_res", "W_TRID", True),
-    ("openfold3_confidence", "PACK_D2H", True),
+    ("bmm_res", "TA_B8", True),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("dit_mcast", "QKVG_M_BLK", 6),
+    ("tenstorrent", "SDPA32_Q32", True),
+    ("tenstorrent", "TRIATT_BIAS_PRESCALE", True),
+    ("tenstorrent", "TRIATT_ZT_B8", True),
+    ("tenstorrent", "OF3_APB_LIN_FID", "lofi"),
+    ("tenstorrent", "OF3_APB_SDPA_FID", "lofi"),
+    ("tenstorrent", "OF3_APB_L1O", True),
+    ("openfold3_trunk", "PF_TRACE", True),
+    ("openfold3_trunk", "PF_TRACE_SKIP_MASK", True),
+    ("openfold3_template", "TMPL_DEDUP", True),
+    ("openfold3_diffusion", "DC_PAIR_FUSE", True),
+    ("openfold3_diffusion", "DC_PAIR_SPLIT", True),
+    ("openfold3_diffusion", "DC_WS", "3"),
+    ("openfold3_diffusion_transformer", "DIT_10X12", True),
+    ("openfold3_diffusion_transformer", "DIT_LOFI_MASK", "hoist,fc12,gres,attn,zb,qkv"),
+    ("openfold3_diffusion_transformer", "ADALN_B8OUT", True),
+    ("openfold3_diffusion_transformer", "ADALN_G1_FAST", True),
+    ("openfold3_diffusion_transformer", "ADALN_FSIG", True),
+    ("openfold3_atom_transformer", "ATOM_DIT_B8", True),
+    ("openfold3_atom_transformer", "ATOM_LIN_LOFI", True),
+    ("openfold3_sample_diffusion", "EDM_FUSED", True),
+    ("openfold3_sample_diffusion", "NZ_BF16", True),
+    ("openfold3_sample_diffusion", "STAGE_MODE", "dev"),
     ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_confidence", "CONF_DIST_FUSE", True),
+    ("openfold3_confidence", "CONF_SLICE_D2H", True),
+    ("openfold3_confidence", "PACK_D2H", True),
     ("openfold3_host_prep", "COMPACT_APC", True),
     ("openfold3_host_prep", "DEV_LQ", True),
     ("openfold3_fold", "SASA_PN", 200),
@@ -371,7 +438,7 @@ WH_MODEL_LEVERS = {
 BH_MODEL_LEVERS = {"openfold3": (
     NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
     | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X)}
+    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X)}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
@@ -958,6 +1025,8 @@ class OpenFold3(Module):
             saved.append((mod, attr, getattr(mod, attr)))
             if attr == "T1_GATH_WR" and os.environ.get("TT_BIO_OF3_WH_T1_GWR"):
                 value = int(os.environ["TT_BIO_OF3_WH_T1_GWR"])
+            elif mod_name == "triatt_ln" and attr == "LN_FIDELITY" and value == "LoFi":
+                value = ttnn.MathFidelity.LoFi
             setattr(mod, attr, value)
         if nb_upd is not None:
             tt_mod = importlib.import_module("tt_bio.trimul_tail")

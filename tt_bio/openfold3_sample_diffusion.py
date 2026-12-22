@@ -44,6 +44,9 @@ from .envflags import env_flag
 from . import tenstorrent as _T
 
 COMPACT_MEAN = False
+EDM_FUSED = False
+NZ_BF16 = False
+STAGE_MODE = "h2d"
 from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
 from .openfold3_diffusion import OF3DiffusionConditioning
 from .openfold3_diffusion_module import OF3DiffusionModule
@@ -627,7 +630,8 @@ class OF3SampleDiffusion:
             tr_B = torch.stack([trans_list[k][i].float().reshape(1, 3) for k in range(B)], dim=0)
             nz_B = torch.cat([self._pad_atoms_host(noise_list[k][i].float(), n_atoms[k], NP)
                               for k in range(B)], dim=0).reshape(B, NP // 32, 96).contiguous()
-            nz_dt = ttnn.bfloat16 if os.environ.get("TT_BIO_OF3_NZ_BF16") == "1" else f32
+            _nz_b16 = os.environ["TT_BIO_OF3_NZ_BF16"] == "1" if "TT_BIO_OF3_NZ_BF16" in os.environ else bool(NZ_BF16)
+            nz_dt = ttnn.bfloat16 if _nz_b16 else f32
             pre_smp.append((host(rt_B), host(tr_B),
                             ttnn.from_torch(nz_B, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=nz_dt)))
         return pre_smp
@@ -793,14 +797,14 @@ class OF3SampleDiffusion:
             pre_sc, pre_emb = cached_sched
 
         use_edm_fused = (
-            os.environ.get("TT_BIO_OF3_EDM_FUSED", "0") == "1"
+            (os.environ["TT_BIO_OF3_EDM_FUSED"] == "1" if "TT_BIO_OF3_EDM_FUSED" in os.environ else bool(EDM_FUSED))
             and act == ttnn.bfloat16 and NP % 32 == 0 and B >= 1
         )
         use_edm_bulk = (
             use_edm_fused and os.environ.get("TT_BIO_OF3_EDM_BULK", "0") == "1"
             and not _T.CAPTURING[0]
         )
-        stage_mode = os.environ.get("TT_BIO_OF3_STAGE_MODE", "h2d")
+        stage_mode = os.environ["TT_BIO_OF3_STAGE_MODE"] if "TT_BIO_OF3_STAGE_MODE" in os.environ else STAGE_MODE
         if stage_mode not in ("dev", "dev_sc", "h2d"):
             stage_mode = "dev"
         pre_sc_dev = pre_nproj_dev = None
@@ -869,7 +873,7 @@ class OF3SampleDiffusion:
                     _mt[19] = float(_be)
                     _nk = n_atoms[_k]
                     _nb[_base + _k, :_nk] = noise_list[_k][_i].float()
-            _nz_dt = ttnn.bfloat16 if os.environ.get("TT_BIO_OF3_NZ_BF16") == "1" else f32
+            _nz_dt = ttnn.bfloat16 if (os.environ["TT_BIO_OF3_NZ_BF16"] == "1" if "TT_BIO_OF3_NZ_BF16" in os.environ else bool(NZ_BF16)) else f32
             meta_bulk_dev = ttnn.from_torch(_mb, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=f32, device=dev)
             nz_bulk_dev = ttnn.from_torch(_nb.reshape(T * B, NP // 32, 96).contiguous(),
                                           layout=ttnn.ROW_MAJOR_LAYOUT, dtype=_nz_dt, device=dev)

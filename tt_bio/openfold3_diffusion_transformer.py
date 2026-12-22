@@ -63,6 +63,12 @@ from __future__ import annotations
 
 import math
 import os
+
+DIT_10X12 = False
+DIT_LOFI_MASK = ""
+ADALN_B8OUT = False
+ADALN_G1_FAST = False
+ADALN_FSIG = False
 import torch
 import ttnn
 
@@ -280,7 +286,7 @@ class _DiTBlock(Module):
     def _lin_ckc(self, part="lin"):
         if self._act_dtype == ttnn.bfloat16:
             if _T.lever("dit_lofi"):
-                mask = os.environ.get("TT_BIO_OF3_DIT_LOFI_MASK")
+                mask = os.environ["TT_BIO_OF3_DIT_LOFI_MASK"] if "TT_BIO_OF3_DIT_LOFI_MASK" in os.environ else DIT_LOFI_MASK
                 if not mask or part in mask.split(","):
                     return self.ckc_lofi
             if _T.lever("dit_hifi2"):
@@ -301,8 +307,9 @@ class _DiTBlock(Module):
             sig_cons = len(hoist) > 3 and bool(hoist[3])
             if self._act_dtype == ttnn.bfloat16 and _T.lever("adaln_at"):
                 from . import ln_split as _ln_split
-                _g1f = os.environ.get("TT_BIO_OF3_ADALN_G1_FAST") == "1"
-                _fsig = (os.environ.get("TT_BIO_OF3_ADALN_FSIG") == "1") or (sig_cons and _T.lever("ef2_adaln_fsig"))
+                _g1f = os.environ["TT_BIO_OF3_ADALN_G1_FAST"] == "1" if "TT_BIO_OF3_ADALN_G1_FAST" in os.environ else bool(ADALN_G1_FAST)
+                _fsig_env = os.environ["TT_BIO_OF3_ADALN_FSIG"] == "1" if "TT_BIO_OF3_ADALN_FSIG" in os.environ else bool(ADALN_FSIG)
+                _fsig = _fsig_env or (sig_cons and _T.lever("ef2_adaln_fsig"))
                 _alofi = (not self._wormhole) and (os.environ.get("TT_BIO_OF3_ADALN_LOFI") == "1")
                 out = _ln_split.adaln(
                     a, (hoist[0], z_off, C_A, None), (hoist[1], x_off, C_A, None),
@@ -401,7 +408,7 @@ class _DiTBlock(Module):
             ttnn.deallocate(g)
             o2 = o
         use_gres96 = not self._wormhole and _T.lever("dit_gres_96")
-        _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
+        _use_10x12 = os.environ["TT_BIO_DIT_10X12"] == "1" if "TT_BIO_DIT_10X12" in os.environ else bool(DIT_10X12)
         _use_ingate = (not use_sgate and use_gres96 and _use_10x12
                        and os.environ.get("TT_BIO_DIT_INGATE") == "1")
         if not use_sgate:
@@ -491,7 +498,7 @@ class _DiTBlock(Module):
             if w2 is not None:
                 lg_win = (hoist[2], (2 * idx_rel + 1) * C_A, C_A, None) if hoist else None
                 lg_tmp = None if lg_win is not None else lin(s, self.w_lg, bias=self.b_lg, activation="sigmoid")
-                _use_10x12 = os.environ.get("TT_BIO_DIT_10X12") == "1"
+                _use_10x12 = os.environ["TT_BIO_DIT_10X12"] == "1" if "TT_BIO_DIT_10X12" in os.environ else bool(DIT_10X12)
                 _f12_fn = dit_mcast.fc12g_b2a_10x12 if _use_10x12 else dit_mcast.fc12g_b2a_8x12
                 a2 = _f12_fn(
                     a_t, w2, self.w_lout, lg_win if lg_win is not None else lg_tmp, a, self._lin_ckc("fc12"),
@@ -964,7 +971,7 @@ class OF3DiffusionTransformer(Module):
                 )
             )
             b8_adaln = (not blk._wormhole and _T.lever("adaln_at")
-                        and os.environ.get("TT_BIO_OF3_ADALN_B8OUT") == "1")
+                        and (os.environ["TT_BIO_OF3_ADALN_B8OUT"] == "1" if "TT_BIO_OF3_ADALN_B8OUT" in os.environ else bool(ADALN_B8OUT)))
             b8_dt = ttnn.bfloat8_b if b8_adaln else None
             if not blk._wormhole and _T.lever("dit_sig_bf16"):
                 from . import sig_bf16 as _sig_bf16

@@ -3223,6 +3223,12 @@ B2_TOKEN_DIT_SDPA_STATS = [0, 0]     # [served, declined] at the token-DiT site
 # projection, which is why this is priced per shape and not asserted.
 _APB_CONCAT_HEADS = env_flag("TT_BIO_APB_CONCAT_HEADS", False)
 APB_CONCAT_HEADS_STATS = [0, 0]      # [served, declined] at the token head re-assembly (either switch)
+SDPA32_Q32 = False
+TRIATT_BIAS_PRESCALE = False
+TRIATT_ZT_B8 = False
+OF3_APB_LIN_FID = ""
+OF3_APB_SDPA_FID = ""
+OF3_APB_L1O = False
 APB_SDPA_STATS = [0, 0]              # [one _sdpa32 program, the op chain] at the pair-biased token attention (`apb_sdpa`)
 # dit_qkvf: the bf16 token DiT's attention as OpenFold3's dit_fuse runs it (`_sdpa32_fused`): read out of the
 # fused qkv projection and written [B, S, n_heads * padded_head_dim], so neither nlp_create_qkv_heads nor the
@@ -3980,7 +3986,7 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             r64, b64 = boxed(64)
             if r64 < best:
                 q_chunk, boxes = 64, b64
-        if big == 256 and n % 32 == 0 and not is_wormhole() and not _keep_q256 and os.environ.get("TT_BIO_SDPA32_Q32") == "1":
+        if big == 256 and n % 32 == 0 and not is_wormhole() and not _keep_q256 and (os.environ["TT_BIO_SDPA32_Q32"] == "1" if "TT_BIO_SDPA32_Q32" in os.environ else bool(SDPA32_Q32)):
             r32, b32 = boxed(32)
             if r32 < best:
                 q_chunk, boxes = 32, b32
@@ -14780,7 +14786,7 @@ class TriangleAttention(Module):
                 )
                 prescale_ok = (
                     bool(sdpa_l1)
-                    and os.environ.get("TT_BIO_TRIATT_BIAS_PRESCALE", "0") == "1"
+                    and (os.environ["TT_BIO_TRIATT_BIAS_PRESCALE"] == "1" if "TT_BIO_TRIATT_BIAS_PRESCALE" in os.environ else bool(TRIATT_BIAS_PRESCALE))
                     and self._bias_scale != self.scale
                     and (not self.ending or transposed)
                     and int(self.bias_weight.shape[-1]) <= 32
@@ -15296,7 +15302,7 @@ class TriangleAttention(Module):
                     if use_zt:
                         try:
                             _zt_dt = (ttnn.bfloat8_b
-                                      if (os.environ.get("TT_BIO_TRIATT_ZT_B8", "0") == "1"
+                                      if ((os.environ["TT_BIO_TRIATT_ZT_B8"] == "1" if "TT_BIO_TRIATT_ZT_B8" in os.environ else bool(TRIATT_ZT_B8))
                                           and _triatt_sdpa_tail.OUT_T_B8 and _triatt_ln.TR_B8
                                           and x_in.dtype == ttnn.bfloat8_b)
                                       else ttnn.bfloat16)
@@ -16540,7 +16546,7 @@ class AttentionPairBias(Module):
             rows=PAIR_ROW_BLOCK, tag="pair bias"))
 
     def _apb_lin_ckc(self):
-        fid = os.environ.get("TT_BIO_OF3_APB_LIN_FID", "").lower()
+        fid = (os.environ["TT_BIO_OF3_APB_LIN_FID"] if "TT_BIO_OF3_APB_LIN_FID" in os.environ else OF3_APB_LIN_FID).lower()
         if fid == "lofi" and lofi_allowed():
             return _lofi_ckc(self.compute_kernel_config)
         if fid == "hifi2":
@@ -16613,7 +16619,7 @@ class AttentionPairBias(Module):
                             + 3 * _padded_bytes((int(qkv.shape[0]), n, hp), 2), 1.0, _DIT_L1_RESERVE)
             o_mc = (ttnn.L1_MEMORY_CONFIG if not fp32 and (lever("dit_act_l1") or apb_bf16) and not self.recentre
                     and n == seq and qkv.memory_config() == ttnn.L1_MEMORY_CONFIG and o_l1 else None)
-            _apb_sdpa_fid = os.environ.get("TT_BIO_OF3_APB_SDPA_FID", "").lower() if apb_bf16 else ""
+            _apb_sdpa_fid = (os.environ["TT_BIO_OF3_APB_SDPA_FID"] if "TT_BIO_OF3_APB_SDPA_FID" in os.environ else OF3_APB_SDPA_FID).lower() if apb_bf16 else ""
             if _apb_sdpa_fid == "lofi" and lofi_allowed():
                 _sdpa_ckc = _DIT_QKVF_LOFI_CKC
             elif _apb_sdpa_fid == "hifi2":
@@ -16683,7 +16689,7 @@ class AttentionPairBias(Module):
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
         _apb_out_ok = (not self.atom_level and not self.token_dit and not self.sdpa32 and not self._raw_fp32()
                        and lever("apb_qkvf_bf16") and s.dtype == ttnn.bfloat16)
-        _apb_l1o = _apb_out_ok and os.environ.get("TT_BIO_OF3_APB_L1O") == "1" and o.dtype == ttnn.bfloat16
+        _apb_l1o = _apb_out_ok and (os.environ["TT_BIO_OF3_APB_L1O"] == "1" if "TT_BIO_OF3_APB_L1O" in os.environ else bool(OF3_APB_L1O)) and o.dtype == ttnn.bfloat16
         l1_o = ((lever("dit_act_l1") or lever("apb_qkvf_bf16")) and o.memory_config() == ttnn.L1_MEMORY_CONFIG
                 and (not _FAST_MODE or _apb_l1o) and o.dtype == self.dtype)
         _go_ckc = self._apb_lin_ckc() if _apb_out_ok else self.compute_kernel_config
