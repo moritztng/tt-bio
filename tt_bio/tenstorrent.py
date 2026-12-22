@@ -3654,8 +3654,14 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             and COMPUTE_GRID_MAIN[0] >= 12 and COMPUTE_GRID_MAIN[1] >= 10
             and nt == 24 and mt >= 20 and mt % 2 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)):
         from tt_bio import dit_mcast
+        _gr_ckc = ckc
+        if os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1" and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+            _gr_ckc = ttnn.init_device_compute_kernel_config(
+                x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True)
         out = dit_mcast.matmul_gate_add_10x12(
-            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, _gr_ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin),
@@ -3670,8 +3676,14 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
         _g_arg = tuple(gate) if isinstance(gate, _ColWin) else gate
         _mga_fn = dit_mcast.matmul_gate_add_10x12 if lever("dit_10x12") else dit_mcast.matmul_gate_add_8x12v3
         _ig_kw = {"in_gate": in_gate, "in_gate_presig": in_gate_presig} if in_gate is not None else {}
+        _gr_ckc = ckc
+        if os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1" and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+            _gr_ckc = ttnn.init_device_compute_kernel_config(
+                x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True)
         out = _mga_fn(
-            x, w, _g_arg, resid, ckc,
+            x, w, _g_arg, resid, _gr_ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin), **_ig_kw,
@@ -3988,6 +4000,10 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
             r64, b64 = boxed(64)
             if r64 < best:
                 q_chunk, boxes = 64, b64
+        if big == 256 and n % 32 == 0 and not is_wormhole() and not _keep_q256 and os.environ.get("TT_BIO_SDPA32_Q32") == "1":
+            r32, b32 = boxed(32)
+            if r32 < best:
+                q_chunk, boxes = 32, b32
         if _keep_q256 and q_chunk == 256 and os.environ.get("TT_BIO_SDPA32_K512") == "1":
             k_chunk = 512
     return q_chunk, k_chunk, (g.x, g.y), boxes
