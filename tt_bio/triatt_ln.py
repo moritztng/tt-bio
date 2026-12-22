@@ -73,6 +73,7 @@ BIAS_HEADS = {"wormhole": True, "blackhole": True}
 import os as _os
 #: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
 BIAS_B8 = _os.environ.get("TT_BIO_TRIATT_LN_BIAS_B8", "0") == "1"
+HB8_ALLOW_L1 = True
 #: allow TR (transposed=True) on bfloat8_b x (bit-exact: row k -> row q preserves face exps)
 TR_B8 = _os.environ.get("TT_BIO_TRIATT_TR_B8", "0") == "1"
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
@@ -131,6 +132,7 @@ LN_SHARE_WIDE = {"wormhole": True, "blackhole": True}
 _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
+L1_STATS: dict = {}
 REJECTS: dict = {}
 #: bench/placement override: None follows caller `l1_outs`; string forces subset of "qkvgb" in L1 ("" = DRAM)
 L1_OUTS = None
@@ -293,6 +295,8 @@ def b8_cols(g, nw, H, gate=False):
         return [(0, nb, 4 * H + 1)] if nb % 4 == 0 else None
     if g == 2 and (2 * H) % 4 == 0 and (nb - 2 * H) % 4 == 0 and nw == 2 * H + 1:
         return [(0, 2 * H, 2 * H), (2 * H, nb - 2 * H, 4 * H + 1)]
+    if g == 4 and H % 4 == 0 and nw == H + 1:
+        return [(0, H, H), (H, H, 2 * H), (2 * H, H, 3 * H), (3 * H, H if gate else 0, 4 * H + 1)]
     if g >= 3 and nb % 4 == 0:
         # Partition the nb bfp8 tiles across g groups in multiples of 4 (<= nw tiles/group).
         n_blocks = nb // 4
@@ -498,6 +502,8 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             # OpenDDE v2 H=16 S=512 "qgb" is ~2.45 MB/core and would starve sdpa_tail, crashing stock SDPA on L1 mask).
             if (est + cores - 1) // cores <= lcf - MIN_FREE_L1:
                 l1_set = cand
+    _lk = "".join(c for c in "qkvgb" if c in l1_set)
+    L1_STATS[_lk] = L1_STATS.get(_lk, 0) + 1
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
     names = ("q", "k", "v", "g")
@@ -520,7 +526,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     STATS[4] += bool(hm)
     b_l1 = "b" in l1_set
     hb8 = False
-    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1 and not b_l1:
+    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1 and (HB8_ALLOW_L1 or not b_l1):
         _m = (shp[0] * shp[1]) // TILE
         _fine = FINE_SPLIT[arch]
         _split = unit_split(_m, (grid[0] * grid[1]) // plan[0], _fine, False)

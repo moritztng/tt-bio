@@ -397,7 +397,9 @@ def matmul_gate_add_10x12(x, w, gate, resid, ckc, *, memory_config=None, kb=None
         )
         in0_defs = sig_defs + ig_defs
         _sig_poly = _sig_poly_on() and sig_gate and sig_bf16
-        cmp_base_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else []) + ([("MM_GRES_SIG_POLY", "1")] if _sig_poly else [])
+        cmp_base_defs = (sig_defs
+                         + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+                         + ([("MM_GRES_SIG_POLY", "1")] if _sig_poly else []))
 
         in0_cras = [x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0]
         if has_ig:
@@ -1932,15 +1934,6 @@ def qkvg_8x8(
     STATS_QKVG[0] += 1
     ttnn.generic_op([x, wq, bq, wg, oq, og], prog)
     return oq, og
-
-
-def interleave_w2_8x8(w_la: torch.Tensor, w_lb: torch.Tensor) -> torch.Tensor:
-    """Interleave 2-branch SwiGLU [K, 1536] weights across 8 N-cols x 3 sub-cols x 64 cols for 8x8 fc12g_b2a."""
-    K, N = w_la.shape
-    assert N == 1536 and w_lb.shape == (K, N)
-    a = w_la.reshape(K, 8, 3, 64)
-    b = w_lb.reshape(K, 8, 3, 64)
-    return torch.stack([a, b], dim=3).reshape(K, 2 * N).contiguous()
 
 
 def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,

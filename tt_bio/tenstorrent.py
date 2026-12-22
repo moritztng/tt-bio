@@ -23,6 +23,7 @@ from . import triatt_qkv as _triatt_qkv
 from . import triatt_ln as _triatt_ln
 from . import pair_ln as _pair_ln
 from . import pair_trans_pb as _pair_trans_pb
+from . import single_track_fuse as _single_track_fuse
 from . import pwa_heads as _pwa_heads
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
@@ -1202,7 +1203,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_lofi_sn", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
-          "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "trimul_t2_w8", "trimul_t2_w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
+          "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "trimul_t1w8", "trimul_t2_w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
           "trimul_t1_c448g2",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "dit_tl1", "dit_cond_grid", "dit_cond_l1", "dit_act_l1", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
@@ -1215,15 +1216,15 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
            "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail",
-           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2", "dit_qkvf_lofi",
-           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+           "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2", "dit_qkvf_lofi", "triatt_bias_prescale",
+           "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse", "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_qkvg_adaln", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_adaln_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
            "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate",
            "trimul_t2pk", "trimul_ln_fused", "ef2_dev_pair_state", "ef2_dev_lm_dropout", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
-           "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "t1_lut2z_ns", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
-           "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt")
+           "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
+           "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all",
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
+               "dit_gres_64", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_64", "dit_qkvg_64", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns", "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1245,8 +1246,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones_mask", "trimul_t1_b8b", "ef2_dev_pair_state", "ef2_dev_lm_dropout",
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
-                             "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_sig_lut2", "t2_wh_h3_m4", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+                             "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1267,11 +1268,11 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle",
-                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2", "dit_qkvf_lofi",
-                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi",
-                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
+                             "dit_cond_l1", "dit_act_l1", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16", "dit_w8", "dit_qkvf_h2", "dit_qkvf_lofi", "triatt_bias_prescale",
+                             "dit_ew_f32", "dit_sparse_a2t", "dit_cond_sh8", "atom_trans_gres", "pair_trans_pb", "pair_trans_pb_lofi", "single_track_fuse",
+                             "diff_lanes", "dit_sig_bf16", "dit_sig_cons", "dit_gres_m2", "dit_gres_96", "dit_10x12", "dit_gres_ingate", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_adaln", "dit_fc12g_adaln_poly", "dit_qkvg_adaln", "dit_fc12g_b2a_96", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_f32", "dit_fc12g_fpu", "dit_lofi", "dit_adaln_lofi", "dit_act_l1_tok", "dit_cond_l1_b1", "dit_cond_b8_lofi", "dit_qkvg_104", "dit_qkvg_64", "dit_qkvg_sig", "dit_lp_w8", "of3_sparse_a2t", "of3_nproj_pre", "of3_cond_dram", "of3_alg_update",
                              "tok_exact_clean", "tok_adaln_packed", "tok_qkv_packed", "tok_qkvg_packed", "tok_adaln_w8", "tok_mm2d", "tok_min_mm", "tok_min_mm_f16", "tok_mm_wide", "tok_attn_mask_fused", "tok_rms_adaln", "tok_rms_adaln_packed", "tok_cond_bcast", "tok_out_mm_gres", "tok_adaln_node_norm", "tok_fc_mm_gate", "trimul_t1_or", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame",
-                             "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt"})
+               "dit_gres_64", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_64", "dit_qkvg_64", "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3662,8 +3663,14 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             and COMPUTE_GRID_MAIN[0] >= 12 and COMPUTE_GRID_MAIN[1] >= 10
             and nt == 24 and mt >= 20 and mt % 2 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)):
         from tt_bio import dit_mcast
+        _gr_ckc = ckc
+        if os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1" and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+            _gr_ckc = ttnn.init_device_compute_kernel_config(
+                x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True)
         out = dit_mcast.matmul_gate_add_10x12(
-            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, _gr_ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin),
@@ -3675,13 +3682,20 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             return out
     if _gres96_ok:
         from tt_bio import dit_mcast
-        out = dit_mcast.matmul_gate_add_8x12v3(
-            x, w, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, ckc,
+        _g_arg = tuple(gate) if isinstance(gate, _ColWin) else gate
+        _mga_fn = dit_mcast.matmul_gate_add_10x12 if lever("dit_10x12") else dit_mcast.matmul_gate_add_8x12v3
+        _ig_kw = {"in_gate": in_gate, "in_gate_presig": in_gate_presig} if in_gate is not None else {}
+        _gr_ckc = ckc
+        if os.environ.get("TT_BIO_DIT_GRES_LOFI") == "1" and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+            _gr_ckc = ttnn.init_device_compute_kernel_config(
+                x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=True, packer_l1_acc=True)
+        out = _mga_fn(
+            x, w, _g_arg, resid, _gr_ckc,
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
-            sig_bf16=isinstance(gate, _SigBf16ColWin),
-            in_gate=in_gate,
-            in_gate_presig=in_gate_presig,
+            sig_bf16=isinstance(gate, _SigBf16ColWin), **_ig_kw,
         )
         if out is not None:
             DIT_GRES_STATS[0] += 1
@@ -3703,9 +3717,18 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin),
         )
+        if out is None and lever("dit_10x12") and in_gate is None:
+            out = dit_mcast.matmul_gate_add_8x12v3(
+                x, w, _g_arg, resid, ckc,
+                memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
+                sig_gate=isinstance(gate, _SigColWin),
+                sig_bf16=isinstance(gate, _SigBf16ColWin),
+            )
         if out is not None:
             DIT_GRES_STATS[0] += 1
             return out
+    if in_gate is not None:
+        return None
     # At B=1 512aa (mt=16, nt=24), (4,4,3,1,3) on (11,10) pads every active core to M_block=4 for only 2 real
     # row tiles (50% wasted work + 46 idle cores). (2,4,3,1,3) on (8,8) keeps K_block=4 and subblock=1x3 (bit-exact).
     bh_m2 = (k1 and lever("dit_gres_m2") and lever("dit_gres_n3") and not lever("dit_lean")
@@ -9774,7 +9797,14 @@ def capture_trace(dev, run):
             ttnn.release_trace(dev, tid)
         raise
     CAPTURING[0] -= 1
-    ttnn.end_trace_capture(dev, tid, cq_id=0)
+    try:
+        ttnn.end_trace_capture(dev, tid, cq_id=0)
+    except BaseException:
+        try:
+            ttnn.release_trace(dev, tid)
+        except Exception:
+            pass
+        raise
     return tid, out
 
 
@@ -10028,7 +10058,7 @@ def _assert_local_dispatch(dev, timeout_s=None):
 #: Wormhole bank (1073741792 B), the allocator's bank size underflows to 2**64 - 32 and the
 #: chip's first dispatch never completes. So a caller names its capture and never passes bytes.
 TRACE_REGIONS = {
-    "diffusion": {"wormhole_b0": 16 << 20, "blackhole": 27 << 20},    # boltz2 / boltzgen DiT step
+    "diffusion": {"wormhole_b0": 16 << 20, "blackhole": 64 << 20},    # boltz2 / boltzgen DiT + PF trace
     "protenix": {"wormhole_b0": 20 << 20, "blackhole": 36 << 20},     # protenix-v1/v2, opendde step
     "openfold3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},    # openfold3 / openbind step
     "rf3": {"wormhole_b0": 48 << 20, "blackhole": 64 << 20},          # rf3 denoiser step, ~1,600 ops like of3's
@@ -11171,6 +11201,9 @@ def _lofi_ckc(c):
     return h[1]
 
 
+DIT_LOFI_CLASSES = None
+
+
 class Module:
     # Set on the bf16 token DiT's modules (`DiffusionTransformer.mark_hifi2_site`): under dit_hifi2 their
     # compute config reads at HiFi2, decided per access so a lever set chosen after construction applies.
@@ -11189,7 +11222,14 @@ class Module:
     def compute_kernel_config(self):
         c = self._ckc
         if self._hifi2_site and c is not None:
-            if lever("dit_lofi") and lofi_allowed():
+            _cls_mask = DIT_LOFI_CLASSES
+            if (lever("dit_lofi") and lofi_allowed()) or (
+                _cls_mask is not None and type(self).__name__ in _cls_mask
+            ) or (
+                _cls_mask is None
+                and lever("dit_adaln_lofi")
+                and type(self).__name__ in ("AdaLN", "DiffusionTransformerLayer")
+            ):
                 return _lofi_ckc(c)
             if lever("dit_hifi2") and hifi2_allowed():
                 return _hifi2_ckc(c)
@@ -12858,18 +12898,32 @@ class TriangleMultiplication(Module):
             # reads it unless the row-blocked tail takes over, decided by state fixed before this call).
             return ((cm16 or (_trimul_tail.T2_ROT_CM and cm_on)) and not af2 and not rows_tail_now()
                     and _bmm_res.rot_pays(out.device(), H) and keeps_whole(out, moves(out)[2]))
+
         def pk_rot(out):
             # `bmm_res.matmul(rot=)`: rotate x for T2PK so channel reads spread across all DRAM banks.
             # Also require T2PK to fit the *current* free L1 so a runtime L1 decline never triggers the assert.
+            # Note: `x_out` is allocated after `bmm_res.matmul`, so check via pure-host `t2pk_would_serve`.
+            if (not t2pk_first or not _trimul_tail.T2PK_ROT or af2 or rows_tail_now() or c_done != 0
+                    or int(out.shape[1]) != self._hidden or not lever("trimul_t2pk")
+                    or g_out_fused is None or ops.taping()
+                    or not _bmm_res.rot_pays(out.device(), H) or keeps_whole(out, moves(out)[2])):
+                return False
+            t2_stream = (stream32 is not None and not add_to_input and self.p_out_bias is None)
+            if t2_stream and stream32 is not x_in:
+                return False
+            if not (t2_stream or self._t2_serves(g_out_fused, x_norm_in, H, add_to_input)):
+                return False
+            out_dt = out.dtype
+            if out_dt == ttnn.bfloat8_b and not self._x8t_out(add_to_input, stream32):
+                return False
+            resid = stream32 if t2_stream else x_in
             _t2_fgb = bool(not self._t2_zero_ln_b and self.p_out_bias is None and _trimul_tail.t2_fold_bias_enabled())
             _t2_ngb = bool((self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in)) or _t2_fgb)
-            return (t2pk_first and _trimul_tail.T2PK_ROT and not af2 and not rows_tail_now()
-                    and c_done == 0 and int(out.shape[1]) == self._hidden
-                    and _bmm_res.rot_pays(out.device(), H)
-                    and _trimul_tail.t2pk_would_serve(
-                        batch, H, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
-                        tuple(COMPUTE_GRID_MAIN), out.dtype, g_out_fused, x_in,
-                        no_gb=_t2_ngb, fold_bias=_t2_fgb, check_free_l1=True))
+            return _trimul_tail.t2pk_would_serve(
+                int(out.shape[0]), H, self._hidden // 32, int(self.out_p_weight.shape[-1]) // 32,
+                tuple(COMPUTE_GRID_MAIN), out_dt, g_out_fused, resid,
+                no_gb=_t2_ngb, fold_bias=_t2_fgb, check_free_l1=True,
+                wdt=ttnn.bfloat8_b if lever("trimul_t2_w8") else ttnn.bfloat16)
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         x_pk_rot = False
         pre_split = None
@@ -13271,12 +13325,8 @@ class TriangleMultiplication(Module):
                             try_res_a = getattr(_bmm_res, "RES_A", False) and not (ll_b8 and g_in_l1) and (
                                 not (ll_b8 and defer_a) or use_ta_b8 or os.environ.get("BR_LL_TI_RESA", "0") == "1")
                             if try_res_a:
-                                x_chunk = _bmm_res.matmul(
-                                    a_chunk, b_chunk,
-                                    compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
-                                    transpose_a=defer_a, transpose_b=defer_b,
-                                    budget=live_free, depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
-                                    abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                                _ra_kw = dict(
+                                    depth=2 if (use_ta_b8 or not (ll_b8 and defer_a)) else 1,
                                     tail_split=4, tail_n_split=4, l1_rot=True,
                                     res_a=True, a_chunk_rows=4,
                                     a_pace=0 if defer_a else 8,
@@ -13285,8 +13335,19 @@ class TriangleMultiplication(Module):
                                     a_raw_tiles=(4 if use_ta_b8 else (1 if (ll_b8 and defer_a) else None)),
                                     b_pace=0 if use_ta_b8 else (8 if defer_a else 0),
                                     ta_b8=use_ta_b8,
+                                )
+                                _ra_ov = getattr(_bmm_res, "RES_A_KW", None)
+                                if _ra_ov:
+                                    _ra_kw.update(_ra_ov)
+                                x_chunk = _bmm_res.matmul(
+                                    a_chunk, b_chunk,
+                                    compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
+                                    transpose_a=defer_a, transpose_b=defer_b,
+                                    budget=live_free,
+                                    abl=getattr(_bmm_res, "FORCE_ABL", 0),
                                     rot=lambda out: cm_rot(out) or pk_rot(out),
-                                    out_dtype=out_dt, out_memory_config=bres_out_mc)
+                                    out_dtype=out_dt, out_memory_config=bres_out_mc,
+                                    **_ra_kw)
                             # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
@@ -13433,7 +13494,8 @@ class TriangleMultiplication(Module):
                                     no_gb=bool((not t2_stream or stream32 is x_in)
                                                and ((self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in))
                                                     or (not self._t2_zero_ln_b and self.p_out_bias is None
-                                                        and _trimul_tail.t2_fold_bias_enabled())))) is None):
+                                                        and _trimul_tail.t2_fold_bias_enabled()))),
+                                    wdt=ttnn.bfloat8_b if lever("trimul_t2_w8") else ttnn.bfloat16) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk", x_pk_rot)
                             c_done += int(x_chunk.shape[1])
@@ -13802,8 +13864,9 @@ class TriangleMultiplication(Module):
                               and self.p_out_bias is None and _trimul_tail.t2_fold_bias_enabled())
             if t2_fold_gb:
                 t2_wp, t2_ln_b = self._t2_wb_folded()
+                t2_wp = self._t2_wp(t2_wp)
             else:
-                t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
+                t2_wp = self._t2_wp(self._t2_weight_nogb() if t2_nogb else self.out_p_weight)
                 t2_ln_b = self.out_norm_bias
             t2_wp = self._t2_wp(t2_wp)
             fused = None
@@ -13844,8 +13907,9 @@ class TriangleMultiplication(Module):
                               and self.p_out_bias is None and _trimul_tail.t2_fold_bias_enabled())
             if t2_fold_gb:
                 t2_wp, t2_ln_b = self._t2_wb_folded()
+                t2_wp = self._t2_wp(t2_wp)
             else:
-                t2_wp = self._t2_weight_nogb() if t2_nogb else self.out_p_weight
+                t2_wp = self._t2_wp(self._t2_weight_nogb() if t2_nogb else self.out_p_weight) if not t2_gate else self.out_p_weight
                 t2_ln_b = self.out_norm_bias
             if not t2_gate:
                 t2_wp = self._t2_wp(t2_wp)
@@ -14787,7 +14851,8 @@ class TriangleAttention(Module):
                 )
                 prescale_ok = (
                     bool(sdpa_l1)
-                    and (os.environ["TT_BIO_TRIATT_BIAS_PRESCALE"] == "1" if "TT_BIO_TRIATT_BIAS_PRESCALE" in os.environ else bool(TRIATT_BIAS_PRESCALE))
+                    and ((os.environ["TT_BIO_TRIATT_BIAS_PRESCALE"] == "1" if "TT_BIO_TRIATT_BIAS_PRESCALE" in os.environ else bool(TRIATT_BIAS_PRESCALE))
+                         or lever("triatt_bias_prescale"))
                     and self._bias_scale != self.scale
                     and (not self.ending or transposed)
                     and int(self.bias_weight.shape[-1]) <= 32
@@ -15458,6 +15523,8 @@ DIT_GRES_STATS = [0, 0]
 
 
 class AttentionPairBias(Module):
+    QKV_LOFI = False
+    G_LOFI = False
     def __init__(
         self,
         head_dim: int,
@@ -15602,6 +15669,27 @@ class AttentionPairBias(Module):
                     self.device,
                 )
         return self._cat_w["ptpb"]
+
+    def _st_weights(self, w8: bool):
+        ck = "st_b8" if w8 else "st_bf16"
+        if ck not in self._cat_w:
+            if (self.atom_level or getattr(self, "_lp", None) is not None or getattr(self, "kq_norm", False) or getattr(self, "recentre", False)
+                    or self.dtype != ttnn.bfloat16 or CAPTURING[0]
+                    or tuple(int(d) for d in self.qkv_weight.shape) != (384, 1536)
+                    or int(self.qkv_bias.shape[-1]) != 1536):
+                return None
+            cat = self._cat_weights()
+            if cat is None or tuple(int(d) for d in cat[0].shape) != (384, 512) or tuple(int(d) for d in cat[1].shape) != (512, 384):
+                return None
+            g_w, o_w = cat
+            dt = ttnn.bfloat8_b if w8 else ttnn.bfloat16
+            def _cast(t):
+                return t if t.dtype == dt else ttnn.typecast(t, dt)
+            self._cat_w[ck] = (_cast(self.qkv_weight), _cast(self.qkv_bias), _cast(g_w), _cast(o_w))
+        return self._cat_w[ck]
+
+    def _st_qkvf_ckc(self):
+        return self.compute_kernel_config
 
     def _cat_weights(self):
         """`(g_weight, o_weight)` on the padded head lanes for the `apb_cat` lever, None when it does not
@@ -16045,6 +16133,8 @@ class AttentionPairBias(Module):
         bias_precomputed: bool = False,
         gres=None,
         consume_bias: bool = False,
+        adaln_in=None,
+        adaln_fallback=None,
     ) -> ttnn.Tensor:
         """`gres`, when given, is `(resid, gate)`: the caller's gated residual `resid + gate * out`, which the output
         projection then computes in its epilogue where `dit_gres` serves; `self.gres_hit` says whether it did."""
@@ -16079,6 +16169,34 @@ class AttentionPairBias(Module):
                           and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        1.5, _DIT_L1_RESERVE))
             g_pre = None
+            g_pre_sig = False
+            _m_tot_qg = prod(int(d) for d in tuple(s.padded_shape)[:-1])
+            _owned_s = False
+            if (adaln_in is not None and not is_wormhole() and lever("dit_qkvg_adaln") and lever("dit_10x12")
+                    and lp is None and not self.kq_norm and not self._raw_fp32() and not self.recentre
+                    and cat_w is not None and z is not None and self.token_dit and _B2_TOKEN_DIT_SDPA
+                    and bias_precomputed and seq_mask is None and lever("dit_qkvf")
+                    and s.dtype == ttnn.bfloat16 and int(z.shape[-1]) == int(s.shape[-2])):
+                _t_ad = adaln_in
+                if (isinstance(_t_ad, _SigTerms) and isinstance(_t_ad[0], _SigColWin)
+                        and isinstance(_t_ad[1], _ColWin)):
+                    (_sc_t, _sc_off, _, _sc_row), (_sh_t, _sh_off, _, _sh_row) = _t_ad
+                    if (_sc_row is None and _sh_row is None
+                            and _sc_t.dtype == ttnn.bfloat16 and _sh_t.dtype == ttnn.bfloat16):
+                        from tt_bio import dit_mcast
+                        _qg_sig = lever("dit_qkvg_sig")
+                        _res_qa = dit_mcast.qkvg_adaln_10x12(
+                            s, _sc_t, _sc_off, _sh_off, self._qkv_w(), self.qkv_bias, cat_w[0],
+                            self.compute_kernel_config, sb_tensor=_sh_t,
+                            memory_config=(ttnn.L1_MEMORY_CONFIG if tok_qkv_l1 and _m_tot_qg <= 512 else ttnn.DRAM_MEMORY_CONFIG),
+                            sig_gate=_qg_sig, adaln_sig_poly=lever("dit_fc12g_adaln_poly"),
+                        )
+                        if _res_qa is not None:
+                            qkv, g_pre = _res_qa
+                            g_pre_sig = _qg_sig
+            if g_pre is None and adaln_fallback is not None:
+                s = adaln_fallback()
+                _owned_s = True
             if (g_pre is None and apb_bf16 and os.environ.get("TT_BIO_OF3_APB_QKVG") == "1"
                     and not is_wormhole() and lp is None and s.dtype == ttnn.bfloat16):
                 from tt_bio import dit_mcast
@@ -16121,12 +16239,15 @@ class AttentionPairBias(Module):
                         s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True)
+                _qg_sig = lever("dit_qkvg_sig") if not is_wormhole() else False
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
                     s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc,
+                    **({"sig_gate": _qg_sig} if not is_wormhole() else {}),
                     **({} if is_wormhole() else {"memory_config": ttnn.L1_MEMORY_CONFIG if _qkvg_l1_fits else ttnn.DRAM_MEMORY_CONFIG}),
                 )
                 if _res_qg is not None:
                     qkv, g_pre = _res_qg
+                    g_pre_sig = _qg_sig
             if g_pre is None:
                 _apb_ckc = self._apb_lin_ckc() if apb_bf16 else self.compute_kernel_config
                 _apb_qkv_w = self._apb_w8("qkv", self._qkv_w()) if apb_bf16 else self._qkv_w()
@@ -16137,7 +16258,9 @@ class AttentionPairBias(Module):
                     s,
                     _apb_qkv_w,
                     bias=self.qkv_bias,
-                    compute_kernel_config=_apb_ckc,
+                    compute_kernel_config=(_lofi_ckc(_apb_ckc)
+                                           if (self.token_dit and self.QKV_LOFI)
+                                           else _apb_ckc),
                     core_grid=CORE_GRID_MAIN,
                     **({"memory_config": ttnn.L1_MEMORY_CONFIG} if tok_qkv_l1 else {}),
                 ))
@@ -16180,7 +16303,10 @@ class AttentionPairBias(Module):
                     if owned_z:
                         ttnn.deallocate(z)
                     o, gated = o
-                    return self._gate_out(s, o, cat_w, gres, g=g, gated=gated)
+                    _ret_out = self._gate_out(s, o, cat_w, gres, g=g, gated=gated, g_sig=g_pre_sig and g is not None)
+                    if _owned_s:
+                        ttnn.deallocate(s)
+                    return _ret_out
                 if g is not None:
                     ttnn.deallocate(g)
             if g_pre is not None:
@@ -16596,7 +16722,7 @@ class AttentionPairBias(Module):
         apb = self.accurate_softmax and lever("apb_qkvf") and not self._raw_fp32() and not self.token_dit
         ok = (bias_precomputed and z is not None and seq_mask is None
               and (fp32 or apb or apb_bf16 or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
-              and not self.kq_norm and len(qkv.shape) == 3 and sdpa32_chunk(n)
+              and not getattr(self, "kq_norm", False) and len(qkv.shape) == 3 and sdpa32_chunk(n)
               and int(qkv.shape[-1]) == (4 if qkvg else 3) * hp and (not qkvg or (fp32 and self.recentre))
               and len(z.shape) == 4 and int(z.shape[-1]) == n and int(z.shape[1]) == self.n_heads
               and (fp32 or not self.recentre) and int(z.padded_shape[-1]) == n)
@@ -16664,20 +16790,22 @@ class AttentionPairBias(Module):
 
     def _gate_proj(self, s, g_weight, memory_config=None):
         """The pre-sigmoid output gate s W_g, the full-precision path's op."""
-        return _linear_l1out(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
+        _g_ckc = _lofi_ckc(self.compute_kernel_config) if (self.token_dit and self.G_LOFI) else self.compute_kernel_config
+        return _linear_l1out(s, g_weight, compute_kernel_config=_g_ckc, core_grid=CORE_GRID_MAIN,
                            **({"memory_config": memory_config} if memory_config is not None else {}))
 
-    def _gres(self, o, o_weight, gres, ckc, k1):
+    def _gres(self, o, o_weight, gres, ckc, k1, in_gate=None, in_gate_presig=False):
         """`resid + gate * (o @ o_weight)` through `dit_gres_mm` on the token DiT, or None where it does not serve."""
         if gres is None or self.atom_level:
             return None
         gate = gres[1]() if callable(gres[1]) else gres[1]
         out_mc = gres[2] if len(gres) > 2 else None
-        out = dit_gres_mm(o, o_weight, gate, gres[0], ckc, k1, memory_config=out_mc)
+        out = dit_gres_mm(o, o_weight, gate, gres[0], ckc, k1, memory_config=out_mc,
+                          in_gate=in_gate, in_gate_presig=in_gate_presig)
         self.gres_hit = out is not None
         return out
 
-    def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False):
+    def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False, g_sig=False):
         """sigmoid(s W_g) * o, then the output projection (on the padded head lanes when `cat_w`), with the caller's
         gated residual in its epilogue where `gres` is given and `dit_gres` serves. `g`: s W_g already computed
         (dit_rec_g); `gated`: o already carries the gate."""
@@ -16718,7 +16846,24 @@ class AttentionPairBias(Module):
                     g = self._gate_proj(s, g_weight, memory_config=ttnn.L1_MEMORY_CONFIG if l1_o else None)
             if _FAST_MODE and (not _apb_l1o or o.dtype != ttnn.bfloat16):
                 o = ttnn.typecast(o, ttnn.bfloat16)
-            if l1_o:
+            if (gres is not None and not self.atom_level and not is_wormhole()
+                    and lever("dit_gres_ingate") and lever("dit_10x12")
+                    and o.dtype == ttnn.bfloat16 and g.dtype == ttnn.bfloat16):
+                x = self._gres(o, o_weight, gres, self.compute_kernel_config,
+                               bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)),
+                               in_gate=g, in_gate_presig=g_sig)
+                if x is not None:
+                    ttnn.deallocate(g)
+                    ttnn.deallocate(o)
+                    return x
+            if g_sig:
+                if l1_o:
+                    o = ttnn.multiply_(o, g)
+                else:
+                    o_mul = ttnn.multiply(o, g, dtype=self.dtype)
+                    ttnn.deallocate(o)
+                    o = o_mul
+            elif l1_o:
                 o_ew = (_dit_ew_f32.mul_sigmoid_inplace(o, g)
                         if lever("dit_ew_f32") and not ops.taping() else None)
                 o = o_ew if o_ew is not None else ttnn.multiply_(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
@@ -17385,6 +17530,25 @@ class Transition(Module):
     def fc3_weight(self):
         return self._fc_weights()[2]
 
+    def _st_weights(self, w8: bool):
+        ck = "st_b8" if w8 else "st_bf16"
+        if ck not in self._ws_cache:
+            if (self.dtype or _dtype()) != ttnn.bfloat16 or CAPTURING[0]:
+                return None
+            w1 = self.weights.get("fc1.weight")
+            w2 = self.weights.get("fc2.weight")
+            w3 = self.weights.get("fc3.weight")
+            if w1 is None or w2 is None or w3 is None:
+                return None
+            if tuple(int(d) for d in w1.shape) != (1536, 384) or tuple(int(d) for d in w2.shape) != (1536, 384) or tuple(int(d) for d in w3.shape) != (384, 1536):
+                return None
+            dt = ttnn.bfloat8_b if w8 else ttnn.bfloat16
+            w12_h = _single_track_fuse.interleave_w12_384(w1.t().float(), w2.t().float())
+            w12_d = ttnn.from_torch(w12_h, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)
+            w3_d = ttnn.from_torch(w3.t().float(), dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)
+            self._ws_cache[ck] = (w12_d, w3_d)
+        return self._ws_cache[ck]
+
     def _fc12_weight(self):
         """fc1|fc2 interleaved for the fc12g kernel, built on first use; None unless `swiglu_fc12g` is on (and
         silu_f32, whose PACK-thread silu the kernel runs)."""
@@ -17451,18 +17615,27 @@ class Transition(Module):
                 or int(self.weights["fc1.weight"].shape[0]) != 512
                 or int(self.weights["fc1.weight"].shape[1]) != 128):
             return None
-        if "ptpb" not in self._ws_cache:
-            self._ws_cache["ptpb"] = _pair_trans_pb.weights(
+        use_w8 = bool(getattr(_pair_trans_pb, "W8", False))
+        pb_kw = {}
+        if pb is not None and not getattr(_pair_trans_pb, "HM_B8", False) and (use_w8 or int(getattr(_pair_trans_pb, "ACT8", 0)) != 0):
+            ck = "ptpb_bf16"
+            dt = ttnn.bfloat16
+            pb_kw = {"act8": 0, "inter_bf16": 0}
+        else:
+            ck = "ptpb"
+            dt = ttnn.bfloat8_b if use_w8 else ttnn.bfloat16
+        if ck not in self._ws_cache:
+            self._ws_cache[ck] = _pair_trans_pb.weights(
                 self.weights["fc1.weight"].t(), self.weights["fc2.weight"].t(),
                 self.weights["fc3.weight"].t(), self.device,
-                dtype=(ttnn.bfloat8_b if getattr(_pair_trans_pb, "W8", False) else ttnn.bfloat16),
+                dtype=dt,
                 half_w1=bool(_pair_trans_pb.W1_HALF),
             )
-        w12, w3 = self._ws_cache["ptpb"]
+        w12, w3 = self._ws_cache[ck]
         return _pair_trans_pb.pair_trans_pb(
             x, w12, w3, self.norm_weight, self.norm_bias, tuple(COMPUTE_GRID_MAIN),
             fidelity=ttnn.MathFidelity.HiFi2, resid=add_to_input, pb=pb, pb_l1=pb_l1,
-            lofi=lever("pair_trans_pb_lofi"),
+            lofi=lever("pair_trans_pb_lofi"), **pb_kw,
         )
 
     def _weight_stationary(self, x, memory_config, add_to_input=False, out_dtype=None):
@@ -18283,10 +18456,12 @@ class PairformerLayer(Module):
             z = self.triangle_multiplication_end(z, mask, add_to_input=True)
             _layer_tap("tmul_in", z)
             z_out_b8 = False
+            _skip_z8_cast = False
             if self.triangle_attention_start is not None:
                 zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
                 z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
+                _skip_z8_cast = False
                 if z.dtype == ttnn.bfloat8_b and not (_triatt_ln.TR_B8 and _triatt_sdpa_tail.OUT_T_B8):
                     if zt and len(zt) > 1 and zt[1] == "zt_only" and zt[0].dtype == ttnn.bfloat16:
                         z16 = ttnn.allocate_tensor_on_device(
@@ -18296,7 +18471,13 @@ class PairformerLayer(Module):
                         z16 = ttnn.typecast(z, ttnn.bfloat16)
                     ttnn.deallocate(z)
                     z = self.triangle_attention_end(z16, attn_mask_end, add_to_input=True, zt=zt)
-                    z_out_b8 = True
+                    _skip_z8_cast = bool(
+                        getattr(_pair_trans_pb, "OUT_Z8", False)
+                        and getattr(_pair_trans_pb, "HM_Z8", False)
+                        and self.transform_s and self.s_on_host is None and not self.s_fp32
+                        and self.attention_pair_bias.compute_pair_bias
+                        and lever("pair_trans_pb") and not is_wormhole())
+                    z_out_b8 = not _skip_z8_cast
                 else:
                     z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
@@ -18308,18 +18489,24 @@ class PairformerLayer(Module):
                     and lever("pair_trans_pb")):
                 pb_w = self.attention_pair_bias._ptpb_folded()
                 if pb_w is not None:
-                    pb_l1 = (lever("apb_qkvf_bf16")
+                    pb_l1 = (lever("apb_qkvf_bf16") and not lever("single_track_fuse")
                              and _l1_fits(_padded_bytes((1, self.attention_pair_bias.n_heads,
                                                          int(z.shape[1]), int(z.shape[2])), 2),
                                           1.5, _DIT_L1_RESERVE))
                     ptpb_out = self.transition_z.pair_trans_pb(z, pb=pb_w, add_to_input=True, pb_l1=pb_l1)
                     if ptpb_out is not None:
+                        if ptpb_out[0] is not z:
+                            ttnn.deallocate(z)
                         z, z_pb = ptpb_out
-            if z_pb is not None and z_out_b8:
+            if z_pb is not None and z_out_b8 and z.dtype != ttnn.bfloat8_b:
                 z8 = ttnn.typecast(z, ttnn.bfloat8_b)
                 ttnn.deallocate(z)
                 z = z8
             if z_pb is None:
+                if _skip_z8_cast and z.dtype == ttnn.bfloat16:
+                    z8 = ttnn.typecast(z, ttnn.bfloat8_b)
+                    ttnn.deallocate(z)
+                    z = z8
                 z = self.transition_z(
                     z, memory_config=_residual_update_memory_config(z.shape, z.dtype)
                     if _RESIDUAL_L1 else None, add_to_input=True,
@@ -18361,6 +18548,56 @@ class PairformerLayer(Module):
             # block, so this block's part of it is the pair bias its attention would add.
             self.s_on_host.append(self.attention_pair_bias.compute_bias(_z_compute(z, wide)))
             return s, z
+        if (self.transform_s and not self.s_fp32 and not ops.taping() and not is_wormhole()
+                and lever("single_track_fuse") and trans_mask_s is None
+                and extra_attn_bias is None and attn_mask_start is None
+                and z_pb is not None and s.dtype == ttnn.bfloat16
+                and s.layout == ttnn.TILE_LAYOUT and tuple(int(d) for d in s.shape) == (1, 512, 384)
+                and getattr(self.attention_pair_bias, "_lp", None) is None and not getattr(self.attention_pair_bias, "kq_norm", False)
+                and not getattr(self.attention_pair_bias, "recentre", False)):
+            _st_w8 = env_flag("TT_BIO_ST_W8", True)
+            _st_h2 = env_flag("TT_BIO_ST_H2", True)
+            _st_lofi = bool(getattr(_single_track_fuse, "ST_LOFI", False) or env_flag("TT_BIO_ST_LOFI", False))
+            _apb_sw = self.attention_pair_bias._st_weights(_st_w8)
+            _tr_sw = self.transition_s._st_weights(_st_w8)
+            if _apb_sw is not None and _tr_sw is not None:
+                _ckey = ("st_ckc", _st_h2, _st_lofi)
+                _st_ckc = self.__dict__.get(_ckey)
+                if _st_ckc is None:
+                    _st_mf = (ttnn.MathFidelity.LoFi if _st_lofi
+                              else (ttnn.MathFidelity.HiFi2 if _st_h2 else ttnn.MathFidelity.HiFi4))
+                    _st_ckc = ttnn.init_device_compute_kernel_config(
+                        s.device().arch(),
+                        math_fidelity=_st_mf,
+                        math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)
+                    self.__dict__[_ckey] = _st_ckc
+                _wq, _bq, _wg, _wo = _apb_sw
+                _w12, _w3 = _tr_sw
+                _qg = _single_track_fuse.apb_single_qkvg_384(
+                    s, self.pre_norm_s_weight, self.pre_norm_s_bias, _wq, _bq, _wg, _st_ckc)
+                if _qg is not None:
+                    _qkv, _g = _qg
+                    _o_res = self.attention_pair_bias._qkvf(
+                        _qkv, z_pb, 512, True, None, apb_bf16=True)
+                    if _o_res is not None:
+                        ttnn.deallocate(z_pb)
+                        _o, _ = _o_res
+                        _s1 = _single_track_fuse.apb_single_gres_384(_o, _g, _wo, s, _st_ckc)
+                        ttnn.deallocate(_o)
+                        ttnn.deallocate(_g)
+                        if _s1 is not None:
+                            _layer_tap("s_apb", _s1)
+                            _s2 = _single_track_fuse.trans_single_swiglu_384(
+                                _s1, self.transition_s.norm_weight, self.transition_s.norm_bias,
+                                _w12, _w3, _s1, _st_ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                            if _s2 is not None:
+                                ttnn.deallocate(_s1)
+                                _layer_tap("s_transition", _s2)
+                                return _s2, z
+                            return _s1, z
+                        raise AssertionError("single_track_fuse: gres declined after qkvg")
+                    ttnn.deallocate(_qkv)
+                    ttnn.deallocate(_g)
         if self.transform_s:
             # An fp32 single track keeps its per-token part only through an fp32 norm: `ttnn.layer_norm` on
             # the bf16 copy loses it the same way the Transition's norm did (`fp32_layer_norm`).
@@ -19563,6 +19800,41 @@ class ConditionedTransitionBlock(Module):
         activation epilogue, where it is free, instead of at the multiply below. `residual`, when
         given, is added to the gated output here (`residual + s_out * b_a`, one op under dit_shoist)."""
         s_terms, s_out = cond if cond is not None else (None, None)
+        if (lever("dit_fc12g_adaln") and lever("dit_10x12") and lever("dit_fc12g_b2a_96")
+                and lever("dit_shard") and lever("dit_fc123g") and lever("silu_f32")
+                and lever("dit_gres") and not is_wormhole() and not self.atom_level and self.a_to_b_gate
+                and residual is a and isinstance(s_terms, _SigTerms)
+                and isinstance(s_terms[0], _SigColWin) and isinstance(s_terms[1], _ColWin)
+                and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9
+                and a.dtype == ttnn.bfloat16
+                and ((_mt := prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32) >= 20 and _mt % 2 == 0)
+                and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536):
+            (_sc_t, _sc_off, _, _sc_row), (_sh_t, _sh_off, _, _sh_row) = s_terms
+            _s_out_v = s_out() if callable(s_out) else s_out
+            b_to_a_w = self._w_b8("b2a", self.b_to_a_weight)
+            if (_sc_row is None and _sh_row is None
+                    and _sc_t.dtype == ttnn.bfloat16 and _sh_t.dtype == ttnn.bfloat16
+                    and isinstance(_s_out_v, _ColWin) and int(b_to_a_w.shape[-1]) == 768):
+                w3_12 = self._w123_12()
+                if w3_12 is not None:
+                    from tt_bio import dit_mcast
+                    fused_out = dit_mcast.fc12g_b2a_adaln_10x12(
+                        a, _sc_t, _sc_off, _sh_off,
+                        w3_12, b_to_a_w, tuple(_s_out_v), self.compute_kernel_config,
+                        sb_tensor=_sh_t,
+                        memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
+                        exact_partials=not lever("dit_fc12g_f32"),
+                        sig_gate=isinstance(_s_out_v, _SigColWin),
+                        sig_bf16=isinstance(_s_out_v, _SigBf16ColWin),
+                        mul_fpu=lever("dit_fc12g_fpu"),
+                        two_prod=False,
+                        adaln_sig_poly=lever("dit_fc12g_adaln_poly"),
+                    )
+                    if fused_out is not None:
+                        if free_after_adaln is not None:
+                            free_after_adaln()
+                        ttnn.deallocate(a)
+                        return fused_out
         a = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=s_terms)
         if free_after_adaln is not None:
             free_after_adaln()
@@ -19574,13 +19846,13 @@ class ConditionedTransitionBlock(Module):
                 and residual is not None and isinstance(s_out, _ColWin)
                 and COMPUTE_GRID_MAIN[0] >= 8 and COMPUTE_GRID_MAIN[1] >= 8
                 and a.dtype == ttnn.bfloat16 and residual.dtype == ttnn.bfloat16
-                and (prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512 or lever("dit_fc12g_b2a_120"))
+                and ((_mt := prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32) >= 16 and _mt % 16 == 0 or prod(int(d) for d in tuple(a.padded_shape)[:-1]) == 512)
                 and int(a.padded_shape[-1]) == 768 and int(self.swish_weight.shape[-1]) == 1536
                 and int(b_to_a_w.shape[-1]) == 768):
             from tt_bio import dit_mcast
             if not is_wormhole() and COMPUTE_GRID_MAIN[0] >= 11 and COMPUTE_GRID_MAIN[1] >= 9:
                 w3_12 = self._w123_12()
-                _fc_fn = dit_mcast.fc12g_b2a_10x12 if lever("dit_fc12g_b2a_120") else dit_mcast.fc12g_b2a_8x12
+                _fc_fn = dit_mcast.fc12g_b2a_10x12 if (lever("dit_fc12g_b2a_120") or lever("dit_10x12")) else dit_mcast.fc12g_b2a_8x12
                 fused_out = (_fc_fn(
                     a, w3_12, b_to_a_w, tuple(s_out), residual, self.compute_kernel_config,
                     memory_config=out_mc or ttnn.DRAM_MEMORY_CONFIG,
@@ -19886,19 +20158,27 @@ class DiffusionTransformerLayer(Module):
             return None
         from . import atom_dit_fuse as _adf, sdpa_generic as _sg
         dev = a.device()
+        _adf_wdt = ttnn.bfloat8_b if getattr(_adf, "W8", False) else ttnn.bfloat16
         if "w_qkvg" not in self._adf_w:
             pw, tw = apb.weights, self.transition.weights
             sw, gt = torch.chunk(tw["swish_gate.0.weight"], 2, dim=0)
             self._adf_w["w_qkvg"] = ttnn.from_torch(
                 torch.cat([pw["proj_q.weight"], pw["proj_k.weight"], pw["proj_v.weight"], pw["proj_g.weight"]],
                           dim=0).t().contiguous(),
-                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
             self._adf_w["qb_rep"] = ttnn.from_torch(
                 pw["proj_q.bias"].unsqueeze(0).expand(32, -1).contiguous(),
                 layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
             self._adf_w["w123"] = ttnn.from_torch(
                 torch.cat([sw, gt, tw["a_to_b.weight"]], dim=0).t().contiguous(),
-                layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
+            if _adf_wdt == ttnn.bfloat8_b:
+                self._adf_w["wo"] = ttnn.from_torch(
+                    pw["proj_o.weight"].t().contiguous(),
+                    layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
+                self._adf_w["wb2a"] = ttnn.from_torch(
+                    tw["b_to_a.weight"].t().contiguous(),
+                    layout=ttnn.TILE_LAYOUT, device=dev, dtype=_adf_wdt)
         if self.s_o is None or self._s_o_src is not s:
             if self.s_o is not None:
                 ttnn.deallocate(self.s_o)
@@ -19919,9 +20199,13 @@ class DiffusionTransformerLayer(Module):
                   and _l1_fits(_padded_bytes((B, F, 3 * D), 2) + 2 * _padded_bytes((B, K * W, D), 2),
                                1.5, _PAIR_L1_CONSUMER_RESERVE)
                   else ttnn.DRAM_MEMORY_CONFIG)
+        _adf_ckc = (ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=True)
+            if getattr(_adf, "LIN_LOFI", False) else self.compute_kernel_config)
         qkv, g_out = _adf.adaln_qkvg(
             a, sc1_sig, sh1, self._adf_w["w_qkvg"], self._adf_w["qb_rep"],
-            B, K, D, L, kvw_mc, self.compute_kernel_config)
+            B, K, D, L, kvw_mc, _adf_ckc)
         o = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, K * W, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, kvw_mc)
         g = dev.compute_with_storage_grid_size()
         b4 = ttnn.reshape(bias_kvw, (B, H * K, W, Wk)) if B > 1 else bias_kvw
@@ -19930,8 +20214,9 @@ class DiffusionTransformerLayer(Module):
         ttnn.deallocate(qkv)
         out = _adf.post_sdpa_trans(
             o, g_out, a, self.s_o, sc2_sig, sh2, tso_sig,
-            apb.o_weight, self._adf_w["w123"], self.transition.b_to_a_weight,
-            B, K, D, ttnn.DRAM_MEMORY_CONFIG, self.compute_kernel_config)
+            self._adf_w.get("wo", apb.o_weight), self._adf_w["w123"],
+            self._adf_w.get("wb2a", self.transition.b_to_a_weight),
+            B, K, D, ttnn.DRAM_MEMORY_CONFIG, _adf_ckc)
         ttnn.deallocate(o)
         ttnn.deallocate(g_out)
         return out
@@ -19973,16 +20258,24 @@ class DiffusionTransformerLayer(Module):
         l1_res = (not self.atom_level and not self.no_residual and lever("dit_act_l1_tok")
                   and not ops.taping() and a.dtype == ttnn.bfloat16
                   and _ln_split.can_adaln(a) and _l1_fits(_padded_bytes(a.shape, 2), 8.0, _DIT_L1_RESERVE))
-        b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
         if not self.atom_level:
             # z is the bias the sampler staged once per rollout (`_stage_token_bias`): scaled, permuted and padded
             # past the sequence, which is what `bias_precomputed` reads (finish_bias is the identity here), so q, k
             # and v reach that width with one pad of the fused qkv instead of three.
             gres_arg = None if self.no_residual else ((a, s_o, ttnn.L1_MEMORY_CONFIG) if l1_res else (a, s_o))
-            b = self.attn_pair_bias(b_in, z, bias_precomputed=True, gres=gres_arg)
+            if lever("dit_qkvg_adaln") and lever("dit_10x12") and not is_wormhole() and isinstance(t_attn, _SigTerms):
+                b = self.attn_pair_bias(
+                    a, z, bias_precomputed=True, gres=gres_arg, adaln_in=t_attn,
+                    adaln_fallback=lambda: self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn),
+                )
+            else:
+                b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
+                b = self.attn_pair_bias(b_in, z, bias_precomputed=True, gres=gres_arg)
+                ttnn.deallocate(b_in)
         else:
+            b_in = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
             b = self.attn_pair_bias(b_in, z, keys_indexing)
-        ttnn.deallocate(b_in)
+            ttnn.deallocate(b_in)
         def gate(a):
             s_o_val = s_o() if callable(s_o) else s_o
             so = s_o_val
@@ -22667,6 +22960,10 @@ class TorchWrapper(nn.Module):
 
 
 class PairformerModule(TorchWrapper):
+    PF_TRACE = False
+    PF_TRACE_NOCLONE = False
+    PF_TRACE_NOCLONE_Z = False
+
     def __init__(
         self,
         n_blocks: int,
@@ -22787,13 +23084,17 @@ class PairformerModule(TorchWrapper):
                 self._cache_set("attn_mask_end_tt", None)
             self._first_forward_pass = False
 
-        s_out, z_out = self.module(
-            self._from_torch(s) if s is not None else None,
-            z_device if z_device is not None else self._from_torch(z),
-            self._cache_get("mask_tt"),
-            self._cache_get("attn_mask_start_tt"),
-            self._cache_get("attn_mask_end_tt"),
-        )
+        s_in = self._from_torch(s) if s is not None else None
+        z_in = z_device if z_device is not None else self._from_torch(z)
+        pm_tt = self._cache_get("mask_tt")
+        ams_tt = self._cache_get("attn_mask_start_tt")
+        ame_tt = self._cache_get("attn_mask_end_tt")
+        pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_CONF_PF_TRACE", "0") == "1")
+                    and trace_region_size() > 0 and not is_wormhole())
+        if pf_trace:
+            s_out, z_out = self._call_traced(s_in, z_in, pm_tt, ams_tt, ame_tt, allow_noclone=keep_z_device)
+        else:
+            s_out, z_out = self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
 
         s_result = self._to_torch(s_out)[:, :seq_len, :] if s_out is not None else None
         if keep_z_device:
@@ -22803,6 +23104,122 @@ class PairformerModule(TorchWrapper):
             return s_result, z_out
         z_result = self._to_torch(z_out)[:, :seq_len, :seq_len, :]
         return s_result, z_result
+
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("s", "z", "pm", "ams", "ame"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+                out = tr.get("out")
+                if out is not None:
+                    for t in out:
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _call_traced(self, s_in, z_in, pm_tt, ams_tt, ame_tt, allow_noclone=False):
+        dev = z_in.device()
+        gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
+        key = (
+            gen,
+            tuple(s_in.shape) if s_in is not None else None,
+            s_in.dtype if s_in is not None else None,
+            tuple(z_in.shape),
+            z_in.dtype,
+            pm_tt is not None,
+            ams_tt is not None,
+            ame_tt is not None,
+            pc_gen,
+        )
+        traces = self.__dict__.setdefault("_pf_traces", {})
+        failed = self.__dict__.setdefault("_pf_trace_failed", set())
+        if key in failed:
+            return self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
+        tr = traces.get(key)
+        if tr is not None:
+            if s_in is not None:
+                ttnn.copy(s_in, tr["s"])
+            ttnn.copy(z_in, tr["z"])
+            if pm_tt is not None:
+                ttnn.copy(pm_tt, tr["pm"])
+            if ams_tt is not None:
+                ttnn.copy(ams_tt, tr["ams"])
+            if ame_tt is not None:
+                ttnn.copy(ame_tt, tr["ame"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            if s_in is not None:
+                ttnn.deallocate(s_in)
+            ttnn.deallocate(z_in)
+            s_out, z_out = tr["out"]
+            # ConfidenceHeadsDevice(ZSYM_INPLACE=True) mutates z_out in place; skip z clone only when opted in and safe.
+            s_ret = (s_out if (self.PF_TRACE_NOCLONE and allow_noclone) else ttnn.clone(s_out)) if s_out is not None else None
+            noclone_z = bool(self.PF_TRACE_NOCLONE_Z and allow_noclone and not ConfidenceHeadsDevice.ZSYM_INPLACE)
+            z_ret = z_out if noclone_z else ttnn.clone(z_out)
+            return s_ret, z_ret
+        warm = self.__dict__.setdefault("_pf_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
+        if traces:
+            self._release_pf_traces(dev)
+        try:
+            scratch = self.__dict__.get("_pf_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._pf_trace_scratch = TraceScratch(dev)
+            s_buf = ttnn.clone(s_in) if s_in is not None else None
+            z_buf = ttnn.clone(z_in)
+            pm_buf = ttnn.clone(pm_tt) if pm_tt is not None else None
+            ams_buf = ttnn.clone(ams_tt) if ams_tt is not None else None
+            ame_buf = ttnn.clone(ame_tt) if ame_tt is not None else None
+            def _probe():
+                return self.module(ttnn.clone(s_buf) if s_buf is not None else None,
+                                   ttnn.clone(z_buf), pm_buf, ams_buf, ame_buf)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.module(ttnn.clone(s_buf) if s_buf is not None else None,
+                                          ttnn.clone(z_buf), pm_buf, ams_buf, ame_buf)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for conf_pf_trace")
+            traces[key] = dict(tid=tids[0], s=s_buf, z=z_buf, pm=pm_buf, ams=ams_buf, ame=ame_buf, out=held["out"])
+            print(f"[conf_pf_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            if s_in is not None:
+                ttnn.deallocate(s_in)
+            ttnn.deallocate(z_in)
+            return out_p
+        except Exception as exc:
+            for _b in (locals().get("s_buf"), locals().get("z_buf"), locals().get("pm_buf"),
+                       locals().get("ams_buf"), locals().get("ame_buf")):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            print(f"[conf_pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return self.module(s_in, z_in, pm_tt, ams_tt, ame_tt)
 
 
 class Fp32PairformerModule(TorchWrapper):
@@ -24942,6 +25359,8 @@ class InputAtomEncoderDevice:
     bf16 device math against fp32 torch: not bit-exact, in no mode set until graded.
     """
 
+    BATCH_IE = 0  # 0 = per-fold B=1 (default); >1 = batch that many folds together in forward_many
+
     def __init__(self, embedder, compute_kernel_config):
         self.embedder = embedder
         self.compute_kernel_config = compute_kernel_config
@@ -24994,6 +25413,134 @@ class InputAtomEncoderDevice:
         out = torch.Tensor(download(a_tok)).to(torch.float32)
         ttnn.deallocate(a_tok)
         return out.transpose(1, 2).contiguous()
+
+    def encode_many(self, feats_list, fold_caches=None):
+        """Run ``len(feats_list)`` folds through the atom encoder in one batched device call.
+
+        Returns a list of ``[1, N_tokens, token_s]`` fp32 tensors in the same order as ``feats_list``,
+        and populates each fold's ``atom_feat_p`` / ``atom_key_map`` entries in ``fold_caches``.
+        """
+        B = len(feats_list)
+        if B == 0:
+            return []
+        if fold_caches is None:
+            fold_caches = [None] * B
+        if B == 1:
+            return [self(feats_list[0], fold_cache=fold_caches[0])]
+
+        atom_encoder = self.embedder.atom_encoder
+        dev = get_device()
+        cs = []
+        feat_ps = []
+        q_idxs = []
+        k_idxs = []
+        cqs = []
+        cks = []
+        keys_ref = None
+        K = W = H = N = D = n_tokens = None
+        for b, (feats, fc) in enumerate(zip(feats_list, fold_caches)):
+            _, c = atom_encoder.single(feats, cache=fc)
+            to_keys, Kb, Wb, Hb, d, d_norm, v = atom_encoder.windows(feats, cache=fc)
+            im = to_keys.keywords["indexing_matrix"]
+            nt = feats["atom_to_token"].shape[-1]
+            if b == 0:
+                K, W, H, n_tokens = Kb, Wb, Hb, nt
+                N, D = c.shape[1], c.shape[2]
+                keys_ref = im
+            elif (Kb, Wb, Hb, nt, c.shape[1], c.shape[2]) != (K, W, H, n_tokens, N, D) or not torch.equal(im, keys_ref):
+                return [self(f, fold_cache=c_f) for f, c_f in zip(feats_list, fold_caches)]
+            rows = K * W
+            if fc is not None and "atom_feat_p" in fc:
+                feat_p = fc["atom_feat_p"]
+            else:
+                feat = torch.cat([d * v, d_norm * v, v], dim=-1).reshape(rows, H, 5)
+                feat_p = feat.permute(2, 0, 1).contiguous()
+                if fc is not None:
+                    fc["atom_feat_p"] = feat_p
+            if fc is not None and "atom_key_map" in fc:
+                q_idx, k_idx = fc["atom_key_map"]
+            else:
+                atom = torch.arange(N, dtype=torch.float32).view(1, N, 1)
+                key_atom = to_keys(atom).view(K, 1, H).expand(K, W, H)
+                key_real = to_keys(torch.ones_like(atom)).view(K, 1, H).expand(K, W, H) > 0
+                q_idx = torch.arange(rows).view(rows, 1).expand(rows, H)
+                k_idx = torch.where(key_real, key_atom.long(), N).reshape(rows, H)
+                if fc is not None:
+                    fc["atom_key_map"] = (q_idx, k_idx)
+            cs.append(c.float())
+            feat_ps.append(feat_p)
+            q_idxs.append(q_idx)
+            k_idxs.append(k_idx)
+            cqs.append(atom_encoder.c_to_p_trans_q(c[0]))
+            cks.append(atom_encoder.c_to_p_trans_k(c[0]))
+
+        # Batched AtomPairDevice forward (encoder stack only, no z_to_p)
+        feat_all = torch.cat(feat_ps, dim=1).contiguous()  # [5, B*rows, H]
+        feat_tt = upload(feat_all, ttnn.bfloat16, dev)
+        feat_tt = ttnn.permute(feat_tt, (1, 2, 0))
+        p = self.pair._linear(feat_tt, self.pair.w0)
+        ttnn.deallocate(feat_tt)
+
+        # Offset per-fold indices into one shared table [B*N + 1, 32] (last row = zero padding)
+        zero_row = B * N
+        q_off = torch.cat([q + b * N for b, q in enumerate(q_idxs)], dim=0)
+        k_off = torch.cat([torch.where(k < N, k + b * N, zero_row) for b, k in enumerate(k_idxs)], dim=0)
+        for index, chunks in ((q_off, cqs), (k_off, cks)):
+            tbl_pt = torch.cat(chunks, dim=0)
+            table = self.pair._host_table(tbl_pt)
+            term = self.pair._gather(index, table)
+            ttnn.deallocate(table)
+            p = ttnn.add_(p, term)
+            ttnn.deallocate(term)
+
+        h = ttnn.relu(p)
+        for i, weight in enumerate(self.pair.mlp):
+            nxt = self.pair._linear(h, weight, activation="relu" if i < 2 else None)
+            ttnn.deallocate(h)
+            h = nxt
+        p = ttnn.add_(p, h)
+        ttnn.deallocate(h)
+
+        p_norm = ttnn.layer_norm(p, epsilon=self.pair.eps, compute_kernel_config=self.pair.compute_kernel_config)
+        ttnn.deallocate(p)
+        bias = self.pair._linear(p_norm, self.pair.bias_weight, bias=self.pair.bias_bias)
+        ttnn.deallocate(p_norm)
+        heads = bias.shape[-1]
+        bias = ttnn.permute(ttnn.reshape(bias, (B * K, W, H, heads)), (0, 3, 1, 2))
+
+        NW = N // ATOM_WINDOW
+        atom_masks = torch.cat([f["atom_pad_mask"].float() for f in feats_list], dim=0)  # [B, N]
+        gather, mask = stage_atom_windows(keys_ref, atom_masks, 0, NW, B * NW, self.compute_kernel_config)
+        bias = stage_atom_bias(bias, mask, B * NW, B=B)
+        ttnn.deallocate(mask)
+
+        c_all = torch.cat(cs, dim=0).contiguous()  # [B, N, D]
+        c_tt = ttnn.reshape(upload(c_all, dtype=ttnn.bfloat16, device=dev), (B, NW, ATOM_WINDOW, D))
+        q_tt = ttnn.clone(c_tt)
+        q = self.transformer(q_tt, c_tt, bias, gather, large_seq_len=n_tokens > SEQ_LEN_MORE_CHUNKING)
+        for layer in self.transformer.layers:
+            layer.drop()
+            layer.transition.drop()
+            layer.adaln.drop()
+            layer.transition.adaln.drop()
+        ttnn.deallocate(bias)
+        ttnn.deallocate(c_tt)
+        q = ttnn.reshape(q, (B, N, D))
+        a = ttnn.linear(q, self.to_token, activation="relu", compute_kernel_config=self.compute_kernel_config,
+                        core_grid=CORE_GRID_MAIN)
+        ttnn.deallocate(q)
+        a2ts = []
+        for f in feats_list:
+            m = f["atom_to_token"].float()
+            a2ts.append(m / (m.sum(dim=1, keepdim=True) + 1e-6))
+        a2t = upload(torch.cat(a2ts, dim=0).contiguous(), dtype=ttnn.bfloat16, device=dev)
+        a_tok = ttnn.matmul(a, a2t, transpose_a=True, compute_kernel_config=self.compute_kernel_config)
+        ttnn.deallocate(a)
+        ttnn.deallocate(a2t)
+        out = torch.Tensor(download(a_tok)).to(torch.float32)
+        ttnn.deallocate(a_tok)
+        out = out.transpose(1, 2).contiguous()  # [B, n_tokens, D]
+        return [out[b:b + 1].contiguous() for b in range(B)]
 
 
 class _ZInitModules:
@@ -25364,7 +25911,11 @@ class ConfidenceHeadsDevice:
     CH_PAE, CH_TM, CH_PDE, CH_CONTACT = 0, 1, 2, 3
     CH = 32                                   # one tile: the narrowest a device result can be
     CH_KEEP = 4                               # PAE, TM, PDE, and optional distogram prob_contact
+    PACK_D2H = False                          # pack first CH_KEEP cols via pack_cols (8x smaller D2H, bit-exact)
     LOFI = False                              # opt-in LoFi matmuls (post-sampling; 0.000 A atom drift)
+    W8 = False                                # opt-in bfloat8_b head/distogram weights (post-sampling)
+    SM_INPLACE = False                        # opt-in ttnn.softmax_in_place on [1,P,P,64] logits
+    ZSYM_INPLACE = False                      # opt-in PAE-first + add_(z_tt, zt) to reuse 67 MB z_tt
 
     @staticmethod
     def supports(heads) -> bool:
@@ -25418,8 +25969,30 @@ class ConfidenceHeadsDevice:
             return ckc
         return self.compute_kernel_config
 
+    def _w(self, weight):
+        if not self.W8 or weight.dtype == ttnn.bfloat8_b:
+            return weight
+        cache = getattr(self, "_w8_cache", None)
+        if cache is None:
+            cache = {}
+            self._w8_cache = cache
+        key = id(weight)
+        hit = cache.get(key)
+        if hit is not None and hit[0] is weight:
+            return hit[1]
+        w8 = ttnn.typecast(weight, ttnn.bfloat8_b, memory_config=weight.memory_config())
+        cache[key] = (weight, w8)
+        return w8
+
+    def _softmax(self, logits):
+        if self.SM_INPLACE:
+            return ttnn.softmax_in_place(logits)
+        probs = ttnn.softmax(logits, dim=-1)
+        ttnn.deallocate(logits)
+        return probs
+
     def _linear(self, x, weight):
-        return ops.linear(x, weight, compute_kernel_config=self._ckc(),
+        return ops.linear(x, self._w(weight), compute_kernel_config=self._ckc(),
                           core_grid=CORE_GRID_MAIN)
 
     def _reduce(self, z, weight, contract):
@@ -25428,8 +26001,7 @@ class ConfidenceHeadsDevice:
         # ops.linear falls through to stock ttnn.linear whose static CBs reach ~1.44 MB/core at
         # P=544..704 and clash with an L1 output buffer.
         logits = self._linear(z, weight)
-        probs = ttnn.softmax(logits, dim=-1)
-        ttnn.deallocate(logits)
+        probs = self._softmax(logits)
         out = self._linear(probs, contract)
         ttnn.deallocate(probs)
         return out
@@ -25462,11 +26034,10 @@ class ConfidenceHeadsDevice:
         zt = ttnn.permute(z_tt, (0, 2, 1, 3))
         zsym = ttnn.add(z_tt, zt)
         ttnn.deallocate(zt)
-        logits = ops.linear(zsym, w, bias=b, compute_kernel_config=self._ckc(),
+        logits = ops.linear(zsym, self._w(w), bias=b, compute_kernel_config=self._ckc(),
                             core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(zsym)
-        probs = ttnn.softmax(logits, dim=-1)
-        ttnn.deallocate(logits)
+        probs = self._softmax(logits)
         out = self._linear(probs, c_tt)
         ttnn.deallocate(probs)
         return out
@@ -25483,10 +26054,11 @@ class ConfidenceHeadsDevice:
         take over the full pae logits on the host.
         """
         self.wall.start()
-        zt = ttnn.permute(z_tt, (0, 2, 1, 3))
-        zsym = ttnn.add(z_tt, zt)
-        ttnn.deallocate(zt)
-        self.wall.mark("z transpose")
+        if not self.ZSYM_INPLACE:
+            zt = ttnn.permute(z_tt, (0, 2, 1, 3))
+            zsym = ttnn.add(z_tt, zt)
+            ttnn.deallocate(zt)
+            self.wall.mark("z transpose")
 
         pae_centres, tm_value, pde_centres = bins
         bins_key = (
@@ -25510,13 +26082,24 @@ class ConfidenceHeadsDevice:
 
         # intra and inter are summed under complementary masks. On a single chain the inter mask
         # is identically zero, so skip the dead inter arm and the select gather entirely.
-        arms = []
-        for i in ((0,) if single_chain else (0, 1)):
-            arm = self._reduce(z_tt, self.pae[i], a_pae)
-            arm = ttnn.add_(arm, self._reduce(zsym, self.pde[i], a_pde))
-            arms.append(arm)
-        ttnn.deallocate(zsym)
-        ttnn.deallocate(z_tt)
+        idxs = (0,) if single_chain else (0, 1)
+        if self.ZSYM_INPLACE:
+            pae_arms = [self._reduce(z_tt, self.pae[i], a_pae) for i in idxs]
+            zt = ttnn.permute(z_tt, (0, 2, 1, 3))
+            zsym = ttnn.add_(z_tt, zt)
+            ttnn.deallocate(zt)
+            self.wall.mark("z transpose")
+            arms = [ttnn.add_(pae_arms[k], self._reduce(zsym, self.pde[i], a_pde))
+                    for k, i in enumerate(idxs)]
+            ttnn.deallocate(zsym)
+        else:
+            arms = []
+            for i in idxs:
+                arm = self._reduce(z_tt, self.pae[i], a_pae)
+                arm = ttnn.add_(arm, self._reduce(zsym, self.pde[i], a_pde))
+                arms.append(arm)
+            ttnn.deallocate(zsym)
+            ttnn.deallocate(z_tt)
         self.wall.mark("heads")
 
         if single_chain:
@@ -25537,9 +26120,20 @@ class ConfidenceHeadsDevice:
         # slice never returns at some lengths: every Boltz-2 fold of exactly 584 or 644 residues
         # hung there until JapanFold's 25 min cap, on every chip it was retried on, while 583,
         # 585, 642 and 645 folded (2026-10-19). 15 ms is not worth a length that cannot fold.
-        t = torch.Tensor(ttnn.to_torch(out))
-        t = t[:, :seq_len, :seq_len, :self.CH_KEEP].to(torch.float32)
-        ttnn.deallocate(out)
+        rm = None
+        if self.PACK_D2H and not is_wormhole():
+            from . import pack_cols as _pc
+            rm = _pc.pack(out, self.CH_KEEP)
+        if rm is not None:
+            ttnn.deallocate(out)
+            t_rm = torch.Tensor(ttnn.to_torch(rm))
+            ttnn.deallocate(rm)
+            t = t_rm[:seq_len, :seq_len * self.CH_KEEP].reshape(
+                1, seq_len, seq_len, self.CH_KEEP).to(torch.float32)
+        else:
+            t = torch.Tensor(ttnn.to_torch(out))
+            t = t[:, :seq_len, :seq_len, :self.CH_KEEP].to(torch.float32)
+            ttnn.deallocate(out)
         self.wall.mark("download")
         res = {"pae": t[..., self.CH_PAE].contiguous(),
                "pde": t[..., self.CH_PDE].contiguous(),
@@ -25745,6 +26339,12 @@ class TokenDistanceRecycle:
 
 class TrunkModule(TorchWrapper):
     PF_TRACE = False
+    Z_ADD_INPLACE = False
+    PF_TRACE_FAST = False
+    PF_TRACE_NOCLONE = False
+    MSA_TRACE = False
+    MSA_TRACE_FAST = False
+    RES_A_TUNING = None
     """Device-resident Boltz2 trunk (recycling) loop.
 
     Replaces the host-side recycling loop in ``Boltz2.forward`` for the simplest
@@ -25996,12 +26596,14 @@ class TrunkModule(TorchWrapper):
         ttnn.deallocate(z_rec)
         return z_out
 
-    def _iteration(self, s, z, st):
+    def _iteration(self, s, z, st, cyc=0, allow_noclone=False):
         """Run one recycling iteration fully on device; returns (s, z)."""
         # s = s_init + s_recycle(s_norm(s)); z = z_init + z_recycle(z_norm(z))
         s_rec, z_rec = self.recycle(s, z, st["s_init_tt"], st["z_init_tt"])
-        ttnn.deallocate(s)
-        if z is not None:
+        borrowed = self.__dict__.pop("_pf_borrowed", None)
+        if borrowed is None or s is not borrowed[0]:
+            ttnn.deallocate(s)
+        if z is not None and (borrowed is None or z is not borrowed[1]):
             ttnn.deallocate(z)
 
         # token distances (BoltzGen only, before templates, mirrors host):
@@ -26020,35 +26622,221 @@ class TrunkModule(TorchWrapper):
         # z = z + msa(z). The inner MSA mutates its z argument in place, so clone
         # z_rec first to preserve it for the residual add (matches the wrapper,
         # which passes a fresh upload each call).
-        z_for_msa = ttnn.clone(z_rec)
-        z_msa = self.msa(
-            z_for_msa,
-            (st["msa_idx_tt"], st["msa_scalars_rm"], st["padded_msa"], st["padded_seq"]),
-            st["emb_tt"],
-            st["msa_mask_tt"],
-            st["msa_attn_tt"],
-            st["msa_rowmask_tt"],
-            st["n_msa_arg"],
-        )
-        z = ttnn.add(z_rec, z_msa)
-        ttnn.deallocate(z_rec)
-        ttnn.deallocate(z_msa)
+        msa_trace = (bool(self.MSA_TRACE or os.environ.get("TT_BIO_MSA_TRACE", "0") == "1")
+                     and trace_region_size() > 0 and not is_wormhole())
+        if msa_trace:
+            z = self._msa_traced(z_rec, st, same_masks=(cyc > 0))
+        else:
+            z_for_msa = ttnn.clone(z_rec)
+            z_msa = self.msa(
+                z_for_msa,
+                (st["msa_idx_tt"], st["msa_scalars_rm"], st["padded_msa"], st["padded_seq"]),
+                st["emb_tt"],
+                st["msa_mask_tt"],
+                st["msa_attn_tt"],
+                st["msa_rowmask_tt"],
+                st["n_msa_arg"],
+            )
+            if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+                ttnn.add_(z_rec, z_msa)
+                z = z_rec
+                ttnn.deallocate(z_msa)
+            else:
+                z = ttnn.add(z_rec, z_msa)
+                ttnn.deallocate(z_rec)
+                ttnn.deallocate(z_msa)
 
         # s, z = pairformer(s, z) -- inner mutates s_rec / z in place and returns them.
         pf_trace = (bool(self.PF_TRACE or os.environ.get("TT_BIO_PF_TRACE", "0") == "1")
-                    and trace_region_size() > 0)
+                    and trace_region_size() > 0 and not is_wormhole())
         if pf_trace:
-            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"])
+            s, z = self._pairformer_traced(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"],
+                                           same_masks=(cyc > 0), allow_noclone=allow_noclone)
         else:
             s, z = self.pairformer(s_rec, z, st["pf_mask_tt"], st["pf_attn_tt"], st["pf_attn_tt"])
         return s, z
 
-    def _pairformer_traced(self, s, z, pair_mask, attn_mask):
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("s", "z", "pm", "am"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+                out = tr.get("out")
+                if out is not None:
+                    for t in out:
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+        self.__dict__.pop("_pf_borrowed", None)
+
+    def _release_msa_traces(self, dev=None):
+        traces = self.__dict__.get("_msa_traces")
+        if traces:
+            for tr in traces.values():
+                if dev is not None and tr.get("tid") is not None:
+                    try:
+                        ttnn.release_trace(dev, tr["tid"])
+                    except Exception:
+                        pass
+                for k in ("z", "idx", "sc", "emb", "pm", "am", "rm", "out"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_msa_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+
+    def _msa_traced(self, z_rec, st, same_masks=False):
+        dev = z_rec.device()
+        gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_msa_trace_gen") != (gen, pc_gen):
+            self._release_msa_traces(dev if self.__dict__.get("_msa_trace_gen", (None,))[0] == gen else None)
+            self._msa_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_msa_trace_warm", None)
+        idx = st["msa_idx_tt"]
+        sc = st["msa_scalars_rm"]
+        emb = st["emb_tt"]
+        pm = st["msa_mask_tt"]
+        am = st["msa_attn_tt"]
+        rm = st["msa_rowmask_tt"]
+        padded_msa = st["padded_msa"]
+        padded_seq = st["padded_seq"]
+        n_msa_arg = st["n_msa_arg"]
+        def _fallback():
+            z_for_msa = ttnn.clone(z_rec)
+            z_msa = self.msa(z_for_msa, (idx, sc, padded_msa, padded_seq), emb, pm, am, rm, n_msa_arg)
+            if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+                ttnn.add_(z_rec, z_msa)
+                ttnn.deallocate(z_msa)
+                return z_rec
+            z_out = ttnn.add(z_rec, z_msa)
+            ttnn.deallocate(z_rec)
+            ttnn.deallocate(z_msa)
+            return z_out
+        key = (
+            gen, tuple(z_rec.shape), z_rec.dtype,
+            tuple(idx.shape), idx.dtype, tuple(sc.shape), sc.dtype, tuple(emb.shape), emb.dtype,
+            padded_msa, padded_seq, n_msa_arg,
+            pm is not None, am is not None, rm is not None, pc_gen,
+        )
+        traces = self.__dict__.setdefault("_msa_traces", {})
+        failed = self.__dict__.setdefault("_msa_trace_failed", set())
+        if key in failed:
+            return _fallback()
+        tr = traces.get(key)
+        if tr is not None:
+            ttnn.copy(z_rec, tr["z"])
+            if not (self.MSA_TRACE_FAST and same_masks):
+                ttnn.copy(idx, tr["idx"])
+                ttnn.copy(sc, tr["sc"])
+                ttnn.copy(emb, tr["emb"])
+                if pm is not None:
+                    ttnn.copy(pm, tr["pm"])
+                if am is not None:
+                    ttnn.copy(am, tr["am"])
+                if rm is not None:
+                    ttnn.copy(rm, tr["rm"])
+            ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+            z_msa = tr["out"]
+            if self.Z_ADD_INPLACE and z_rec.dtype == z_msa.dtype:
+                ttnn.add_(z_rec, z_msa)
+                return z_rec
+            z_out = ttnn.add(z_rec, z_msa)
+            ttnn.deallocate(z_rec)
+            return z_out
+        warm = self.__dict__.setdefault("_msa_trace_warm", {})
+        warm[key] = warm.get(key, 0) + 1
+        if warm[key] < 2:
+            return _fallback()
+        if traces:
+            self._release_msa_traces(dev)
+        try:
+            scratch = self.__dict__.get("_msa_trace_scratch")
+            if scratch is None or scratch.dev is not dev:
+                scratch = self._msa_trace_scratch = TraceScratch(dev)
+            z_buf = ttnn.clone(z_rec)
+            idx_buf = ttnn.clone(idx)
+            sc_buf = ttnn.clone(sc)
+            emb_buf = ttnn.clone(emb)
+            pm_buf = ttnn.clone(pm) if pm is not None else None
+            am_buf = ttnn.clone(am) if am is not None else None
+            rm_buf = ttnn.clone(rm) if rm is not None else None
+            # Verify copy works on ROW_MAJOR uint32/bf16 static inputs before taking a trace slot.
+            ttnn.copy(idx, idx_buf)
+            ttnn.copy(sc, sc_buf)
+            ttnn.copy(emb, emb_buf)
+            if pm_buf is not None:
+                ttnn.copy(pm, pm_buf)
+            if am_buf is not None:
+                ttnn.copy(am, am_buf)
+            if rm_buf is not None:
+                ttnn.copy(rm, rm_buf)
+            def _probe():
+                return self.msa(ttnn.clone(z_buf), (idx_buf, sc_buf, padded_msa, padded_seq),
+                                emb_buf, pm_buf, am_buf, rm_buf, n_msa_arg)
+            ttnn.synchronize_device(dev)
+            out_p, rise = dram_rise(dev, _probe)
+            need = rise + rise // 4 + scratch.CHUNK
+            held = {}
+            def _cap():
+                held["out"] = self.msa(ttnn.clone(z_buf), (idx_buf, sc_buf, padded_msa, padded_seq),
+                                       emb_buf, pm_buf, am_buf, rm_buf, n_msa_arg)
+            tids = scratch.capture(need, max(need, 6 * need // 4), [_cap], settle=lambda: None)
+            if tids is None:
+                raise RuntimeError(f"no DRAM hole of {need >> 20} MiB for msa_trace")
+            traces[key] = dict(tid=tids[0], z=z_buf, idx=idx_buf, sc=sc_buf, emb=emb_buf,
+                               pm=pm_buf, am=am_buf, rm=rm_buf, out=held["out"])
+            print(f"[msa_trace] captured rise={rise>>20}MiB need={need>>20}MiB", flush=True)
+            if self.Z_ADD_INPLACE and z_rec.dtype == out_p.dtype:
+                ttnn.add_(z_rec, out_p)
+                ttnn.deallocate(out_p)
+                return z_rec
+            z_out = ttnn.add(z_rec, out_p)
+            ttnn.deallocate(z_rec)
+            ttnn.deallocate(out_p)
+            return z_out
+        except Exception as exc:
+            for _b in (locals().get("z_buf"), locals().get("idx_buf"), locals().get("sc_buf"),
+                       locals().get("emb_buf"), locals().get("pm_buf"), locals().get("am_buf"),
+                       locals().get("rm_buf")):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
+            print(f"[msa_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
+            failed.add(key)
+            return _fallback()
+
+    def _pairformer_traced(self, s, z, pair_mask, attn_mask, same_masks=False, allow_noclone=False):
         dev = s.device()
         gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
         key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
-               pair_mask is not None, attn_mask is not None,
-               _PROGRAM_CACHE_GEN[0])
+               pair_mask is not None, attn_mask is not None, pc_gen)
         traces = self.__dict__.setdefault("_pf_traces", {})
         failed = self.__dict__.setdefault("_pf_trace_failed", set())
         if key in failed:
@@ -26057,19 +26845,25 @@ class TrunkModule(TorchWrapper):
         if tr is not None:
             ttnn.copy(s, tr["s"])
             ttnn.copy(z, tr["z"])
-            if pair_mask is not None:
-                ttnn.copy(pair_mask, tr["pm"])
-            if attn_mask is not None:
-                ttnn.copy(attn_mask, tr["am"])
+            if not (self.PF_TRACE_FAST and same_masks):
+                if pair_mask is not None:
+                    ttnn.copy(pair_mask, tr["pm"])
+                if attn_mask is not None:
+                    ttnn.copy(attn_mask, tr["am"])
             ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
             ttnn.deallocate(s)
             ttnn.deallocate(z)
             s_out, z_out = tr["out"]
+            if self.PF_TRACE_NOCLONE and allow_noclone:
+                self._pf_borrowed = (s_out, z_out)
+                return s_out, z_out
             return ttnn.clone(s_out), ttnn.clone(z_out)
         warm = self.__dict__.setdefault("_pf_trace_warm", {})
         warm[key] = warm.get(key, 0) + 1
         if warm[key] < 2:
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
+        if traces:
+            self._release_pf_traces(dev)
         try:
             scratch = self.__dict__.get("_pf_trace_scratch")
             if scratch is None or scratch.dev is not dev:
@@ -26127,17 +26921,21 @@ class TrunkModule(TorchWrapper):
         # fallback loop in Boltz2.forward — the resident loop runs entirely on
         # device, so without this the bar sits at "Trunk 0/N" then jumps to the
         # final iteration when the loop returns.
+        self.__dict__.pop("_pf_borrowed", None)
         for _cyc in range(recycling_steps + 1):
             if progress_fn:
                 progress_fn("trunk", step=_cyc, total=recycling_steps + 1)
-            s, z = self._iteration(s, z, st)
+            _allow_nc = (_cyc < recycling_steps) or (not keep_device_z)
+            s, z = self._iteration(s, z, st, cyc=_cyc, allow_noclone=_allow_nc)
 
+        borrowed = self.__dict__.pop("_pf_borrowed", None)
         s_out = self._to_torch(s)[:, :seq_len, :]
         z_out = self._to_torch(z)[:, :seq_len, :seq_len, :] if download_z else None
-        ttnn.deallocate(s)
+        if borrowed is None or s is not borrowed[0]:
+            ttnn.deallocate(s)
         if keep_device_z:
             self._device_z = (z, st["seq_pad"])
-        else:
+        elif borrowed is None or z is not borrowed[1]:
             ttnn.deallocate(z)
         return s_out, z_out
 
