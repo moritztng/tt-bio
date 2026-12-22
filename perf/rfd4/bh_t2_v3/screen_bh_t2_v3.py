@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--shape", required=True, help="NxB, e.g. 512x4")
+ap.add_argument("--suite", default="s1", choices=("s1", "combo"))
 ap.add_argument("--reps", type=int, default=8)
 ap.add_argument("--rounds", type=int, default=2)
 ap.add_argument("--out", required=True)
@@ -97,6 +98,45 @@ def arm_levers(cfg):
 
 
 def build_arms(n):
+    if A.suite == "combo":
+        mr = dict(T2_MR_ALIAS=1, T2_XC_P_ALIAS=1)
+        rt = dict(T2_RETILE_BATCH=1)
+        xp8 = dict(T2_XPACE=8)
+        ll = dict(T2_LOFI_WH=True, SIGPOLY_OV=3)
+        g4w4 = dict(T2_GPACE=4, T2_WPACE=4)
+        arms = [
+            ("bh69_base", {}),
+            # Pacing & pk_in sweep with mr_xcp
+            ("mr_xcp_pk4_xp4", {**mr, "T2PK_IN": 4, "T2_XPACE": 4}),
+            ("mr_xcp_pk4_xp8", {**mr, "T2PK_IN": 4, **xp8}),
+            ("mr_xcp_pk4_xp16", {**mr, "T2PK_IN": 4, "T2_XPACE": 16}),
+            ("mr_xcp_pk6_xp8", {**mr, "T2PK_IN": 6, **xp8}),
+            ("mr_xcp_pk2_xp8", {**mr, "T2PK_IN": 2, **xp8}),
+            # Bit-exact combos
+            ("rt_batch", {**rt}),
+            ("mr_xcp_pk4_xp8_rt", {**mr, "T2PK_IN": 4, **xp8, **rt}),
+            ("mr_xcp_pk4_xp4_rt", {**mr, "T2PK_IN": 4, "T2_XPACE": 4, **rt}),
+            ("mr_xcp_pk4_xp8_rt_pf1", {**mr, "T2PK_IN": 4, **xp8, **rt, "T2_PK_PREFETCH": 1}),
+            ("mr_xcp_pk4_xp8_rt_pf2", {**mr, "T2PK_IN": 4, **xp8, **rt, "T2_PK_PREFETCH": 2}),
+            ("mr_xcp_pk4_xp8_rt_p2", {**mr, "T2PK_IN": 4, **xp8, **rt, "T2_PK_PIPE": 2}),
+            ("mr_xcp_pk4_xp8_rt_g4w4", {**mr, "T2PK_IN": 4, **xp8, **rt, **g4w4}),
+            ("mr_xcp_pk6_xp8_rt", {**mr, "T2PK_IN": 6, **xp8, **rt}),
+            ("mr_xcp_pk2_xp8_rt", {**mr, "T2PK_IN": 2, **xp8, **rt}),
+            # Non-bit-exact (require grade128 n=64 if promoted)
+            ("lofi", {"T2_LOFI_WH": True}),
+            ("lut2", {"SIGPOLY_OV": 3}),
+            ("lofi_lut2", {**ll}),
+            ("mr_xcp_pk4_xp8_rt_lofi", {**mr, "T2PK_IN": 4, **xp8, **rt, "T2_LOFI_WH": True}),
+            ("mr_xcp_pk4_xp8_rt_lut2", {**mr, "T2PK_IN": 4, **xp8, **rt, "SIGPOLY_OV": 3}),
+            ("mr_xcp_pk4_xp8_rt_ll", {**mr, "T2PK_IN": 4, **xp8, **rt, **ll}),
+            ("mr_xcp_pk4_xp8_rt_ll_pf1", {**mr, "T2PK_IN": 4, **xp8, **rt, **ll, "T2_PK_PREFETCH": 1}),
+            ("mr_xcp_pk6_xp8_rt_ll", {**mr, "T2PK_IN": 6, **xp8, **rt, **ll}),
+            ("mr_xcp_pk4_xp8_rt_ll_g4w4", {**mr, "T2PK_IN": 4, **xp8, **rt, **ll, **g4w4}),
+        ]
+        if n <= 256:
+            arms.append(("mr_xcp_pk1_xp8_rt", {**mr, "T2PK_IN": 1, **xp8, **rt}))
+            arms.append(("mr_xcp_pk1_xp8_rt_ll", {**mr, "T2PK_IN": 1, **xp8, **rt, **ll}))
+        return arms
     arms = [
         ("bh69_base", {}),
         # CB aliasing + pk_in
@@ -229,6 +269,8 @@ def bench_shape(n, B):
                     pk_pref = 0
                 return dict(mb=mb, pk_in=pk_in, cb_bytes=cb_b, zw=zw, z8_fp32=z8, pace=list(pace),
                             sbw=sbw, rt_alias=rt_a, drop_var=dv, mr_alias=mr_a, xc_p_alias=xc_a,
+                            rt_batch=bool(TT.T2_RETILE_BATCH), lofi=bool(TT.T2_LOFI_WH),
+                            sigpoly=TT._sigpoly(True, t2=True, resid=z_ref_dev, retile=True),
                             pk_pipe=pk_pipe, pk_prefetch=pk_pref, rot=bool(TT.T2PK_ROT))
         finally:
             for k, v in DEFS.items():

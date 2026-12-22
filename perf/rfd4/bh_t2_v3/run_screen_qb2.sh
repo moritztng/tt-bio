@@ -4,7 +4,9 @@
 set -euo pipefail
 
 CARD="${1:-0}"
-OWNER="rfn-bh-t2-v3-s1"
+OWNER="${OWNER:-rfn-bh-t2-v3-s1}"
+SUITE="${SUITE:-s1}"
+WAIT_SECS="${WAIT_SECS:-1700}"
 BASE_DIR="/home/ttuser/scratch/rfn-bh-t2-v3"
 ROOT="${ROOT:-$BASE_DIR/tree}"
 OUT="${OUT:-$BASE_DIR/screen_c${CARD}_v3}"
@@ -52,7 +54,7 @@ while true; do
       echo "$(stamp) waiting: card=$CARD active=$holder"
     fi
   else
-    python3 "$BOOK_PY" add "$OWNER" "$CARD" 1500 --note "rfn-bh-t2-v3 Stage 1 true-BH69 screen" >/dev/null 2>&1 || true
+    python3 "$BOOK_PY" add "$OWNER" "$CARD" "$WAIT_SECS" --note "rfn-bh-t2-v3 Stage 1 $SUITE screen" >/dev/null 2>&1 || true
     echo "$(stamp) waiting $(( START - NOW ))s for booking start ($START..$END)"
   fi
   sleep 20
@@ -75,8 +77,8 @@ for sh in $SHAPES; do
   fi
   rm -f "$OUT/screen_${sh}.jsonl"
   echo "$(stamp) [screen] $sh start"
-  timeout -s INT -k 30 600 "$PY" "$ROOT/perf/rfd4/bh_t2_v3/screen_bh_t2_v3.py" \
-    --shape "$sh" --reps "$REPS" --rounds "$ROUNDS" --out "$OUT/screen_${sh}.jsonl"
+  timeout -s INT -k 30 900 "$PY" "$ROOT/perf/rfd4/bh_t2_v3/screen_bh_t2_v3.py" \
+    --shape "$sh" --suite "$SUITE" --reps "$REPS" --rounds "$ROUNDS" --out "$OUT/screen_${sh}.jsonl"
   touch "$OUT/screen_${sh}.done"
   echo "$(stamp) [screen] $sh done"
 done
