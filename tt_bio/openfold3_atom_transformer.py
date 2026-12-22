@@ -158,7 +158,10 @@ class OF3AtomTransformer(Module):
         return v
 
     def _lin_ckc(self):
-        if self._act_dtype == ttnn.bfloat16 and (_T.lever("dit_hifi2") or _T.lever("dit_lofi")):
+        if self._act_dtype == ttnn.bfloat16 and (
+            (_T.lever("dit_hifi2") and _T.hifi2_allowed())
+            or (_T.lever("dit_lofi") and _T.lofi_allowed())
+        ):
             return self._ckc_hifi2
         return self.compute_kernel_config
 
@@ -538,7 +541,7 @@ class OF3AtomTransformer(Module):
         # caller's `a` is untouched.
         mc = _T._atom_l1((S, NP + int(sup[0][0].shape[-1]), 3 * H * dh), a.dtype) if sup else None
         x = ttnn.to_memory_config(a, mc) if mc else a
-        use_adf = (bool(sup) and not _T.is_wormhole() and _T.lever("atom_dit_fuse")
+        use_adf = (bool(sup) and _T.lever("atom_dit_fuse")
                    and self._act_dtype == ttnn.bfloat16 and not _taping() and self._sig_gates()
                    and bool(ada_s))
         for b in range(3):

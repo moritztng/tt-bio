@@ -148,12 +148,16 @@ def test_hsplit_seed_plan_keeps_both_rings_double(monkeypatch, budget):
 def test_hsplit_eligible_on_opendde_v2_transition(monkeypatch):
     # hsplit_eligible budgets its own roles: the single-chunk kernel's LN budget (a 16-tile chunk plus the prologue,
     # over budget) must not veto it. The 2026-11-18 module A/B declined at every N on exactly that.
+    # WH B0 now clears RISCV_DEBUG_REG_DBG_FEATURE_DISABLE after fp32 unpack-to-dest, so hsplit is eligible on WH too.
+    from tt_bio import tenstorrent as T
     monkeypatch.setattr(W, "_ln_budget", lambda t1=False: 1242496)
     monkeypatch.setattr(W, "_ln_vec_ok", lambda v, k: True)
     x, g = _t([1, 512, 512, 512]), _t([1, 512])
     x.device = lambda: SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=13, y=10))
     parts = [(_t([512, 1024], ttnn.bfloat8_b), _t([512, 512], ttnn.bfloat8_b))] * 4
     assert not W.eligible(x, *parts[0], ln=(g, g), resid=x)
+    assert W.hsplit_eligible(x, parts, (g, g, 1e-5))
+    monkeypatch.setattr(T, "unpack_to_dest_fp32_ok", lambda: False)
     assert W.hsplit_eligible(x, parts, (g, g, 1e-5))
 
 

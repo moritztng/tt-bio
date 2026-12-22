@@ -124,8 +124,23 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
         wh_norm_extra = ("ef2_atom_rms_adaln", "ef2_atom_qknorm_rope", "ef2_atom_out_res",
                          "ef2_atom_ffn_fused", "ef2_disto_lane", "ef2_cond_pair_ws")
         assert all(n in normal_set for n in wh_norm_extra)
+        assert all(n in fast_set for n in wh_norm_extra)
+        assert "ef2_atom_l1" in fast_set and "ef2_atom_l1" not in normal_set
+        wh_dit5 = ("dit_w8", "dit_hifi2", "dit_mask8", "dit_qkvf_h2", "ef2_coda2_b8")
+        assert all(n in fast_set for n in wh_dit5)
+        assert all(n not in normal_set for n in wh_dit5)
+        assert "ws_lut2" in fast_set and "ws_lut2" not in normal_set
+        wh_ef2f_3x = (
+            "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig",
+            "trimul_t1_or", "trimul_t2pk", "t2_ln_fold_gb", "t2_sig_lut2",
+            "trimul_t1_wstream", "trimul_t1_il4", "ef2_atom_adaln_qkv_rope",
+        )
+        assert all(n in fast_set for n in wh_ef2f_3x)
+        assert all(n not in normal_set for n in wh_ef2f_3x)
+        assert all(n not in fast_set for n in ("ef2_edm_fused", "ef2_edm_device", "ef2_persist_trace"))
     else:
-        assert "t2_sbw4" not in fast_set and "t2_sbw4" not in normal_set
+        # t2_sbw4 rides BH --fast since bxf-esmf-3x T2PK stack; stays out of BH normal.
+        assert "t2_sbw4" in fast_set and "t2_sbw4" not in normal_set
     # trimul_t2m lost to plain T2 once trimul_bres fed the tail (wtm) and rides no set.
     assert all("trimul_t2m" not in rt.fold_levers(f).split("+") for f in (False, True))
     # trimul_bres is bit-exact in ESMFold2 folds on both archs and rides every set.
@@ -141,6 +156,8 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     orig_inj = rt.EF2_INJECT_FUSE
     orig_ws_lnf = pair_swiglu_ws.WS_LN_FAST
     orig_dts = bmm_res.DRAM_TAIL_SPLIT
+    orig_t2pk_rot = trimul_tail.T2PK_ROT
+    orig_lm_cf = rt.WH_LM_COMB_FOLD
     with rt.fold_scope(True):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
         assert trimul_tail.T1_LN_FUSED == 3
@@ -148,11 +165,15 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
         assert rt.EF2_INJECT_FUSE is True
         assert pair_swiglu_ws.WS_LN_FAST is True
         assert bmm_res.DRAM_TAIL_SPLIT == 8
+        assert trimul_tail.T2PK_ROT is True
+        assert rt.WH_LM_COMB_FOLD is True
     assert trimul_tail.T1_NB == orig_nb
     assert trimul_tail.T1_LN_FUSED == orig_lnf
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
+    assert trimul_tail.T2PK_ROT is orig_t2pk_rot
+    assert rt.WH_LM_COMB_FOLD is orig_lm_cf
     # Normal mode applies _WH_NORMAL_KNOBS (promoted in spd-m-esmfold-8 w42+w43; matches w42/w43 all_norm grade).
     orig_t2_lnf = trimul_tail.T2_LN_FUSED
     orig_t2_gpace = trimul_tail.T2_GPACE
@@ -186,3 +207,31 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     with rt.fold_scope(True):
         assert rt.EF2_INJECT_FUSE is True  # via _BH_KNOBS (ef2_bh_knobs)
     assert rt.EF2_INJECT_FUSE is orig_inj
+
+
+def test_worker_reopens_untraced_device_for_esmfold2(monkeypatch):
+    """bench.py/xmodel_ab.py open the chip without trace=; worker must close it before load_ttnn_esmfold2."""
+    from tt_bio import esmfold2, esmfold2_runtime as rt, tenstorrent, worker
+
+    events = []
+    monkeypatch.setattr(esmfold2, "DIFFUSION_TRACE", True)
+    monkeypatch.setattr(tenstorrent, "cleanup", lambda: events.append("cleanup"))
+    monkeypatch.setattr(rt, "load_ttnn_esmfold2", lambda **k: events.append("load") or types.SimpleNamespace(_esmc=types.SimpleNamespace(preload=lambda: None)))
+
+    ws = worker._WorkerState.__new__(worker._WorkerState)
+    ws.accelerator = "tenstorrent"
+
+    monkeypatch.setattr(tenstorrent, "trace_region_size", lambda: 0)
+    ws.load_model({"model": "esmfold2-fast"})
+    assert events == ["cleanup", "load"]
+
+    events.clear()
+    monkeypatch.setattr(tenstorrent, "trace_region_size", lambda: 32 << 20)
+    ws.load_model({"model": "esmfold2-fast"})
+    assert events == ["load"]
+
+    events.clear()
+    monkeypatch.setattr(tenstorrent, "trace_region_size", lambda: 0)
+    monkeypatch.setattr(esmfold2, "DIFFUSION_TRACE", False)
+    ws.load_model({"model": "esmfold2-fast"})
+    assert events == ["load"]

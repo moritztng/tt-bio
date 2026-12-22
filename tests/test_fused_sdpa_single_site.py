@@ -210,10 +210,13 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
     ef2 = ast.parse((PKG / "esmfold2.py").read_text())
     ecalls = [n for n in ast.walk(ef2) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
               and n.func.attr == "sdpa" and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
-    assert len(ecalls) == 1 and ast.unparse(ecalls[0].args[4]) == "bias"
+    assert len(ecalls) == 2 and all(ast.unparse(c.args[4]) == "bias" for c in ecalls)
     att = next(n for n in ast.walk(ef2) if isinstance(n, ast.FunctionDef) and n.name == "attend")
+    att_f = next(n for n in ast.walk(ef2) if isinstance(n, ast.FunctionDef) and n.name == "attend_framed")
     att_src = ast.unparse(att).replace("(bias, zero)", "bias, zero")  # 3.10 parenthesises the target
-    assert ecalls[0] in list(ast.walk(att)) and "bias, zero = self._frame(B)" in att_src
+    att_f_src = ast.unparse(att_f).replace("(bias, _)", "bias, _")
+    assert all(c in list(ast.walk(att)) or c in list(ast.walk(att_f)) for c in ecalls)
+    assert "bias, zero = self._frame(B)" in att_src and "bias, _ = self._frame(B)" in att_f_src
     of3 = ast.parse((PKG / "openfold3_atom_transformer.py").read_text())
     sup = next(n for n in ast.walk(of3) if isinstance(n, ast.FunctionDef) and n.name == "_attend_superset")
     ocalls = [n for n in ast.walk(of3) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)

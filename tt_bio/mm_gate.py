@@ -131,9 +131,10 @@ def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=Fa
         STATS[1] += 1
         return None
     ck = MG.ckc_args(ckc)
-    if rfd4_sfpu and (not bool(ck[2]) or out_dtype != ttnn.bfloat16 or pack_sfpu):
+    if rfd4_sfpu and (not bool(ck[2]) or out_dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or pack_sfpu):
         STATS[1] += 1
         return None
+    rfd4_rne = out_dtype == ttnn.bfloat16
     grp = 2 if rfd4_sfpu else gate_group
     if grp is not None:
         dmax = 4 if bool(ck[2]) else 8
@@ -158,6 +159,7 @@ def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=Fa
         compute.defines = ([("MM_GATED", "1")]
                            + ([("MM_GATE_PAIR", "1")] if pair_interleave else [])
                            + ([("MM_GATE_RFD4_SFPU", "1")] if rfd4_sfpu else [])
+                           + ([("MM_GATE_RFD4_NORNE", "1")] if (rfd4_sfpu and not rfd4_rne) else [])
                            + ([("MM_GATE_GROUP", str(grp))] if grp is not None else [])
                            + ([("MM_GATE_PROBE", str(probe))] if probe else [])
                            + ([("MM_GATE_PACK_SFPU", "1")] if pack_sfpu else []))

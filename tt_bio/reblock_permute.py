@@ -1180,7 +1180,7 @@ def eligible_gated(xw, slice_c, memory_config) -> bool:
         return _reject("gated_shape", shape)
     if shape[1] != shape[2] and not (shape[1] < shape[2] and shape[1] % TILE_H == 0):
         return _reject("gated_rowblock", shape)
-    if shape[1] != shape[2] and ops.taping():
+    if shape[1] != shape[2] and _ops.taping():
         # A row block writes into a caller-owned destination across calls, which no single tape
         # node owns. The tape entry covers the whole-tensor move only.
         return _reject("gated_rowblock_taped", shape)

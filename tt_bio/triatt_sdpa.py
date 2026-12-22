@@ -753,7 +753,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     H = h1 - h0
     cores = grid[0] * grid[1]
     qnc = -(-shape[2] // q_chunk)
-    use_linear = bool(pack_grid() and not is_wormhole() and gate is None and heads is None and qnc <= cores)
+    use_linear = bool(pack_grid() and gate is None and heads is None and qnc <= cores)
     if not use_linear and cores // H < 1:
         return _reject("grid_too_small", shape)
     # One q chunk per core is a precondition of the hoisted fill, and `q_pf = 1` hands a core every
@@ -853,6 +853,9 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         and p["Sk_chunk_t"] % SG.largest_subblock(p["Sq_chunk_t"], p["Sk_chunk_t"], p["dst_size"], max_h=1)[1] == 0
     )
     seed_srcb = int(_SEED_SRCB) or (1 if use_streaming else 0)
+    if is_wormhole() and seed_srcb >= 3:
+        # QK_SEED_SRCB >= 3 (tile-stepping) hangs Wormhole B0 dispatch; clamp to plain SrcB seed.
+        seed_srcb = 1
     if use_streaming and streaming_mode in (3, 4, 6, 7, 9, 10) and seed_srcb in (2, 4):
         # STX owns TRISC_MATH replay slots 0..15 for exp; keep S4 tile stepping (3) without S2 move replay.
         seed_srcb -= 1

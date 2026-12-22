@@ -155,6 +155,7 @@ void kernel_main() {
         pack_reconfig_data_format(cb_qkv);
 
         tile_regs_acquire();
+        reconfig_data_format_srca(cb_qb);
         copy_tile_to_dst_init_short(cb_qb);
         for (uint32_t c = 0; c < KT; ++c) copy_tile(cb_qb, c, c);
         reconfig_data_format(cb_w, cb_bin);

@@ -97,6 +97,15 @@ def _tt():
     return _TT
 
 
+# Opt-in Wormhole dataflow switches (bit-exact, no BH-only instructions; lever `triatt_tail_wh_noc` turns NOC switches on).
+WH_ZT_SPLIT = False
+WH_ZIN_PREFETCH = False
+WH_ZIN_EARLY = False
+WH_READ_PACE = 0
+WH_QK_SEED_SRCB = False
+WH_GATE_PACK_THREAD = False
+
+
 def max_s() -> int:
     return MAX_S_WH if _tt().is_wormhole() else MAX_S
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
@@ -127,11 +136,13 @@ def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[in
             if PACK_H16_EXTRA and gy >= 10:
                 groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
             return groups
-        if gx < 10 or gy < 10:
-            return []
-        groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(5)]
-        groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
-        return groups
+        if gx >= 10 and gy >= 10:
+            groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(5)]
+            groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
+            return groups
+        if gx >= 8 and gy >= 8:
+            return [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(4)]
+        return []
     if H == 12:
         if gx == 8 and gy == 9:
             # Six disjoint 4x3 rectangles covering all 72 cores of a WH Galaxy chip:
@@ -265,7 +276,8 @@ def _acc(t) -> list[int]:
 
 
 def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
-           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int]):
+           rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int], wh_noc: bool = False,
+           wh_seed: bool = False, wh_gpt: bool = False):
     from .tenstorrent import is_wormhole
     B = int(q.shape[0])
     H = int(q.shape[1])
@@ -329,12 +341,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
     if out_t_b8 and B % 16 != 0:
         return None
-    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh) and (not out_t_b8 or bool(ZT_SPLIT_B8))
+    use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
-    zin_early = bool(ZIN_EARLY) and (not wh)
+    zin_early = bool(ZIN_EARLY) and (not wh or wh_noc or WH_ZIN_EARLY)
     kv_trid = bool(KV_TRID) and (not wh)
-    read_pace = 0 if wh else int(READ_PACE)
-    zin_prefetch = bool(ZIN_PREFETCH) and (not wh)
+    read_pace = (int(WH_READ_PACE) if WH_READ_PACE else (int(READ_PACE) if wh_noc else 0)) if wh else int(READ_PACE)
+    zin_prefetch = bool(ZIN_PREFETCH) and (not wh or wh_noc or WH_ZIN_PREFETCH)
     q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
     if (q_pf == 1) and (p["q_num_chunks"] > 1) and not q_loop_groups:
         return None
@@ -552,14 +564,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(gate_g)
-        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
+        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and (not is_wormhole() or wh_gpt or WH_GATE_PACK_THREAD):
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
     if WO_B8:
         compute_defs["WO_B8"] = "1"
-    if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
-        compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
+    if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB):
+        wh_sv = int(WH_QK_SEED_SRCB) if isinstance(WH_QK_SEED_SRCB, int) and not isinstance(WH_QK_SEED_SRCB, bool) else 1
+        sv = (wh_sv if wh_sv in (1, 3) else 1) if is_wormhole() else int(QK_SEED_SRCB)
+        compute_defs["QK_SEED_SRCB"] = str(sv)
     if use_v4:
         compute_defs["TRIATT_STREAMING"] = "12"
         compute_defs["TAIL_STREAMING"] = "4"
@@ -696,6 +710,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ckc = (ttnn.MathFidelity.LoFi if tt.triatt_lofi_on(ending) else ttnn.MathFidelity.HiFi2,
                True, False, False)
     buf_key = tuple(t.memory_config().buffer_type for t in (q, k, v, g, mask))
+    wh_noc = bool(tt.lever("triatt_tail_wh_noc"))
+    wh_seed = bool(tt.lever("triatt_tail_wh_seed"))
+    wh_gpt = bool(tt.lever("triatt_tail_wh_gpt"))
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype, z_in.dtype, z_out.dtype, buf_key,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, ckc, TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
@@ -704,9 +721,14 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZT_SPLIT_B8), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), bool(WO_B8), struct.pack("f", float(scale)))
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), bool(WO_B8),
+           wh_noc, wh_seed, wh_gpt,
+           bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
+           bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
+           struct.pack("f", float(scale)))
     if key not in _CACHE:
-        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
+        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
+                             wh_noc=wh_noc, wh_seed=wh_seed, wh_gpt=wh_gpt)
     e = _CACHE[key]
     if e is None:
         STATS[1] += 1

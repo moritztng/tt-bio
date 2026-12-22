@@ -74,6 +74,8 @@ def _tile_bytes(dtype) -> int:
         return 4096
     if dtype == ttnn.bfloat16:
         return 2048
+    if dtype == ttnn.bfloat8_b:
+        return 1088
     raise ValueError(f"unsupported dtype for rfd4_attn: {dtype}")
 
 
@@ -408,8 +410,10 @@ def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None, attn_mask=None)
     has_mask, _tail_valid = _mask_mode(attn_mask)
     if has_mask < 0:
         return False
-    ts = (q, k, v, bias, attn_mask) if has_mask == 1 else (q, k, v, bias)
-    if not _check_tensors(ts):
+    qkv_allowed = (ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b)
+    if any(t.dtype not in qkv_allowed or t.layout != ttnn.TILE_LAYOUT or t.is_sharded() for t in (q, k, v)):
+        return False
+    if not _check_tensors((bias, attn_mask) if has_mask == 1 else (bias,)):
         return False
     if q.dtype != k.dtype or q.dtype != v.dtype:
         return False

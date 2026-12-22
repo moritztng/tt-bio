@@ -90,10 +90,15 @@ def _mask_mode(mask: ttnn.Tensor | None, Sc: int, I: int) -> int:
     return -1
 
 
+def _cb_bytes(kt: int, mask_mode: int) -> int:
+    bf16_tiles = kt * 2 + 2 + 1 + 2 * READ_BATCH * kt + kt + 2 + 2 + 32 + 32 + 16
+    if mask_mode > 0:
+        bf16_tiles += 2 * READ_BATCH + 1
+    fp32_tiles = 4 + 2 * kt
+    return bf16_tiles * TILE_BYTES + fp32_tiles * FP32_TILE_BYTES
+
+
 def eligible(x: ttnn.Tensor, mask: ttnn.Tensor | None, w_ab: ttnn.Tensor, bias_ab: ttnn.Tensor) -> str | None:
-    from .tenstorrent import is_wormhole
-    if is_wormhole():
-        return "wormhole"
     if x is None or x.device() is None:
         return "nodev"
     if len(x.shape) != 3:
@@ -106,6 +111,13 @@ def eligible(x: ttnn.Tensor, mask: ttnn.Tensor | None, w_ab: ttnn.Tensor, bias_a
     mm = _mask_mode(mask, Sc, I)
     if mm < 0:
         return "mshape"
+    from .tenstorrent import _l1_bank_bytes
+    try:
+        bank = int(_l1_bank_bytes())
+    except Exception:
+        bank = 0
+    if bank > 0 and _cb_bytes(c_m // TILE, mm) + 65536 > int(0.85 * bank):
+        return "l1"
     checks = (("x", x), ("w", w_ab), ("bias", bias_ab))
     if mask is not None:
         checks += (("mask", mask),)

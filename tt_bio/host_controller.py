@@ -483,7 +483,23 @@ class ControllerStore:
             if not cold(chosen):
                 self._costs.setdefault(hashes[run_id], {})["warm_at"] = now
             config_json = chosen["config_json"]
-            picked = sorted((row for row in rows if row["run_id"] == run_id), key=rank)[:batch_size]
+            run_rows = sorted((row for row in rows if row["run_id"] == run_id), key=rank)
+            take = batch_size
+            if take > 1 and not payload.get("run_id"):
+                # Split queued bursts fairly across idle workers eligible for this run so a small
+                # burst fans out instead of landing on the first worker to poll.
+                chosen_hash = hashes[run_id]
+                other_idle = [r["warm"] for r in conn.execute(
+                    "SELECT w.warm FROM workers w WHERE w.worker_id != ? "
+                    "AND w.last_seen >= ? AND NOT EXISTS (SELECT 1 FROM jobs j WHERE "
+                    "j.worker_id = w.worker_id AND j.status = 'running' AND j.lease_until >= ?)",
+                    (worker_id, now - IDLE_WARM_S, now))]
+                eligible = sum(1 for h in other_idle if h == chosen_hash)
+                if not eligible and cold(chosen):
+                    eligible = sum(1 for h in other_idle if h is None)
+                total_avail = 1 + eligible
+                take = min(take, max(1, (len(run_rows) + total_avail - 1) // total_avail))
+            picked = run_rows[:take]
             jobs = []
             for row in picked:
                 conn.execute(

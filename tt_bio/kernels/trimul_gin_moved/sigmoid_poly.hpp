@@ -308,7 +308,18 @@ ALWI void _lut2_load_imm32_(uint32_t dest, uint32_t val) {
     TT_SFPLOADI(dest, 8, (val >> 16) & 0xFFFFu);
 }
 
+// On Wormhole B0, TT_OP_SFPLOAD / TT_OP_SFPSTORE have a 2-bit sfpu_addr_mode at bit 14; passing ADDR_MOD_7
+// overflows bit 2 into instr_mod0 (FP16A instead of DEFAULT). Select ADDR_MOD_7 via set_addr_mod_base() + ADDR_MOD_3.
+#ifdef ARCH_BLACKHOLE
+constexpr uint32_t SILU_LUT2_AMOD = ADDR_MOD_7;
+#else
+constexpr uint32_t SILU_LUT2_AMOD = ADDR_MOD_3;
+#endif
+
 ALWI void _silu_lut2_init_() {
+#ifndef ARCH_BLACKHOLE
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+#endif
     sfpi::vConstFloatPrgm0 = 0.5f;
     // TABLE1 breakpoints on |u| = |0.5*x|: [0, 0.5, 1.0, 1.5, 2.0, 3.0, inf] (|x| up to 6.0)
     // Weighted fit to tanh(|u|) on each interval; exact at x = 0 and |x| >= 6.0 (N(0,2) rel_rms=0.00304, max=0.0148)
@@ -327,11 +338,21 @@ template <int D>
 ALWI void _silu_lut2_row_() {
     constexpr uint32_t off = 2 * D;
     // L3 = u = 0.5 * x; L7 = tanh(u) via SFPLUTFP32 TABLE1 | SGN_RETAIN (mod0=6); L3 = u * L7 + u.
-    TTI_SFPLOAD(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+    TTI_SFPLOAD(p_sfpu::LREG3, 0, SILU_LUT2_AMOD, off);
     TTI_SFPMUL(p_sfpu::LREG3, 12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+#ifndef ARCH_BLACKHOLE
+    // WH B0 SFPU has no RAW scoreboard: 1 delay slot between SFPMUL->SFPLUTFP32->SFPMAD->SFPSTORE.
+    TTI_SFPNOP;
+#endif
     TTI_SFPLUTFP32(p_sfpu::LREG7, 6);
+#ifndef ARCH_BLACKHOLE
+    TTI_SFPNOP;
+#endif
     TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG3, 0);
-    TTI_SFPSTORE(p_sfpu::LREG3, 0, ADDR_MOD_7, off);
+#ifndef ARCH_BLACKHOLE
+    TTI_SFPNOP;
+#endif
+    TTI_SFPSTORE(p_sfpu::LREG3, 0, SILU_LUT2_AMOD, off);
 }
 
 template <int ITERATIONS = 8>
@@ -350,6 +371,9 @@ __attribute__((always_inline)) inline void _silu_lut2_rows_() {
 #if defined(TRISC_PACK) && defined(WS_PACK_SILU)
 ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
+#ifndef ARCH_BLACKHOLE
+    math::set_addr_mod_base();
+#endif
     TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
     for (int face = 0; face < 4; face++) {
@@ -358,6 +382,9 @@ ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
         math::inc_dst_addr<8>();
     }
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+#ifndef ARCH_BLACKHOLE
+    math::clear_addr_mod_base();
+#endif
     math::clear_dst_reg_addr();
 }
 #endif

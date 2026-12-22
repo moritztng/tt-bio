@@ -720,6 +720,7 @@ void kernel_main() {
         // WS_PACK_SILU leaves srcA configured for bf16 cb_gate; unconditionally restore srcA for cb_w3 (e.g. bfp8 WS_Z8).
         reconfig_data_format(cb_w3, cb_hid);
 #endif
+#endif
 #ifdef WS_PB_NO_ZB_PACK
         cb_reserve_back(cb_out, CT);
 #endif
@@ -783,6 +784,12 @@ void kernel_main() {
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_res, i, i);
             }
+#if defined(ARCH_WORMHOLE)
+            // WH B0 llk_unpack_A_api.h sets RISCV_DEBUG_REG_DBG_FEATURE_DISABLE bit 11 on fp32 unpack-to-dest
+            // (budabackend#1372 / tt-metal#36411) and never clears it, corrupting subsequent matmuls on r >= 1.
+            UNPACK(tensix_sync());
+            UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
             mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
             reconfig_data_format(cb_w3, cb_hid);
 #elif defined(WS_RESID) && !defined(WS_RES32)
@@ -818,6 +825,11 @@ void kernel_main() {
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_res, ri + i, OG + i);
             }
+#if defined(ARCH_WORMHOLE)
+            // Restore RISCV_DEBUG_REG_DBG_FEATURE_DISABLE cleared after fp32 unpack-to-dest (see WS_HS_SEED above).
+            UNPACK(tensix_sync());
+            UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
             add_binary_tile_init();
             for (uint32_t i = 0; i < OG; ++i) {
                 add_binary_tile(i, OG + i, i);
@@ -840,7 +852,7 @@ void kernel_main() {
             cb_reserve_back(cb_zb, OG);
 #endif
             tile_regs_wait();
-#if defined(WS_RES32) || defined(WS_HS_OUT32)
+#if defined(WS_RES32) || defined(WS_HS_OUT32) || defined(WS_Z8)
             pack_reconfig_data_format(cb_out);
 #endif
 #ifdef WS_PB_NO_ZB_PACK
@@ -853,7 +865,7 @@ void kernel_main() {
 #if (defined(WS_PB) && !defined(WS_PB_NO_ZB_PACK)) || defined(WS_STATS)
             pack_tile_block(0, cb_zb, OG);   // c_6 has c_16's format
 #endif
-#if (defined(WS_Z8) && defined(WS_RES32)) || defined(WS_HS_OUT32)
+#if defined(WS_Z8) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_hid);
 #endif
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
