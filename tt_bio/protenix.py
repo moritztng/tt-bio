@@ -635,6 +635,12 @@ MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MO
 # B=4 fold_many 8.198 -> 7.951 s/fold (2.782x vs 8x A100). Evidence: state/bxf/MOL1-25X.md.
 _DIT_MC_LOFI = False
 _DIT_FC12G_W8 = False
+_DIT_FC12G_LOFI = False
+_DIT_SHOIST_GX = 0
+_DIT_SHOIST_LOFI = False
+_DIT_SHOIST_FP32 = None
+_DIT_SHOIST_SBW = 4
+_DIT_SHOIST_W8 = False
 _ZB_BF16 = False
 _MOL1_BH_FAST_3X = frozenset({
     "dit_bias8", "dit_cond_l1", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
@@ -672,7 +678,7 @@ _MOL1_BH_FAST_KNOBS = (
     ("trimul_tail", "T2_XPACE", 2),
     ("trimul_tail", "T2_GPACE", 2),
     ("trimul_tail", "T2_WPACE", 2),
-    ("triatt_sdpa_tail", "READ_PACE", 16),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
     ("triatt_ln", "BBLK", 4),
 )
 # Drop triatt_ln_b8/b8g on trunk blocks [28, 48): preserves 9W8A accuracy (w97/w105 2-seed mean 0.8862)
@@ -3145,8 +3151,8 @@ class DiffusionModule(_KeyedWeights):
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
                           else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and _T.lever("dit_lofi")
-                                                     and (_DIT_MC_LOFI or os.environ.get("TT_BIO_DIT_MC_LOFI") == "1"))
+                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and (_DIT_FC12G_LOFI or os.environ.get("TT_BIO_DIT_FC12G_LOFI") == "1"
+                                                     or (_T.lever("dit_lofi") and (_DIT_MC_LOFI or os.environ.get("TT_BIO_DIT_MC_LOFI") == "1"))))
                           else (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                                 else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4)))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
@@ -3214,9 +3220,22 @@ class DiffusionModule(_KeyedWeights):
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
         dt = s_t.dtype
+        _sh_w8 = _DIT_SHOIST_W8 or os.environ.get("TT_BIO_DIT_SHOIST_W8", "0") == "1"
+        _sh_lofi = _DIT_SHOIST_LOFI or os.environ.get("TT_BIO_DIT_SHOIST_LOFI", "0") == "1"
         w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
         w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
         ckc = self._dit_lp.ckc if w8 else self._dit_ckc
+        w8 = w8 or (_sh_w8 and not _T.is_wormhole())
+        if _sh_lofi and not _T.is_wormhole():
+            _sh_fp32_env = os.environ.get("TT_BIO_DIT_SHOIST_FP32", "")
+            _sh_fp32 = (bool(getattr(ckc, "fp32_dest_acc_en", True)) if _DIT_SHOIST_FP32 is None else bool(_DIT_SHOIST_FP32)) if _sh_fp32_env == "" else (_sh_fp32_env == "1")
+            _sh_pl1_env = os.environ.get("TT_BIO_DIT_SHOIST_PL1", "")
+            _sh_pl1 = bool(getattr(ckc, "packer_l1_acc", True)) if _sh_pl1_env == "" else (_sh_pl1_env == "1")
+            ckc = ttnn.init_device_compute_kernel_config(
+                self.dev.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=_sh_fp32,
+                packer_l1_acc=_sh_pl1)
         s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
         s_in_hat = ttnn.typecast(s_hat, ttnn.bfloat16) if (w8 and s_hat.dtype != ttnn.bfloat16) else s_hat
         s_in_t = ttnn.typecast(s_t, ttnn.bfloat16) if (w8 and s_t.dtype != ttnn.bfloat16) else s_t
@@ -3228,11 +3247,17 @@ class DiffusionModule(_KeyedWeights):
             # ttnn.linear's own schedule reads these [N, 384] x [384, 36864] at ~57 GB/s; a 2 x 16 tile block per core
             # runs 2.2x (fp32) / 2.0x (bf16) faster at the same fidelity and the same float64 error (shm2, WH). K block 1
             # only: minimal_matmul returned elements off by 4-8 at fp32 with K block >= 2 and at bf16 with K block 12.
-            gx, gy = min(_T.COMPUTE_GRID_MAIN[0], 8), _T.COMPUTE_GRID_MAIN[1]
-            # minimal_matmul on [N, 384] x [384, 36864] is bit-identical across gy but varies across gx (8 vs 10 vs 11);
-            # capping gx at 8 keeps dit_shoist_mm grid-neutral across every BH/WH part (8x8..13x10) at ~0.01 ms/call.
-            cfg = ttnn.MinimalMatmulConfig(M_block_size=2, K_block_size=1,
-                                           N_block_size=16, subblock_h=1, subblock_w=4,
+            _gx_env = int(os.environ.get("TT_BIO_DIT_SHOIST_GX", str(_DIT_SHOIST_GX)) or _DIT_SHOIST_GX)
+            _gy_env = int(os.environ.get("TT_BIO_DIT_SHOIST_GY", "0") or 0)
+            _nb_env = int(os.environ.get("TT_BIO_DIT_SHOIST_NB", "16") or 16)
+            _mb_env = int(os.environ.get("TT_BIO_DIT_SHOIST_MB", "2") or 2)
+            _sbh_env = int(os.environ.get("TT_BIO_DIT_SHOIST_SBH", "1") or 1)
+            _sbw_env = int(os.environ.get("TT_BIO_DIT_SHOIST_SBW", str(_DIT_SHOIST_SBW)) or _DIT_SHOIST_SBW)
+            _kb_env = int(os.environ.get("TT_BIO_DIT_SHOIST_KB", "1") or 1)
+            gx = min(_T.COMPUTE_GRID_MAIN[0], _gx_env) if _gx_env > 0 else min(_T.COMPUTE_GRID_MAIN[0], 8)
+            gy = min(_T.COMPUTE_GRID_MAIN[1], _gy_env) if _gy_env > 0 else _T.COMPUTE_GRID_MAIN[1]
+            cfg = ttnn.MinimalMatmulConfig(M_block_size=_mb_env, K_block_size=_kb_env,
+                                           N_block_size=_nb_env, subblock_h=_sbh_env, subblock_w=_sbw_env,
                                            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
             lin = lambda x, w, b=None, act=None, dt=dt: ttnn.experimental.minimal_matmul(  # noqa: E731
                 x, w, bias_tensor=b, compute_kernel_config=ckc, dtype=dt, config=cfg,
@@ -3249,7 +3274,8 @@ class DiffusionModule(_KeyedWeights):
 
     def _dit_shoist_weights(self, dt):
         """`_dit_shoist`'s five device weights at `dt` (bfp8 matrices under `dit_lp_w8`), uploaded once."""
-        w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
+        _sh_w8 = _DIT_SHOIST_W8 or os.environ.get("TT_BIO_DIT_SHOIST_W8", "0") == "1"
+        w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole())
         ck = (dt, w8)
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if ck not in ws:
@@ -4727,12 +4753,12 @@ class Protenix:
         """The (NT,NT,16) token-pair term gathered into the windowed atom-pair blocks (nb,nq,nk,16)."""
         import torch
         N = a2t.shape[0]; NQ, NK, PADL = 32, 128, 48; NP = nb * NQ
-        aq = torch.cat([a2t, torch.zeros(NP - N, dtype=torch.long)]).reshape(nb, NQ)
-        ak_src = torch.cat([torch.zeros(PADL, dtype=torch.long), a2t,
-                            torch.zeros(PADL + NP + NK, dtype=torch.long)])
-        ak = torch.stack([ak_src[b * NQ:b * NQ + NK] for b in range(nb)], 0)   # (nb,nk)
-        return torch.stack([ztok[aq[b][:, None].expand(NQ, NK), ak[b][None, :].expand(NQ, NK)]
-                            for b in range(nb)], 0)                            # (nb,nq,nk,16)
+        NT = int(ztok.shape[0])
+        z2 = ztok.reshape(NT * NT, -1)
+        aq = torch.nn.functional.pad(a2t, (0, NP - N)).reshape(nb, NQ, 1) * NT
+        ak_src = torch.nn.functional.pad(a2t, (PADL, PADL + NP + NK - N))
+        ak = ak_src.unfold(0, NK, NQ)[:nb].unsqueeze(1)
+        return z2.index_select(0, (aq + ak).reshape(-1)).reshape(nb, NQ, NK, -1)
 
     def _pz_device(self):
         """Whether the conditioned pair stays on the chip (`_pair_z_seam`): the pz_device lever, for a
@@ -5236,7 +5262,11 @@ class Protenix:
         Nr = int(z_tt.shape[-2])
         z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
         dl = ttnn.linear(z4, w_d, bias=b_d)
-        dlt = ttnn.permute(dl, (0, 2, 1, 3))
+        if Nr % 32 == 0 and int(w_d.shape[-1]) % 32 == 0:
+            from . import pair_transpose as PT
+            dlt = PT.pair_transpose(dl)
+        else:
+            dlt = ttnn.permute(dl, (0, 2, 1, 3))
         ds = ttnn.add(dl, dlt)
         ttnn.deallocate(dl); ttnn.deallocate(dlt)
         pr = ttnn.softmax(ds, dim=-1)
@@ -5266,7 +5296,11 @@ class Protenix:
         Nr = int(z_tt.shape[-2])
         z4 = z_tt if len(z_tt.shape) == 4 else ttnn.reshape(z_tt, (1, Nr, Nr, c_z))
         dl = ttnn.linear(z4, w_d, bias=b_d)
-        dlt = ttnn.permute(dl, (0, 2, 1, 3))
+        if Nr % 32 == 0 and int(w_d.shape[-1]) % 32 == 0:
+            from . import pair_transpose as PT
+            dlt = PT.pair_transpose(dl)
+        else:
+            dlt = ttnn.permute(dl, (0, 2, 1, 3))
         ds = ttnn.add(dl, dlt)
         d_host = _T.download(ds)
         ttnn.deallocate(dl); ttnn.deallocate(dlt); ttnn.deallocate(ds)
@@ -5931,18 +5965,51 @@ class Trunk(_KeyedWeights):
     PF_TRACE = False
     PF_TRACE_NOCLONE = False
 
+    def _release_pf_traces(self, dev=None):
+        traces = self.__dict__.get("_pf_traces")
+        if traces:
+            for tr in traces.values():
+                for st in tr.get("spans", ()):
+                    if dev is not None and st.get("tid") is not None:
+                        try:
+                            ttnn.release_trace(dev, st["tid"])
+                        except Exception:
+                            pass
+                    for k in ("s", "z", "pm", "am"):
+                        t = st.get(k)
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+                    out = st.get("out")
+                    if out is not None:
+                        for t in out:
+                            if t is not None and t.is_allocated():
+                                ttnn.deallocate(t)
+            traces.clear()
+        scratch = self.__dict__.pop("_pf_trace_scratch", None)
+        if scratch is not None:
+            try:
+                scratch.release()
+            except Exception:
+                pass
+        self.__dict__.pop("_pf_borrowed", None)
+
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, same_masks=False, allow_noclone=False):
-        from .tenstorrent import TraceScratch, device_generation, dram_rise, is_wormhole, trace_region_size
+        from .tenstorrent import TraceScratch, _PROGRAM_CACHE_GEN, device_generation, dram_rise, is_wormhole, trace_region_size
         wh_ok = os.environ.get("TT_BIO_PTX_PF_TRACE_WH", "0") == "1"
         if (is_wormhole() and not wh_ok) or trace_region_size() <= 0 or ops.taping():
             return self.PF(s, z, pair_mask, attn_mask, attn_mask)
         dev = s.device()
         gen = device_generation()
+        pc_gen = _PROGRAM_CACHE_GEN[0]
+        if self.__dict__.get("_pf_trace_gen") != (gen, pc_gen):
+            self._release_pf_traces(dev if self.__dict__.get("_pf_trace_gen", (None,))[0] == gen else None)
+            self._pf_trace_gen = (gen, pc_gen)
+            self.__dict__.pop("_pf_trace_warm", None)
         chunk = int(os.environ.get("TT_BIO_PTX_PF_TRACE_CHUNK", "0") or 0)
         n_blk = len(self.PF.blocks)
         spans = ([(0, n_blk)] if (chunk <= 0 or chunk >= n_blk)
                  else [(a, min(a + chunk, n_blk)) for a in range(0, n_blk, chunk)])
-        key = (gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
+        key = (gen, pc_gen, tuple(s.shape), s.dtype, tuple(z.shape), z.dtype,
                pair_mask is not None, attn_mask is not None, tuple(spans))
         traces = self.__dict__.setdefault("_pf_traces", {})
         failed = self.__dict__.setdefault("_pf_trace_failed", set())
@@ -5960,6 +6027,9 @@ class Trunk(_KeyedWeights):
                         ttnn.copy(pair_mask, st["pm"])
                     if attn_mask is not None:
                         ttnn.copy(attn_mask, st["am"])
+                if ci == 0:
+                    ttnn.deallocate(s)
+                    ttnn.deallocate(z)
                 ttnn.execute_trace(dev, st["tid"], cq_id=0, blocking=False)
                 s, z = st["out"]
             if noclone and allow_noclone:
@@ -5992,7 +6062,6 @@ class Trunk(_KeyedWeights):
                     ttnn.deallocate(z_)
                     z_ = z16
                 return s_, z_
-
             scratch = self.__dict__.get("_pf_trace_scratch")
             if scratch is None or scratch.dev is not dev:
                 scratch = self._pf_trace_scratch = TraceScratch(dev)
@@ -6028,7 +6097,9 @@ class Trunk(_KeyedWeights):
             saved = [dict(tid=tids[ci], s=e["s"], z=e["z"], pm=e["pm"], am=e["am"], out=held[ci]["out"])
                      for ci, e in enumerate(span_entries)]
             traces[key] = dict(spans=saved)
-            print(f"[ptx_pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
+            print(f"[ptx_pf_trace] captured {len(spans)} span(s) {spans} pc_gen={pc_gen} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
+            ttnn.deallocate(s)
+            ttnn.deallocate(z)
             return s_cur, z_cur
         except Exception as exc:
             print(f"[ptx_pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)

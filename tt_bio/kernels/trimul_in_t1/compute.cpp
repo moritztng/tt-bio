@@ -78,6 +78,9 @@
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
+#ifndef T1_WS_WO_RES
+#define T1_WS_WO_RES 0
+#endif
 #ifndef T1OR
 #define T1OR 0
 #endif
@@ -1003,7 +1006,7 @@ void kernel_main() {
 #if !(T1OR && T1OR_DROP_EPS)
     cb_wait_front(cb_eps, 1);
 #endif
-#if !T1WSTREAM
+#if !T1WSTREAM || T1_WS_WO_RES
     if constexpr (NG) cb_wait_front(wo_cb, Kt * NG);
 #endif
 
@@ -1050,14 +1053,15 @@ void kernel_main() {
             pack_reconfig_data_format(go_cb);
 #if T1WSTREAM
             for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) {
-                cb_wait_front(wo_cb, Kt * GSBW);
+                if constexpr (!T1_WS_WO_RES) cb_wait_front(wo_cb, Kt * GSBW);
+                constexpr uint32_t wo_stride = T1_WS_WO_RES ? NG : GSBW;
                 for (uint32_t il = 0; il < IL; ++il) {
                     cb_reserve_back(go_cb, GSBW);
                     if constexpr (!(ABL & 2)) {
                         tile_regs_acquire();
                         uint32_t i0 = il;
-                        uint32_t i1 = 0;
-                        for (uint32_t k = 0; k < Kt; ++k, i0 += IL, i1 += GSBW)
+                        uint32_t i1 = T1_WS_WO_RES ? n0 : 0;
+                        for (uint32_t k = 0; k < Kt; ++k, i0 += IL, i1 += wo_stride)
                             matmul_block(xn_cb, wo_cb, i0, i1, 0, false, GSBW, 1, Kt);
                         tile_regs_commit();
                         tile_regs_wait();
@@ -1066,7 +1070,7 @@ void kernel_main() {
                     }
                     cb_push_back(go_cb, GSBW);
                 }
-                cb_pop_front(wo_cb, Kt * GSBW);
+                if constexpr (!T1_WS_WO_RES) cb_pop_front(wo_cb, Kt * GSBW);
             }
 #else
             for (uint32_t il = 0; il < IL; ++il) {

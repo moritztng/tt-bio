@@ -26,6 +26,9 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "../../trimul_gin_moved/sigmoid_poly.hpp"
+#if defined(GATE_LUT2) && GATE_LUT2
+#include "../../trimul_gin_moved/sigmoid_lut2.hpp"
+#endif
 #if defined(GATE_PACK_THREAD) && defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_silu.h"
 #include "sfpu/ckernel_sfpu_rsqrt_compat.h"
@@ -397,7 +400,12 @@ void sdpa_tail_v4_step(
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if defined(GATE_LUT2) && GATE_LUT2
+        gate_lut2z60_init_pack();
+        gate_lut2z_tiles_pack_nostall<G, G>(0);
+#else
         gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #if WO_B8
         pack_reconfig_data_format(cb_normalized_out);
@@ -561,7 +569,12 @@ void sdpa_tail_v4_step(
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if defined(GATE_LUT2) && GATE_LUT2
+        gate_lut2z60_init_pack();
+        gate_lut2z_tiles_pack_nostall<G, G>(0);
+#else
         gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #if WO_B8
         pack_reconfig_data_format(cb_normalized_out);
@@ -661,7 +674,12 @@ void sdpa_tail_v4_gate_epilogue(const uint32_t cb_out_im_B, const uint32_t cb_su
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if defined(GATE_LUT2) && GATE_LUT2
+        gate_lut2z60_init_pack();
+        gate_lut2z_tiles_pack_nostall<G, G>(0);
+#else
         gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
+#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 #if WO_B8
         pack_reconfig_data_format(cb_normalized_out);

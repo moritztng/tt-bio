@@ -81,7 +81,16 @@ void kernel_main() {
     const uint32_t wb = get_tile_size(w_cb);   // w is bf16, or bfloat8_b under triatt_ln_w8
     const uint32_t gb = get_tile_size(gamma_cb); // gamma and beta are always bf16
 
+#if defined(LN_MMRED) && LN_MMRED
+    cb_reserve_back(scaler_cb, 1);
+    {
+        volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scaler_cb));
+        for (uint32_t i = 0; i < 512; ++i) sc[i] = SCALER;
+    }
+    cb_push_back(scaler_cb, 1);
+#else
     generate_reduce_scaler(scaler_cb, SCALER);
+#endif
     {
         cb_reserve_back(eps_cb, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(eps_cb));

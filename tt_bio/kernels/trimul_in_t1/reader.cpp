@@ -78,6 +78,12 @@
 #ifndef T1WSTREAM
 #define T1WSTREAM 0
 #endif
+#ifndef T1_WS_QC
+#define T1_WS_QC 1
+#endif
+#ifndef T1_WS_WO_RES
+#define T1_WS_WO_RES 0
+#endif
 #ifndef T1_WPAIR
 #define T1_WPAIR 0
 #endif
@@ -254,7 +260,7 @@ void kernel_main() {
 #elif defined(T1_LN_FOLD_BIAS)
     cb_reserve_back(gamma_cb, 2 * QN + NG);
 #endif
-#if !T1WSTREAM
+#if !T1WSTREAM || T1_WS_WO_RES
     if constexpr (NG) cb_reserve_back(wo_cb, Kt * NG);
 #endif
 #if T1MCAST
@@ -280,7 +286,7 @@ void kernel_main() {
     w = get_write_ptr(gamma_cb);
     for (uint32_t t = 0; t < 2 * QN + NG; ++t, w += gtb) noc_async_read_page(t, gm, w);
 #endif
-#if !T1WSTREAM
+#if !T1WSTREAM || T1_WS_WO_RES
     if constexpr (NG) {
         w = get_write_ptr(wo_cb);
         for (uint32_t k = 0; k < Kt; ++k)
@@ -316,7 +322,11 @@ void kernel_main() {
 #if T1MCAST
     }
     if (sender) {
-#if T1WSTREAM
+#if T1WSTREAM && T1_WS_WO_RES
+        const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb), NG ? get_write_ptr(wo_cb) : 0};
+        const uint32_t bytes[] = {Kt * gtb, Kt * gtb, Kt * NG * otb};
+        weight_mcast::send_row<MC>(addr, bytes, NG ? 3 : 2, row_py, 1);
+#elif T1WSTREAM
         const uint32_t addr[] = {get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
         const uint32_t bytes[] = {Kt * gtb, Kt * gtb};
         weight_mcast::send_row<MC>(addr, bytes, 2, row_py, 1);
@@ -351,7 +361,7 @@ void kernel_main() {
 #elif defined(T1_LN_FOLD_BIAS)
     cb_push_back(gamma_cb, 2 * QN + NG);
 #endif
-#if !T1WSTREAM
+#if !T1WSTREAM || T1_WS_WO_RES
     if constexpr (NG) cb_push_back(wo_cb, Kt * NG);
 #endif
 #if T1SPLIT
@@ -538,17 +548,20 @@ void kernel_main() {
 #endif
         if (active) cb_push_back(wo_cb, Kt * GSBW);
     };
-    auto stream_q = [&](uint32_t qi, bool active) {
-        const uint32_t q = map_q(qi);
-        if (active) cb_reserve_back(w_cb, 2 * Kt);
+    static_assert(T1_WS_QC >= 1 && (QN % T1_WS_QC == 0), "T1_WS_QC must divide QN");
+    auto stream_q = [&](uint32_t qi0, bool active) {
+        if (active) cb_reserve_back(w_cb, 2 * T1_WS_QC * Kt);
         const uint32_t dst = get_write_ptr(w_cb);
 #if T1MCAST
         if (sender) {
             uint32_t p = dst;
-            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
-            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
+            for (uint32_t j = 0; j < T1_WS_QC; ++j) {
+                const uint32_t q = map_q(qi0 + j);
+                for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
+                for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
+            }
             noc_async_read_barrier();
-            const uint32_t b = 2 * Kt * wtb;
+            const uint32_t b = 2 * T1_WS_QC * Kt * wtb;
             weight_mcast::send_row<MC>(&dst, &b, 1, row_py, mcast_seq++);
         } else {
             weight_mcast::receive_row<MC>(row_py, mcast_seq++);
@@ -556,12 +569,15 @@ void kernel_main() {
 #else
         if (active) {
             uint32_t p = dst;
-            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
-            for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
+            for (uint32_t j = 0; j < T1_WS_QC; ++j) {
+                const uint32_t q = map_q(qi0 + j);
+                for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wp, p);
+                for (uint32_t t = (Q0 + q) * Kt; t < (Q0 + q + 1) * Kt; ++t, p += wtb) noc_async_read_page(t, wg, p);
+            }
             noc_async_read_barrier();
         }
 #endif
-        if (active) cb_push_back(w_cb, 2 * Kt);
+        if (active) cb_push_back(w_cb, 2 * T1_WS_QC * Kt);
     };
     for (uint32_t ui = 0; ui < max_nunits; ++ui) {
         const bool active = ui < nunits;
@@ -600,23 +616,28 @@ void kernel_main() {
 #endif
         } else if (ui == nunits && nunits > 0) {
             // Wait until this core's compute has popped its last unit's streamed weights before sender overwrites L1.
-            cb_reserve_back(w_cb, 4 * Kt);
-            if constexpr (NG) cb_reserve_back(wo_cb, 2 * Kt * GSBW);
+            cb_reserve_back(w_cb, 4 * T1_WS_QC * Kt);
+            if constexpr (NG && !T1_WS_WO_RES) cb_reserve_back(wo_cb, 2 * Kt * GSBW);
         }
-        if constexpr (NG) {
+        if constexpr (NG && !T1_WS_WO_RES) {
             for (uint32_t n0 = 0; n0 < NG; n0 += GSBW) stream_wo(n0, active);
         }
         stream_q(0, active);
         const uint32_t cube = xt * St + yt;
-        for (uint32_t qi = 0; qi < QN; ++qi) {
-            if (qi + 1 < QN) stream_q(qi + 1, active);
+        for (uint32_t qi = 0; qi < QN; qi += T1_WS_QC) {
+            if (qi + T1_WS_QC < QN) stream_q(qi + T1_WS_QC, active);
 #if T1SPLIT
-            if (active && !(qi & 1u)) {
-                const uint32_t q = Q0 + map_q(qi);
-                using R = t1_q::Route<2 * CT, Q0, QN>;
-                const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
-                if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, qi / 2, true);
-                else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, qi / 2);
+            if (active) {
+                for (uint32_t j = 0; j < T1_WS_QC; ++j) {
+                    const uint32_t qj = qi + j;
+                    if (!(qj & 1u)) {
+                        const uint32_t q = Q0 + map_q(qj);
+                        using R = t1_q::Route<2 * CT, Q0, QN>;
+                        const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
+                        if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, qj / 2, true);
+                        else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, qj / 2);
+                    }
+                }
             }
 #endif
         }

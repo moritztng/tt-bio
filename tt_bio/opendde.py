@@ -873,10 +873,103 @@ BH_FAST_BXF2X = frozenset({
     "relp_gather", "dit_gres_96", "dit_fc12g_b2a_96",
     "trimul_ln_fused", "trimul_bres_lofi", "trimul_t1_lofi", "dit_ew_f32",
 })
+_DEV_Z_FULL = False
+# Blackhole fast BXF-DDEV2-3X stack (zero-env): pair_bfp8z dropped after S11 9W3L regression (W158/W160).
+BH_FAST_BXF3X = frozenset({
+    "atom_sdpa_frame", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
+    "dit_qkvg_104", "t1_ln_nogb", "t2_ln_fold_gb", "t2_pk_mb4",
+    "t2_z8_fpu", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8", "triatt_lofi",
+    "trimul_bres_bh_dram", "trimul_skip_ones_mask", "trimul_t2_w8", "ws_hsplit_mmred",
+    "ws_hsplit_seed",
+})
+_OPENDDE_BH_FAST_KNOBS = (
+    ("opendde", "_DEV_Z_FULL", True),
+    ("bmm_res", "WHOLE_CH", True),
+    ("bmm_res", "DRAM_B_PACE", 0),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("pair_swiglu_ws", "HS_LUT2", True),
+    ("pair_swiglu_ws", "HS_X8", True),
+    ("pair_swiglu_ws", "HS_LNFID", "LoFi"),
+    ("pair_swiglu_ws", "HS_MUL_LOFI", True),
+    ("pair_swiglu_ws", "HS_TAIL_WMC", True),
+    ("pair_swiglu_ws", "HS_WBLK", 4),
+    ("protenix", "_DIT_FC12G_W8", True),
+    ("protenix", "_DIT_FC12G_LOFI", True),
+    ("protenix", "_DIT_SHOIST_GX", 12),
+    ("protenix", "_DIT_SHOIST_LOFI", True),
+    ("protenix", "_DIT_SHOIST_FP32", False),
+    ("protenix", "_DIT_SHOIST_SBW", 8),
+    ("tenstorrent", "_DIT_GRES_LOFI", True),
+    ("tenstorrent", "_DIT_QKVG_LOFI", True),
+    ("tenstorrent", "_SDPA32_Q64", True),
+    ("tenstorrent", "_SDPA32_K512_ANY", True),
+    ("tenstorrent", "_ADALN_G1_FAST", True),
+    ("tenstorrent", "_ADALN_FSIG", True),
+    ("triatt_ln", "LN_FIDELITY", ttnn.MathFidelity.LoFi),
+    ("triatt_ln", "LN_OP_FID", "HiFi2"),
+    ("triatt_ln", "BIAS_B8", False),
+    ("triatt_ln", "BIAS_B8_MULTI", True),
+    ("triatt_ln", "LN_BLK", 4),
+    ("triatt_ln", "BBLK", 4),
+    ("triatt_ln", "LN_FAST", True),
+    ("triatt_ln", "R_PACE", 4),
+    ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
+    ("triatt_sdpa_tail", "FAST_RECIP", 1),
+    ("triatt_sdpa_tail", "MAX_S", 1024),
+    ("triatt_sdpa_tail", "PACK_H16_EXTRA", True),
+    ("triatt_sdpa_tail", "WO_B8", True),
+    ("triatt_sdpa_tail", "ZT_NCRISC_TILES", 3),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
+    ("trimul_tail", "T2_LN_BLK", 4),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_WSTREAM", 2),
+    ("trimul_tail", "T1_XN8", True),
+    ("trimul_tail", "T1_L1_FRAC", 0.95),
+    ("trimul_tail", "T1_WS_XN8", True),
+    ("trimul_tail", "T1_WS_QC", 4),
+    ("trimul_tail", "T1_WS_IL", 16),
+    ("trimul_tail", "T1_LN_FID", "LoFi"),
+    ("trimul_tail", "T1_WFL", 1),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("trimul_tail", "T2_GPACE", 4),
+    ("trimul_tail", "T2_WPACE", 4),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_SBW", 4),
+    ("trimul_tail", "T2_DROP_VAR", 1),
+    ("trimul_tail", "T2_RETILE_BATCH", 1),
+    ("trimul_tail", "T2_WMC_512", True),
+    ("trimul_tail", "T2_RT_ALIAS", 1),
+    ("trimul_tail", "T2_Z8_FP32", 1),
+    ("trimul_tail", "T2_MV_CACHE", True),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("pair_swiglu_ws", "HS_LN_FAST", True),
+    ("pair_swiglu_ws", "HS_PIPE", 1),
+    ("protenix", "Trunk.PF_TRACE", True),
+    ("protenix", "Trunk.PF_TRACE_NOCLONE", True),
+    ("triatt_ln", "LN_MMRED_FAST", True),
+    ("triatt_ln", "L1_OUTS", "b"),
+    ("triatt_ln", "MIN_FREE_L1", 400000),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+)
+def _apply_bh_fast_knobs():
+    import importlib
+    for _mod, _attr, _val in _OPENDDE_BH_FAST_KNOBS:
+        _obj = importlib.import_module(f"tt_bio.{_mod}")
+        if "." in _attr:
+            _cls, _name = _attr.split(".", 1)
+            _obj = getattr(_obj, _cls)
+            _attr = _name
+        setattr(_obj, _attr, _val)
 BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F - WH_FAST_G11) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
-                  | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X)
-                  - {"ws_chain", "ws_ln", "triatt_ln_b8", "triatt_ln_b8g"})
+                  | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X | BH_FAST_BXF3X)
+                  - {"ws_chain", "ws_ln"})
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per
@@ -944,6 +1037,8 @@ class OpenDDE:
         import tt_bio.tenstorrent as _TT
         wh = _TT.is_wormhole()
         self._fast = bool(_TT._FAST_MODE)
+        if not wh and self._fast:
+            _apply_bh_fast_knobs()
         self._levers = _TT.model_levers(NORMAL_LEVERS if wh else BH_NORMAL_LEVERS,
                                         WH_FAST_LEVERS if wh else BH_FAST_LEVERS, spec=levers)
         with _TT.levers(self._levers):
@@ -1200,10 +1295,11 @@ class OpenDDE:
         # z_trunk is single-member (freed right after expand_and_refine) and fold_many
         # parks z_base via place_by_reserve before the next member starts, so gate
         # dev_z_seam on the single-member footprint rather than multiplying by B.
+        _dz_cap = _T.concat_host_bytes() if ((_DEV_Z_FULL or os.environ.get("TT_BIO_DEV_Z_FULL", "0") == "1") and not _T.is_wormhole()) else (_T.concat_host_bytes() // 8)
         dev_z_ok = (dev_z_budget == 1) or (
             nt_est >= 128
-            and nt_est * nt_est * int(self.config["c_z"]) * 2 * 8
-            <= _T.concat_host_bytes()
+            and nt_est * nt_est * int(self.config["c_z"]) * 2
+            <= _dz_cap
         )
         want_dev_z = (key is None and return_confidence
                       and P.confidence_head.device_confidence_enabled() and dev_z_ok)
@@ -1356,6 +1452,10 @@ class OpenDDE:
             auxs.append(aux)
         merged = merge_conds(P.diffusion, conds)
         N = int(conds[0]["c_l"].shape[0])
+        merged["_same_n_real"] = all(a["N"] == auxs[0]["N"] for a in auxs)
+        from .protenix import _free_merged_conds
+        _free_merged_conds(merged, conds)
+        conds.clear()
         coords = edm_sample(P.diffusion, merged, N, n_step=n_step, multiplicity=B,
                             max_parallel_samples=B, member_seeds=member_seeds,
                             trace=trace, progress_fn=progress_fn)

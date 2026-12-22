@@ -413,7 +413,11 @@ void kernel_main() {
     constexpr uint32_t cb_fc2 = cb_x;
 #endif
     // The gate multiply keeps HiFi4 whatever the matmuls run at: at HiFi2 it would drop the gate's low bits.
+#ifdef WS_MUL_LOFI
+    constexpr auto mul_fidelity = MathFidelity::LoFi;
+#else
     constexpr auto mul_fidelity = MathFidelity::HiFi4;
+#endif
     if (count == 0) {
         return;
     }
@@ -477,6 +481,9 @@ void kernel_main() {
         ln_prologue::layer_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
 #endif
         cb_push_back(cb_x, KT);
+#ifdef WS_HS_X8
+        pack_reconfig_data_format(cb_gate);
+#endif
 #if defined(WS_PACK_SILU) && defined(WS_PSILU_NOSTALL)
         // WS_LN's rsqrt_tile_init on MATH shares the SFPU constant/LReg file; reload once per row after LN packs cb_x.
 #ifdef WS_SILU_LUT2

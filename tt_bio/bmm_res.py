@@ -237,10 +237,42 @@ def _bh_dram_512_c448_b1(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: Blackhole 512 b1 c_z=512 ([1, 512, 512, 512] bfp8, 12x10=120 cores, OpenDDE v2) split-B configs
+#: from bxf-ddev2-3x bench_bmm.py (.33, 160 W, 20 reps, torch.equal bit-exact):
+#:   tri_out rot=True:  1.124 -> 1.023 ms (418.0 GB/s, -0.101 ms/call)
+#:   tri_in  rot=True:  1.266 -> 1.061 ms (403.4 GB/s, -0.205 ms/call)
+def _bh_dram_512_c512_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 8,
+            "tail_split": 2,
+            "a_depth": 16,
+            "a_bulk": True,
+            "ta_rows": 8,
+            "out_depth": 4,
+            "out_batch": True,
+            "b_pace": 16,
+            "a_pace": 32,
+            "b_ovlp": True,
+            "m2n2": True,
+            "a_first": True,
+            "defer_bwait": True,
+        }
+    return {
+        "b_split_cols": 6,
+        "tail_split": 2,
+        "a_depth": 4,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "m2n2": True,
+    }
+
+
 BH_DRAM_CFG: dict = {
     (4, 256, 512, 512): _bh_dram_512_b4,
     (1, 320, 512, 512): _bh_dram_512_c320_b1,
     (1, 448, 512, 512): _bh_dram_512_c448_b1,
+    (1, 512, 512, 512): _bh_dram_512_c512_b1,
     (1, 256, 512, 512): _bh_dram_512_b1,
 }
 

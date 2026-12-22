@@ -72,12 +72,13 @@ if [[ "$MODEL" == "both" || "$MODEL" == "opendde-v2" ]]; then
   next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_bres_ext "$DD_W3" "TT_BIO_BRES_WH_EXT=1"
   next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_t2_pace "$DD_W3" "TT_BIO_BRES_WH_EXT=1 TT_BIO_MOD_ATTRS=tt_bio.trimul_tail:T2_XPACE=2,T2_GPACE=2,T2_WPACE=2,T2_LN_BLK=4"
   next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_t2_fused "${DD_W3}+trimul_ln_fused" "TT_BIO_BRES_WH_EXT=1 TT_BIO_MOD_ATTRS=tt_bio.trimul_tail:T2_LN_BATCH=True,T2_LN_FUSED=3,T2_LN_BLK=4"
-  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_hs_fix "${DD_W3}+ws_hsplit+ws_hsplit_mmred" "TT_BIO_MOD_ATTRS=tt_bio.pair_swiglu_ws:WS_LN_BLK=4,WS_LN_FAST=True"
+  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_hs_c5 "${DD_W3}+ws_hsplit+ws_hsplit_mmred" "TT_BIO_MOD_ATTRS=tt_bio.pair_swiglu_ws:WS_LN_BLK=4,WS_LN_FAST=True,HS_LN_FAST=True,HS_PIPE=1,HS_WBLK=4,HS_TAIL_WMC=True,HS_LUT2=True"
   next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_pf_trace "$DD_W3" "TT_BIO_PTX_PF_TRACE=1 TT_BIO_PTX_PF_TRACE_WH=1 TT_BIO_PTX_CYCLE0_ZERO=1"
-  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_wstream "${DD_W3}+triatt_ln_b8+triatt_ln_b8g" "TT_BIO_MOD_ATTRS=tt_bio.triatt_ln:W_STREAM=True,WS_BUFS=2,BBLK=4"
-  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_ta_tail "$DD_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_sdpa_tail:WO_B8=True,READ_PACE=16"
-  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_kv_chain "$DD_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_sdpa:KV_CHAIN['wormhole']=True"
-  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_pbfp8z "${DD_W3}+pair_bfp8z+trimul_t2pk+t2_wh_h3_m4+t2_sig_lut2+t2_ln_fold_gb" "TT_BIO_BRES_WH_EXT=1"
+  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_wstream "${DD_W3}+triatt_ln_b8+triatt_ln_b8g" "TT_BIO_MOD_ATTRS=tt_bio.triatt_ln:W_STREAM=True,WS_BUFS=2,BBLK=4,MV_CACHE=True"
+  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_ta_c5 "$DD_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_ln:LN_MMRED_FAST=True,MV_CACHE=True,BBLK=4;tt_bio.triatt_sdpa_tail:GATE_LUT2=True,WO_B8=True,READ_PACE=8"
+  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_kv_chain "$DD_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_sdpa:KV_CHAIN[wormhole]=True"
+  # pair_bfp8z intentionally excluded (dropped from BH_FAST_BXF3X in 36c96b9605 after S11 9W3L regression).
+  next_chip; run_arm "$NEXT_CHIP" opendde-v2 s5_dd_t12_c5 "${DD_W3}+trimul_t2pk+t2_wh_h3_m4+t2_sig_lut2+t2_ln_fold_gb" "TT_BIO_BRES_WH_EXT=1 TT_BIO_MOD_ATTRS=tt_bio.trimul_tail:T1_WS_QC=4,T1_WS_IL=16,T1_WFL=1,T1_PSIG_NOSTALL=True,T2_STAGE_DBL=True,T2_RD_GZ=1,T2_PSIG_FIRST=True,T2_WOVERLAP=True,T2_WMC_512=True,T2_MV_CACHE=True,T2_XPACE=4,T2_GPACE=4,T2_WPACE=4"
   wait_batch || true
 fi
 
@@ -87,12 +88,13 @@ if [[ "$MODEL" == "both" || "$MODEL" == "mol1" ]]; then
   next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_b8_drop24 "$M1_W3" "TT_BIO_MOL1_WH_TAIL_DROP_START=24"
   next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_b8_drop28 "$M1_W3" "TT_BIO_MOL1_WH_TAIL_DROP_START=28"
   next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_t2_fused "${M1_W3}+trimul_ln_fused" "TT_BIO_MOD_ATTRS=tt_bio.trimul_tail:T2_LN_BATCH=True,T2_LN_FUSED=3,T2_LN_BLK=4"
-  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_hs_eq20 "${M1_W3}+ws_hsplit+ws_hsplit_mmred" "TT_BIO_MOD_ATTRS=tt_bio.pair_swiglu_ws:HSPLIT_EQUAL_H=20,WS_LN_BLK=4,WS_LN_FAST=True"
+  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_hs_c5 "${M1_W3}+ws_hsplit+ws_hsplit_mmred" "TT_BIO_MOD_ATTRS=tt_bio.pair_swiglu_ws:HSPLIT_EQUAL_H=20,WS_LN_BLK=4,WS_LN_FAST=True,HS_LN_FAST=True,HS_PIPE=1,HS_WBLK=4,HS_TAIL_WMC=True,HS_LUT2=True"
   next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_pf_trace "$M1_W3" "TT_BIO_PTX_PF_TRACE=1 TT_BIO_PTX_PF_TRACE_WH=1 TT_BIO_PTX_CYCLE0_ZERO=1"
-  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_wstream "$M1_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_ln:W_STREAM=True,WS_BUFS=2,BBLK=4"
-  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_ta_tail "$M1_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_sdpa_tail:WO_B8=True,READ_PACE=16"
+  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_wstream "$M1_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_ln:W_STREAM=True,WS_BUFS=2,BBLK=4,MV_CACHE=True"
+  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_ta_c5 "$M1_W3" "TT_BIO_MOD_ATTRS=tt_bio.triatt_ln:LN_MMRED_FAST=True,MV_CACHE=True,BBLK=4;tt_bio.triatt_sdpa_tail:GATE_LUT2=True,WO_B8=True,READ_PACE=8"
   next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_t1_push "${M1_W3}+trimul_t1_gwrp4+trimul_t1_wpair+trimul_t1_xn8+trimul_sig_lut2+trimul_skip_ones_mask+t1_lut2z_ns" ""
-  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_pbfp8z "${M1_W3}+pair_bfp8z+trimul_t2pk+t2_wh_h3_m4+t2_sig_lut2+t2_ln_fold_gb" "TT_BIO_BRES_WH_EXT=1"
+  # pair_bfp8z intentionally excluded (dropped from BH_FAST_BXF3X in 36c96b9605 after S11 9W3L regression).
+  next_chip; run_arm "$NEXT_CHIP" mol1 s5_m1_t12_c5 "${M1_W3}+trimul_t1_wstream+trimul_t2pk+t2_wh_h3_m4+t2_sig_lut2+t2_ln_fold_gb" "TT_BIO_BRES_WH_EXT=1 TT_BIO_MOD_ATTRS=tt_bio.trimul_tail:T1_WS_QC=4,T1_WS_IL=16,T1_WFL=1,T1_PSIG_NOSTALL=True,T2_STAGE_DBL=True,T2_RD_GZ=1,T2_PSIG_FIRST=True,T2_WOVERLAP=True,T2_WMC_512=True,T2_MV_CACHE=True,T2_XPACE=4,T2_GPACE=4,T2_WPACE=4"
   wait_batch || true
 fi
 
