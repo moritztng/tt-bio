@@ -73,6 +73,9 @@ BIAS_HEADS = {"wormhole": True, "blackhole": True}
 import os as _os
 #: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
 BIAS_B8 = _os.environ.get("TT_BIO_TRIATT_LN_BIAS_B8", "0") == "1"
+BIAS_B8_MULTI = False
+MV_CACHE = False
+_LCF_CACHE = {}
 #: allow TR (transposed=True) on bfloat8_b x (bit-exact: row k -> row q preserves face exps)
 TR_B8 = _os.environ.get("TT_BIO_TRIATT_TR_B8", "0") == "1"
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
@@ -140,6 +143,8 @@ L1_NO_HP = True
 MIN_FREE_L1 = 650_000
 #: optional bench/lever override for compute math_fidelity (None keeps caller ckc)
 LN_FIDELITY = None
+LN_OP_FID = None
+LN_MMRED_FAST = False  # opt-in: LN_MMRED + LN_FAST_MEAN + LN_FAST_VAR + LN_FUSE_RSTD on layer_norm_row
 
 
 def _reject(why, x):
@@ -243,6 +248,15 @@ def _tt():
 
 
 def _lcf(dev):
+    if MV_CACHE or _os.environ.get("TT_BIO_TLN_MV_CACHE", "0") == "1":
+        k = dev.id()
+        v = _LCF_CACHE.get(k)
+        if v is not None:
+            return v
+        lcf = ttnn.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+        v = min(lcf) if isinstance(lcf, (list, tuple)) else lcf
+        _LCF_CACHE[k] = v
+        return v
     lcf = ttnn.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
     return min(lcf) if isinstance(lcf, (list, tuple)) else lcf
 
@@ -375,6 +389,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         + ([("ABL_RW", "1")] if ABL & 16 else [])
         + ([("R_PACE", str(r_pace))] if r_pace else [])
         + ([("W_MCAST", "1")] if mcast else [])
+        + ([("LN_MMRED", "1")] if (LN_MMRED_FAST and mb == 1) else [])
         + [("HM", "1")] * bool(hm) + [("TR_B8", "1")] * bool(tr and x.dtype == ttnn.bfloat8_b),
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
@@ -391,7 +406,9 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
         defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8)
-        + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else []),   # RNE off: pack truncates, as T1 ships
+        + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else [])
+        + ([(k, f"MathFidelity::{LN_OP_FID}") for k in ("LN_RFID", "LN_QFID", "LN_CFID", "LN_GFID")] if LN_OP_FID else [])
+        + ([("LN_MMRED", "1"), ("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_FUSE_RSTD", "1"), ("LN_EPS_BITS", f"0x{eps_bits:08x}")] if (LN_MMRED_FAST and mb == 1) else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw, w.dtype), _cb(1, core_grid, max(2, mb) * kt), _cb(2, core_grid, c2, outs[0].dtype),
@@ -520,7 +537,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     STATS[4] += bool(hm)
     b_l1 = "b" in l1_set
     hb8 = False
-    if BIAS_B8 and hm and cols and nq == 4 * H and plan[0] == 1 and plan[1] == 4 * H + 1 and not b_l1:
+    if BIAS_B8 and hm and cols and nq == 4 * H and (BIAS_B8_MULTI or (plan[0] == 1 and plan[1] == 4 * H + 1)) and not b_l1:
         _m = (shp[0] * shp[1]) // TILE
         _fine = FINE_SPLIT[arch]
         _split = unit_split(_m, (grid[0] * grid[1]) // plan[0], _fine, False)
@@ -570,7 +587,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
            str(x.padded_shape), str(w.padded_shape), H, tag,
            tuple(grid), ckc, float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT,
            tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm, bool(hb8), r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast)
+           _hp(outs, H, MT), hm, bool(hb8), r_pace, bg_cpu, mb, BBLK if mb > 1 else 0, mcast, LN_FIDELITY, LN_OP_FID, bool(LN_MMRED_FAST))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw,

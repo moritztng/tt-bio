@@ -74,6 +74,14 @@ WEIGHTS_MCAST = True
 WFL = True  # writer uses noc_async_writes_flushed() per row + one final barrier (bit-exact)
 WS_LN_BLK = 1
 WS_LN_FAST = False
+HS_LUT2 = False
+HS_X8 = False
+HS_LNFID = ""
+HS_MUL_LOFI = False
+HS_TAIL_WMC = False
+HS_WBLK = 1
+HS_PIPE = 0
+HS_LN_FAST = False  # opt-in: LN_FAST_MEAN + LN_FAST_VAR + LN_FUSE_RSTD (-0.192 ms/call, PCC=0.999987)  # opt-in: pre-post P_READY before X_VALID/relay + stream WS_HS_LAST writes
 WS_ACT8 = False
 WS_OPT = True  # BH I/O + scheduling opts (nostall/stagger/merge_rd/rd_pace); False for A/B
 
@@ -829,19 +837,44 @@ def hs_layout(gx, gy, n, wmc=False):
         nb = gy // n
         tail = [(cx, cy) for cy in range(nb * n, gy) for cx in range(gx)]
         groups = [[(cx, b * n + j) for j in range(n)] for b in range(nb) for cx in range(gx)]
+        if (HS_TAIL_WMC or os.environ.get("TT_BIO_HS_TAIL_WMC", "0") == "1") and gx >= n and gx % n == 0 and gy > nb * n:
+            tw = gx // n
+            groups += [[(j * tw + k, nb * n + r) for j in range(n)] for r in range(gy - nb * n) for k in range(tw)]
+            if len(groups) == total:
+                return groups, []
         groups += [tail[k * n:(k + 1) * n] for k in range(len(tail) // n)]
         if len(groups) == total:
             return groups, tail[len(tail) // n * n:]
     return [raster[k * n:(k + 1) * n] for k in range(total)], raster[total * n:]
 
 
-def _hs_wmc_args(device, c, gx, n, nb):
+def _hs_wmc_args(device, c, gx, gy, n, nb, tail_wmc=False):
     """hs_reader.cpp's WS_HS_WMC args for logical core c: [1, 1, x0, y0, x1, y1, gx - 1] for the first core of a band
     row (it reads the chunk and multicasts it along the row), [2, sender] for the row's other cores, [0] (read
     alone) outside the bands. All seven long: the program cache holds every core of a kernel at its longest args."""
-    if c[1] >= nb * n or gx == 1:
-        return [0] * 7
     phys = lambda x, y: device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
+    if c[1] >= nb * n:
+        if not (tail_wmc and gx >= n and gx % n == 0 and gy > nb * n):
+            return [0] * 7
+        tw = gx // n
+        j = c[0] // tw
+        x0l, x1l = j * tw, (j + 1) * tw - 1
+        y0l, y1l = nb * n, gy - 1
+        nd = tw * (gy - nb * n) - 1
+        if nd <= 0:
+            return [0] * 7
+        ps = [phys(lx, ly) for ly in range(y0l, y1l + 1) for lx in range(x0l, x1l + 1)]
+        xs = [p.x for p in ps]; ys = [p.y for p in ps]
+        s = phys(x0l, y0l); e = phys(x1l, y1l)
+        if not (s.x == min(xs) and s.y == min(ys) and e.x == max(xs) and e.y == max(ys)):
+            return [0] * 7
+        if (e.x - s.x + 1) * (e.y - s.y + 1) != nd + 1:
+            return [0] * 7
+        if c[0] == x0l and c[1] == y0l:
+            return [1, 1, s.x, s.y, e.x, e.y, nd]
+        return [2, (s.x << 16) | s.y] + [0] * 5
+    if gx == 1:
+        return [0] * 7
     s = phys(0, c[1])
     if c[0]:
         return [2, (s.x << 16) | s.y] + [0] * 5
@@ -850,7 +883,7 @@ def _hs_wmc_args(device, c, gx, n, nb):
 
 
 def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
-              rings=None, mmred=False, out_dt=None, out=None):
+              rings=None, mmred=False, out_dt=None, out=None, x8=False, wblk=1, tail_wmc=False, pipe=0):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
@@ -880,7 +913,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
             prev = noc(grp[j - 1]) if j else 0
             nxt = noc(grp[j + 1]) if j < n - 1 else 0
             rd, cp, wr = args[role]
-            rd[c.x][c.y] = [first, cnt, j, prev, nxt] + (_hs_wmc_args(device, layout[k][j], g.x, n, nb) if wmc else [])
+            rd[c.x][c.y] = [first, cnt, j, prev, nxt] + (_hs_wmc_args(device, layout[k][j], g.x, g.y, n, nb, tail_wmc=tail_wmc) if wmc else [])
             cp[c.x][c.y] = [first, cnt]
             wr[c.x][c.y] = [first, cnt, nxt]
         first += cnt
@@ -903,12 +936,12 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     odt = xdt if out_dt is None else out_dt
     cbs = [cb(W12_CB, kt * 2 * h, wdtype, allc), cb(W3_CB, h * ct, wdtype, allc), cb(GATE_CB, 2 * _SW, b16, allc)]
     fr = crs["first"]
-    cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, dr * kt, xdt, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
+    cbs += [cb(X_CB, kt, ttnn.bfloat8_b if x8 else b16, fr), cb(XRAW_CB, dr * kt, xdt, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
             cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 4, f32, fr), cb(_HS_TOK_CB, 1, b16, fr), cb(HID_CB, h, b16, fr)]
     cbs += [cb(i, kt if m is None else m, f32, fr) for i, m in LN_F32_CBS]
     for r in ("mid", "last"):
         if r in crs:
-            cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
+            cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, ttnn.bfloat8_b if x8 else b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
                     cb(OUT_CB, 4 * (1 + seed), f32, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, odt, crs[r])]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
     scaler = (inv << 16) | inv
@@ -919,7 +952,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     wct = [kt, ct, dx, dp] + acc(x if out is None else out)
     src = lambda name: str(KERNEL_DIR / name)  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
-    base = ([] if not pack_silu else [("WS_PACK_SILU", "1")]) + list(defines)
+    base = ([] if not pack_silu else [("WS_PACK_SILU", "1")]) + ([("WS_HS_X8", "1")] if x8 else []) + ([("WS_HS_WBLK", str(wblk))] if wblk > 1 else []) + list(defines)
     # LN_FIDELITY: the prologue's multiplies at HiFi4 whatever the matmuls run at (ln_prologue.hpp); at HiFi2 the
     # hsplit's update error vs float64 was 1.6x the separate ttnn.layer_norm's, at HiFi4 below it. The two row
     # reductions run at HiFi2 (LN_RFID): their srcB is the 1/K scaler, a power of two, so the low passes add zero and
@@ -937,7 +970,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
             cdefs[r] = [d for d in cdefs[r] if d[0] != "WS_RES32"] + [("WS_HS_SEED", "1")]
     kernels = []
     for r, where in crs.items():
-        tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else [])
+        tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else []) + ([("HS_PIPE", str(pipe))] if pipe else []) + ([("WS_HS_WBLK", str(wblk))] if (pipe and wblk > 1) else [])
         tag += [d for d in defines if d[0] == "LN_MMRED"] + ([("LN_MMRED", "1")] if mmred else [])   # whole 1/K tile
         rd, cp, wr = args[r]
         rct_r = rct + (acc(ln[0]) + acc(ln[1]) if r == "first" else [])
@@ -979,14 +1012,33 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     pack_silu = pack_silu and silu_poly in (1, 2)
     from .tenstorrent import lever
     wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed"), lever("ws_hsplit_mmred")
+    x8 = HS_X8 or os.environ.get("TT_BIO_HS_X8", "0") == "1"
+    wblk = int(os.environ.get("TT_BIO_HS_WBLK", str(HS_WBLK)) or HS_WBLK)
+    tail_wmc = HS_TAIL_WMC or os.environ.get("TT_BIO_HS_TAIL_WMC", "0") == "1"
+    pipe = int(os.environ.get("TT_BIO_HS_PIPE", str(HS_PIPE)) or HS_PIPE)
+    extra = list(defines)
+    if (HS_LUT2 or os.environ.get("TT_BIO_HS_LUT2", "0") == "1") and not any(k == "WS_SILU_LUT2" for k, _ in extra):
+        extra.append(("WS_SILU_LUT2", "1"))
+    if (HS_MUL_LOFI or os.environ.get("TT_BIO_HS_MUL_LOFI", "0") == "1") and not any(k == "WS_MUL_LOFI" for k, _ in extra):
+        extra.append(("WS_MUL_LOFI", "1"))
+    lnf = os.environ.get("TT_BIO_HS_LNFID", HS_LNFID)
+    if lnf and not any(k == "LN_FIDELITY" for k, _ in extra):
+        extra.append(("LN_FIDELITY", f"MathFidelity::{lnf}"))
+    if (HS_LN_FAST or os.environ.get("TT_BIO_HS_LN_FAST", "0") == "1") and mmred:
+        import struct as _st
+        _eb = _st.unpack("<I", _st.pack("<f", float(ln[2])))[0]
+        for _k, _v in (("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_FUSE_RSTD", "1"), ("LN_EPS_BITS", f"0x{_eb:08x}")):
+            if not any(k == _k for k, _ in extra):
+                extra.append((_k, _v))
+    defines = tuple(extra)
     odt = x.dtype if out_dtype is None else out_dtype
     out = x if odt == x.dtype else ttnn.allocate_tensor_on_device(
         x.shape, odt, x.layout, device, x.memory_config())
     key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, x.dtype, odt, silu_poly, float(ln[2]), pack_silu, wmc,
-           seed, tuple(defines), rings, mmred)
+           seed, defines, rings, mmred, x8, wblk, tail_wmc, pipe)
     if key not in _CACHE:
         _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
-                                defines, rings, mmred, out_dt=odt, out=out)
+                                defines, rings, mmred, out_dt=odt, out=out, x8=x8, wblk=wblk, tail_wmc=tail_wmc, pipe=pipe)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:

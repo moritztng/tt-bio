@@ -635,6 +635,12 @@ MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MO
 # B=4 fold_many 8.198 -> 7.951 s/fold (2.782x vs 8x A100). Evidence: state/bxf/MOL1-25X.md.
 _DIT_MC_LOFI = False
 _DIT_FC12G_W8 = False
+_DIT_FC12G_LOFI = False
+_DIT_SHOIST_GX = 0
+_DIT_SHOIST_LOFI = False
+_DIT_SHOIST_FP32 = None
+_DIT_SHOIST_SBW = 4
+_DIT_SHOIST_W8 = False
 _ZB_BF16 = False
 _MOL1_BH_FAST_3X = frozenset({
     "dit_bias8", "dit_cond_l1", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
@@ -3145,8 +3151,8 @@ class DiffusionModule(_KeyedWeights):
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
                           else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and _T.lever("dit_lofi")
-                                                     and (_DIT_MC_LOFI or os.environ.get("TT_BIO_DIT_MC_LOFI") == "1"))
+                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and (_DIT_FC12G_LOFI or os.environ.get("TT_BIO_DIT_FC12G_LOFI") == "1"
+                                                     or (_T.lever("dit_lofi") and (_DIT_MC_LOFI or os.environ.get("TT_BIO_DIT_MC_LOFI") == "1"))))
                           else (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                                 else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4)))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
@@ -3214,9 +3220,22 @@ class DiffusionModule(_KeyedWeights):
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
         dt = s_t.dtype
+        _sh_w8 = _DIT_SHOIST_W8 or os.environ.get("TT_BIO_DIT_SHOIST_W8", "0") == "1"
+        _sh_lofi = _DIT_SHOIST_LOFI or os.environ.get("TT_BIO_DIT_SHOIST_LOFI", "0") == "1"
         w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
         w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
         ckc = self._dit_lp.ckc if w8 else self._dit_ckc
+        w8 = w8 or (_sh_w8 and not _T.is_wormhole())
+        if _sh_lofi and not _T.is_wormhole():
+            _sh_fp32_env = os.environ.get("TT_BIO_DIT_SHOIST_FP32", "")
+            _sh_fp32 = (bool(getattr(ckc, "fp32_dest_acc_en", True)) if _DIT_SHOIST_FP32 is None else bool(_DIT_SHOIST_FP32)) if _sh_fp32_env == "" else (_sh_fp32_env == "1")
+            _sh_pl1_env = os.environ.get("TT_BIO_DIT_SHOIST_PL1", "")
+            _sh_pl1 = bool(getattr(ckc, "packer_l1_acc", True)) if _sh_pl1_env == "" else (_sh_pl1_env == "1")
+            ckc = ttnn.init_device_compute_kernel_config(
+                self.dev.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=bool(getattr(ckc, "math_approx_mode", False)),
+                fp32_dest_acc_en=_sh_fp32,
+                packer_l1_acc=_sh_pl1)
         s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
         s_in_hat = ttnn.typecast(s_hat, ttnn.bfloat16) if (w8 and s_hat.dtype != ttnn.bfloat16) else s_hat
         s_in_t = ttnn.typecast(s_t, ttnn.bfloat16) if (w8 and s_t.dtype != ttnn.bfloat16) else s_t
@@ -3228,11 +3247,17 @@ class DiffusionModule(_KeyedWeights):
             # ttnn.linear's own schedule reads these [N, 384] x [384, 36864] at ~57 GB/s; a 2 x 16 tile block per core
             # runs 2.2x (fp32) / 2.0x (bf16) faster at the same fidelity and the same float64 error (shm2, WH). K block 1
             # only: minimal_matmul returned elements off by 4-8 at fp32 with K block >= 2 and at bf16 with K block 12.
-            gx, gy = min(_T.COMPUTE_GRID_MAIN[0], 8), _T.COMPUTE_GRID_MAIN[1]
-            # minimal_matmul on [N, 384] x [384, 36864] is bit-identical across gy but varies across gx (8 vs 10 vs 11);
-            # capping gx at 8 keeps dit_shoist_mm grid-neutral across every BH/WH part (8x8..13x10) at ~0.01 ms/call.
-            cfg = ttnn.MinimalMatmulConfig(M_block_size=2, K_block_size=1,
-                                           N_block_size=16, subblock_h=1, subblock_w=4,
+            _gx_env = int(os.environ.get("TT_BIO_DIT_SHOIST_GX", str(_DIT_SHOIST_GX)) or _DIT_SHOIST_GX)
+            _gy_env = int(os.environ.get("TT_BIO_DIT_SHOIST_GY", "0") or 0)
+            _nb_env = int(os.environ.get("TT_BIO_DIT_SHOIST_NB", "16") or 16)
+            _mb_env = int(os.environ.get("TT_BIO_DIT_SHOIST_MB", "2") or 2)
+            _sbh_env = int(os.environ.get("TT_BIO_DIT_SHOIST_SBH", "1") or 1)
+            _sbw_env = int(os.environ.get("TT_BIO_DIT_SHOIST_SBW", str(_DIT_SHOIST_SBW)) or _DIT_SHOIST_SBW)
+            _kb_env = int(os.environ.get("TT_BIO_DIT_SHOIST_KB", "1") or 1)
+            gx = min(_T.COMPUTE_GRID_MAIN[0], _gx_env) if _gx_env > 0 else min(_T.COMPUTE_GRID_MAIN[0], 8)
+            gy = min(_T.COMPUTE_GRID_MAIN[1], _gy_env) if _gy_env > 0 else _T.COMPUTE_GRID_MAIN[1]
+            cfg = ttnn.MinimalMatmulConfig(M_block_size=_mb_env, K_block_size=_kb_env,
+                                           N_block_size=_nb_env, subblock_h=_sbh_env, subblock_w=_sbw_env,
                                            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
             lin = lambda x, w, b=None, act=None, dt=dt: ttnn.experimental.minimal_matmul(  # noqa: E731
                 x, w, bias_tensor=b, compute_kernel_config=ckc, dtype=dt, config=cfg,
@@ -3249,7 +3274,8 @@ class DiffusionModule(_KeyedWeights):
 
     def _dit_shoist_weights(self, dt):
         """`_dit_shoist`'s five device weights at `dt` (bfp8 matrices under `dit_lp_w8`), uploaded once."""
-        w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
+        _sh_w8 = _DIT_SHOIST_W8 or os.environ.get("TT_BIO_DIT_SHOIST_W8", "0") == "1"
+        w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole())
         ck = (dt, w8)
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if ck not in ws:
