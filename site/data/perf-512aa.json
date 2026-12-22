@@ -172,12 +172,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 6.164,
+          "s_per_fold": 5.989,
           "n": 4,
-          "spread_pct": 1.62,
+          "spread_pct": 2.8,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main ce7d4d74c, ttnn 0.68.0, qb1 p150a card 2",
-          "when": "2026-12-21T01:39:16Z",
+          "versions": "tt-bio main 80883d784, ttnn 0.68.0, qb1 p150a card 0",
+          "when": "2026-12-22T06:48:02Z",
           "parity": "Passes all 6 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 4.168,
@@ -751,12 +751,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 6.82,
+          "s_per_fold": 6.66,
           "n": 4,
-          "spread_pct": 3.09,
+          "spread_pct": 3.32,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main d4b9e27d0, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-12-21T23:17:13Z",
+          "versions": "tt-bio main 80883d784, ttnn 0.68.0, qb1 p150a card 0",
+          "when": "2026-12-22T07:00:12Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 3.196,
@@ -856,12 +856,12 @@
           "when": "2026-12-21T02:39:09Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 6.809,
+            "s_per_fold": 6.654,
             "n": 4,
-            "spread_pct": 14.11,
+            "spread_pct": 1.67,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main b5302c5a8, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-20T10:56:44Z"
+            "versions": "tt-bio main 80883d784, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-22T06:55:14Z"
           }
         },
         "h200": {
@@ -1000,12 +1000,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_design": 19.286,
+            "s_per_design": 18.81,
             "n": 4,
-            "spread_pct": 5.62,
+            "spread_pct": 8.47,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 970596c0e + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-22T02:38:22Z",
+            "versions": "tt-bio main 80883d784 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-22T07:36:58Z",
             "fast": {
               "s_per_design": 19.488,
               "n": 4,
@@ -1548,13 +1548,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.06568,
+            "s_per_batch": 0.06767,
             "n": 7,
-            "spread_pct": 12.79,
+            "spread_pct": 50.23,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main d4b9e27d0, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-21T23:40:44Z",
+            "versions": "tt-bio main 80883d784, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-22T07:45:14Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.06499,
@@ -1857,13 +1857,13 @@
             "versions": "tt-bio main 81c07474e, ttnn None, qb1 p150a card 0",
             "when": "2026-12-15T00:40:20Z",
             "fast": {
-              "s_per_batch": 0.11253,
+              "s_per_batch": 0.11027,
               "n": 7,
-              "spread_pct": 17.08,
+              "spread_pct": 16.03,
               "batch": 7,
               "aiclk_mhz": 1350,
               "versions": "tt-bio main 80883d784, ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-22T06:30:21Z"
+              "when": "2026-12-22T07:57:44Z"
             }
           },
           "h200": {
