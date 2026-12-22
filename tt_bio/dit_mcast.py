@@ -126,7 +126,8 @@ def _grid_8x8(dev):
     return phys_x, phys_y, all_crs
 
 
-def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False):
+def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False,
+                        in_gate=None, in_gate_presig=False):
     """Zero-RTA 3-kernel 64-core (8x8) Wormhole/Blackhole hardware-multicast `resid + gate * (x @ w)`.
     Covers Nt=24 (CW=3 -> 2x3=6 tiles/core) and Mt % 16 == 0 (e.g. 512x768 o_proj / b_to_a).
     Bit-exact with mm_gres (2, 4, 3, 1, 3) when CW=3, KB=4. Returns None if ineligible.
@@ -171,6 +172,16 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
         return None
     nb = Kt // kb
 
+    has_ig = in_gate is not None
+    if has_ig:
+        if (nb > 8 or in_gate.layout != ttnn.TILE_LAYOUT
+                or list(in_gate.padded_shape) != a_sh
+                or in_gate.dtype != x.dtype
+                or in_gate.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+                or (not in_gate_presig and (x.dtype != ttnn.bfloat16 or in_gate.dtype != ttnn.bfloat16))):
+            STATS_GRES[1] += 1
+            return None
+
     mc_out = resid.memory_config() if memory_config is None else memory_config
     if any(m.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for m in
            (x.memory_config(), w.memory_config(), gate_t.memory_config(), resid.memory_config(), mc_out)):
@@ -182,12 +193,16 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
 
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
+    _sig_poly = _sig_poly_on() and sig_gate and sig_bf16
     key = (
-        gen, id(dev), gx, gy, Mt, Kt, Nt, cw, kb, g_stride, bool(sig_gate), bool(sig_bf16),
+        gen, id(dev), gx, gy, Mt, Kt, Nt, cw, kb, g_stride, bool(sig_gate), bool(sig_bf16), bool(_sig_poly),
+        bool(has_ig), bool(in_gate_presig),
         x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
+        in_gate.dtype if has_ig else None,
         x.memory_config().buffer_type, w.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type,
         out.memory_config().buffer_type,
+        in_gate.memory_config().buffer_type if has_ig else None,
         fid, approx, fp32, dst_full,
     )
     prog = _GRES_8X8_CACHE.get(key)
@@ -214,24 +229,40 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
         ]
         if sig_gate:
             cbs.append(_cb(6, all_crs, gate_t.dtype, g_ts, out_tiles * g_ts))
+        if has_ig:
+            ig_bytes = 2 * kb * in0_ts
+            cbs.append(_cb(7, all_crs, x.dtype, in0_ts, ig_bytes))
+            cbs.append(_cb(8, all_crs, in_gate.dtype, in0_ts, ig_bytes))
+            cbs.append(_cb(9, all_crs, x.dtype, in0_ts, ig_bytes))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(4)]
 
         ta_x = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
         ta_g = list(ttnn.TensorAccessorArgs(gate_t).get_compile_time_args())
         ta_r = list(ttnn.TensorAccessorArgs(resid).get_compile_time_args())
+        ta_ig = list(ttnn.TensorAccessorArgs(in_gate).get_compile_time_args()) if has_ig else []
         ta_w = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
         ta_o = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
-        in0_ct = [Kt, kb, nb, Nt, g_stride, m_chunks, cw] + phys_x + phys_y + ta_x + ta_g + ta_r
+        in0_ct = [Kt, kb, nb, Nt, g_stride, m_chunks, cw] + phys_x + phys_y + ta_x + ta_g + ta_r + ta_ig
         in1_ct = [Kt, kb, nb, Nt, m_chunks, cw] + phys_x + phys_y + ta_w + ta_o
         cmp_ct = [kb, nb, m_chunks, cw]
         sig_defs = [("MM_GRES_SIG", "1")] if sig_gate else []
-        cmp_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+        ig_defs = (
+            [("MM_GRES_IN_GATE", "1")] + ([("MM_GRES_IN_GATE_PRESIG", "1")] if in_gate_presig else [])
+            if has_ig else []
+        )
+        in0_defs = sig_defs + ig_defs
+        cmp_defs = (sig_defs
+                    + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+                    + ([("MM_GRES_SIG_POLY", "1")] if _sig_poly else []))
 
+        in0_cras = [x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared]
+        if has_ig:
+            in0_cras.append(in_gate.buffer_address())
         k_in0 = ttnn.KernelDescriptor(
             kernel_source=K_IN0_8X8, core_ranges=all_crs, compile_time_args=in0_ct,
-            common_runtime_args=[x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared],
-            defines=sig_defs,
+            common_runtime_args=in0_cras,
+            defines=in0_defs,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         k_in1 = ttnn.KernelDescriptor(
@@ -239,22 +270,44 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
             common_runtime_args=[w.buffer_address(), out.buffer_address()],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
-        k_cmp = ttnn.KernelDescriptor(
-            kernel_source=K_CMP_8X8, core_ranges=all_crs, compile_time_args=cmp_ct, defines=cmp_defs,
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=fid, fp32_dest_acc_en=fp32, math_approx_mode=approx, dst_full_sync_en=dst_full,
-            ),
+        c_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=fid, fp32_dest_acc_en=fp32, math_approx_mode=approx, dst_full_sync_en=dst_full,
         )
-        prog = ttnn.ProgramDescriptor(kernels=[k_in0, k_in1, k_cmp], cbs=cbs, semaphores=sems)
+        if has_ig:
+            crs_ig = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nb - 1, 7))])
+            k_cmps = [
+                ttnn.KernelDescriptor(
+                    kernel_source=K_CMP_8X8, core_ranges=crs_ig, compile_time_args=cmp_ct,
+                    defines=cmp_defs + ig_defs, config=c_cfg,
+                )
+            ]
+            if nb < 8:
+                crs_rest = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(nb, 0), ttnn.CoreCoord(7, 7))])
+                k_cmps.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=K_CMP_8X8, core_ranges=crs_rest, compile_time_args=cmp_ct,
+                        defines=cmp_defs, config=c_cfg,
+                    )
+                )
+        else:
+            k_cmps = [
+                ttnn.KernelDescriptor(
+                    kernel_source=K_CMP_8X8, core_ranges=all_crs, compile_time_args=cmp_ct,
+                    defines=cmp_defs, config=c_cfg,
+                )
+            ]
+        prog = ttnn.ProgramDescriptor(kernels=[k_in0, k_in1] + k_cmps, cbs=cbs, semaphores=sems)
         _GRES_8X8_CACHE[key] = prog
     else:
-        prog.kernels[0].common_runtime_args = [
-            x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared
-        ]
+        in0_cras = [x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared]
+        if has_ig:
+            in0_cras.append(in_gate.buffer_address())
+        prog.kernels[0].common_runtime_args = in0_cras
         prog.kernels[1].common_runtime_args = [w.buffer_address(), out.buffer_address()]
 
     STATS_GRES[0] += 1
-    return ttnn.generic_op([x, w, gate_t, resid, out], prog)
+    inputs = [x, w, gate_t, resid, in_gate, out] if has_ig else [x, w, gate_t, resid, out]
+    return ttnn.generic_op(inputs, prog)
 
 
 def _grid_120(dev, gx: int, gy: int):
@@ -1988,8 +2041,11 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
 
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
+    _sig_poly = _sig_poly_on() and sig_gate and sig_bf16
+    _silu_poly = _silu_poly_on()
     key = (
         gen, id(dev), gx, gy, m_chunks, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
+        bool(_sig_poly), bool(_silu_poly),
         a.dtype, w2_8.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w2_8.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -2049,6 +2105,10 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("MM_GRES_SIG", "1"))
             if sig_bf16:
                 c_defs.append(("MM_GRES_SIG_BF16", "1"))
+                if _sig_poly:
+                    c_defs.append(("MM_GRES_SIG_POLY", "1"))
+        if _silu_poly:
+            c_defs.append(("FC12G_SILU_POLY", "1"))
         if mul_fpu:
             c_defs.append(("FC12G_MUL_FPU", "1"))
 

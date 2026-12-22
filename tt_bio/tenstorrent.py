@@ -3705,7 +3705,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
         if out is not None:
             DIT_GRES_STATS[0] += 1
             return out
-    if in_gate is not None:
+    if in_gate is not None and not is_wormhole():
         return None
     # 64-core (8x8) Wormhole zero-RTA multicast gated-residual linear (same K_block=4, fp32 DST).
     _gres64_ok = (
@@ -3721,6 +3721,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG, kb=4,
             sig_gate=isinstance(gate, _SigColWin),
             sig_bf16=isinstance(gate, _SigBf16ColWin),
+            in_gate=in_gate,
+            in_gate_presig=in_gate_presig,
         )
         if out is None and lever("dit_10x12") and in_gate is None:
             out = dit_mcast.matmul_gate_add_8x12v3(

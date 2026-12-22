@@ -17,6 +17,7 @@ def main():
     ap.add_argument("--h", type=int, default=1024)
     ap.add_argument("--mu", type=float, default=0.0)
     ap.add_argument("--z-dtype", choices=("bf16", "bfp8"), default="bfp8")
+    ap.add_argument("--mode", choices=("fast", "norm_diag"), default="fast")
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -56,23 +57,38 @@ def main():
         ln_fid="HiFi2", ln_rfid="HiFi2", ln_qfid="HiFi2", ln_cfid="HiFi2", ln_gfid="HiFi2",
         b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=1, bfp8_precise=True,
     )
-    cfgs = [
-        ("wh_base", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)),
-        ("a1_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=1)),
-        ("a2_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=2)),
-        ("a3_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3)),
-        ("a3_j16_c2", dict(cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3)),
-        ("a3_j8_c4", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3)),
-        ("a3_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3)),
-        ("a3_j16_c4_nm", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=False, act8=3)),
-        ("a3_j8_c4_r1", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=1, w_mcast=True, act8=3)),
-        ("a3_j16_c4_r1", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=1, w_mcast=True, act8=3)),
-        ("a0_j16_c2", dict(cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)),
-        ("a0_j8_c4", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=0)),
-        ("a2_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=2)),
-        ("a1_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=1)),
-        ("a3_j16_c4_ln2", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, ln1p=2)),
-    ]
+    if args.mode == "norm_diag":
+        h3 = dict(gate_fid="HiFi3", fc1_fid="HiFi3", fc2_fid="HiFi3", fc3_fid="HiFi3", mean_fid="HiFi3",
+                  ln_fid="HiFi3", ln_rfid="HiFi3", ln_qfid="HiFi3", ln_cfid="HiFi3", ln_gfid="HiFi3")
+        wh_g = dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)
+        cfgs = [
+            ("wh_base_h2_bf16", dict(wh_g)),
+            ("sq_fp32_h2", dict(wh_g, sq_bf16=0)),
+            ("inter_fp32_h2", dict(wh_g, sq_bf16=0, inter_bf16=0)),
+            ("h3_bf16", dict(wh_g, **h3)),
+            ("h3_sq_fp32", dict(wh_g, sq_bf16=0, **h3)),
+            ("h3_inter_fp32", dict(wh_g, sq_bf16=0, inter_bf16=0, **h3)),
+            ("h3_j16_bf16", dict(wh_g, j_chunk=16, **h3)),
+            ("h3_c4_bf16", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=0, **h3)),
+        ]
+    else:
+        cfgs = [
+            ("wh_base", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)),
+            ("a1_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=1)),
+            ("a2_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=2)),
+            ("a3_j8_c2", dict(cmp_batch=2, j_chunk=8, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3)),
+            ("a3_j16_c2", dict(cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True, act8=3)),
+            ("a3_j8_c4", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3)),
+            ("a3_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3)),
+            ("a3_j16_c4_nm", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=False, act8=3)),
+            ("a3_j8_c4_r1", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=1, w_mcast=True, act8=3)),
+            ("a3_j16_c4_r1", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=1, w_mcast=True, act8=3)),
+            ("a0_j16_c2", dict(cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True, act8=0)),
+            ("a0_j8_c4", dict(cmp_batch=4, j_chunk=8, rb=4, wb=4, r_pace=2, w_mcast=True, act8=0)),
+            ("a2_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=2)),
+            ("a1_j16_c4", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=1)),
+            ("a3_j16_c4_ln2", dict(cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2, w_mcast=True, act8=3, ln1p=2)),
+        ]
 
     results = []
     for name, c in cfgs:

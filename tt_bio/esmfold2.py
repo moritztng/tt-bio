@@ -636,8 +636,8 @@ class AttentionPairBias(Module):
     def _out(self, ctx, g_pad, s, gres=None):
         """Gate + out_proj in the padded head layout, then project back to d_model; times the s gate."""
         self.gres_hit = False
-        if (gres is not None and not is_wormhole() and lever("dit_gres_ingate")
-                and (lever("dit_gres_10x12") or lever("dit_gres_96"))
+        if (gres is not None and lever("dit_gres_ingate")
+                and (lever("dit_gres_10x12") or lever("dit_gres_96") or (is_wormhole() and lever("dit_gres_64")))
                 and ctx.dtype == ttnn.bfloat16 and g_pad.dtype == ttnn.bfloat16):
             out_mc = gres[2] if len(gres) > 2 else None
             out = dit_gres_mm(ctx, self.out_w_padded, gres[1], gres[0], self.compute_kernel_config, True,
@@ -3731,9 +3731,12 @@ class StructureHead(TorchWrapper):
             sp_buf, scatter_kspan = _sbmm.window_starts_from_tok_idx(
                 torch.cat(ti_raw_l, dim=0), torch.cat(rm_pad_l, dim=0), L, Na)
         _wh_ef2_tr = env_flag("TT_BIO_WH_EF2_TRACE", False)
-        use_edm_fused = bool(lever("ef2_edm_fused") and (not is_wormhole() or env_flag("TT_BIO_WH_EDM_FUSED", False)) and _DUMP is None and trace_region_size() > 0)
+        _wh_edm_f = _wh_ef2_tr or env_flag("TT_BIO_WH_EDM_FUSED", False)
+        use_edm_fused = bool(lever("ef2_edm_fused") and (not is_wormhole() or _wh_edm_f) and _DUMP is None and trace_region_size() > 0)
         use_edm_dev = bool((use_edm_fused or lever("ef2_edm_device")) and (not is_wormhole() or _wh_ef2_tr) and _DUMP is None and trace_region_size() > 0)
-        use_persist = bool(lever("ef2_persist_trace") and (not is_wormhole() or _wh_ef2_tr) and B * L * L <= 8 * 512 * 512 and trace_region_size() > 0)
+        # On 12 GiB Wormhole, cap persistent diffusion trace buffers at 4*512*512 (<=1024^2) so 1280/1536 never OOM.
+        _persist_cap = 4 * 512 * 512 if is_wormhole() else 8 * 512 * 512
+        use_persist = bool(lever("ef2_persist_trace") and (not is_wormhole() or _wh_ef2_tr) and B * L * L <= _persist_cap and trace_region_size() > 0)
         slot_key = (B, L, Na, need_km, bool(lever("ef2_step_rm")), int(scatter_kspan),
                     use_gather_emb, use_sparse_bmm, use_edm_dev, use_edm_fused)
         pers = getattr(self, "_persist", None)
