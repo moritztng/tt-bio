@@ -2003,6 +2003,7 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
     gen = device_generation()
     key = (
         gen, id(dev), gx, gy, m_chunks, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
+        bool(_sig_poly_on()) if (sig_gate and sig_bf16) else False, bool(_silu_poly_on()),
         a.dtype, w2_8.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w2_8.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -2062,6 +2063,10 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("MM_GRES_SIG", "1"))
             if sig_bf16:
                 c_defs.append(("MM_GRES_SIG_BF16", "1"))
+                if _sig_poly_on():
+                    c_defs.append(("MM_GRES_SIG_POLY", "1"))
+        if _silu_poly_on():
+            c_defs.append(("FC12G_SILU_POLY", "1"))
         if mul_fpu:
             c_defs.append(("FC12G_MUL_FPU", "1"))
 
