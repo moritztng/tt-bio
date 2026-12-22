@@ -2063,9 +2063,11 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                if (retile is not None and int(T2_PK_PIPE) > 1
                    and retile_in % int(T2_PK_PIPE) == 0 and kt % int(T2_PK_PIPE) == 0)
                else 1)
-    pk_prefetch = (min(int(retile_in), kt)
-                   if (retile is not None and T2_PK_PREFETCH and pk_pipe == 1 and int(retile_in) >= 1)
+    pk_prefetch = (min(int(T2_PK_PREFETCH), int(retile_in), kt)
+                   if (retile is not None and int(T2_PK_PREFETCH) > 0 and int(retile_in) >= 1)
                    else 0)
+    if pk_prefetch and pk_prefetch % pk_pipe != 0:
+        pk_prefetch = 0
     z_retile = pk_retile if pk_retile is not None else (
         (int(resid.shape[2]) // TILE) if (getattr(resid, "shape", None) is not None and len(resid.shape) == 4) else None
     )

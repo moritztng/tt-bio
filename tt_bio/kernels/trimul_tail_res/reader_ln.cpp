@@ -176,7 +176,7 @@ void kernel_main() {
 #endif
 #if defined(T2_PK_PREFETCH) && T2_PK_PREFETCH > 0
     constexpr uint32_t PK_PREFETCH = T2_PK_PREFETCH;
-    static_assert(PK_PIPE == 1, "T2_PK_PREFETCH requires PK_PIPE == 1");
+    static_assert(PK_PREFETCH % PK_PIPE == 0, "T2_PK_PREFETCH must be a multiple of T2_PK_PIPE");
     static_assert(PK_PREFETCH <= Kt, "T2_PK_PREFETCH exceeds Kt");
 #else
     constexpr uint32_t PK_PREFETCH = 0;
@@ -210,10 +210,12 @@ void kernel_main() {
         }
     };
     (void)tb;
+    bool x_prefetched = false;
     auto read_retile_block = [&](uint32_t u, uint32_t r_in_u, bool load_x) {
         const uint32_t m = ((u / St) * 32 + r_in_u) * St + u % St;
         if (load_x) {
-            read_x_blocks(u, 0, Kt);
+            read_x_blocks(u, x_prefetched ? PK_PREFETCH : 0, Kt);
+            x_prefetched = false;
         }
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
@@ -245,7 +247,14 @@ void kernel_main() {
 #endif
     };
     for (uint32_t b = 0; b < nblocks; ++b) {
-        read_retile_block(m0 + b / BPU, (b % BPU) * Mb, b % BPU == 0);
+        const uint32_t u = m0 + b / BPU;
+        read_retile_block(u, (b % BPU) * Mb, b % BPU == 0);
+        if constexpr (PK_PREFETCH > 0) {
+            if ((b % BPU == BPU - 1) && (b + 1 < nblocks)) {
+                read_x_blocks(u + 1, 0, PK_PREFETCH);
+                x_prefetched = true;
+            }
+        }
     }
 #ifdef T2_RETILE_TAIL
     const uint32_t tu = get_arg_val<uint32_t>(2 + T2MCAST);
@@ -298,13 +307,6 @@ void kernel_main() {
         cb_push_back(g_cb, Mb * gt);
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
-#endif
-#ifdef T2_RETILE
-        if constexpr (PK_PREFETCH > 0) {
-            if ((b % BPU == BPU - 1) && (b + 1 < nblocks)) {
-                read_x_blocks(u + 1, 0, PK_PREFETCH);
-            }
-        }
 #endif
     }
 #endif
