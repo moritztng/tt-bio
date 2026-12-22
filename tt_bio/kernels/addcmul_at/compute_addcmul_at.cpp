@@ -19,8 +19,10 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #endif
-#ifdef ADDCMUL_SIG_Z
+#if defined(ADDCMUL_SIG_Z) || defined(ADDCMUL_RECONFIG_BF8)
 #include "api/compute/reconfig_data_format.h"
+#endif
+#ifdef ADDCMUL_SIG_Z
 #include "api/compute/tile_move_copy.h"
 #include "../dit_ew_f32/dit_ew_sfpu.hpp"
 #endif
@@ -63,12 +65,21 @@ void kernel_main() {
         }
 #elif defined(ADDCMUL_SIG_Z)
         tile_regs_acquire();
+#ifdef ADDCMUL_RECONFIG_BF8
+        reconfig_data_format_srca(cb_z);
+#endif
         copy_tile_to_dst_init_short(cb_z);
         for (uint32_t j = 0; j < n; ++j) copy_tile(cb_z, j, j);
         for (uint32_t j = 0; j < n; ++j) dit_ew_f32_tile<0, 0, 2>(j);
+#ifdef ADDCMUL_RECONFIG_BF8
+        reconfig_data_format_srcb(cb_y);
+#endif
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_y);
         for (uint32_t j = 0; j < n; ++j)
             binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_y, j, j);
+#ifdef ADDCMUL_RECONFIG_BF8
+        reconfig_data_format_srcb(cb_x);
+#endif
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
         for (uint32_t j = 0; j < n; ++j)
             binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, j, j);
@@ -78,8 +89,14 @@ void kernel_main() {
         tile_regs_release();
 #else
         tile_regs_acquire();
+#ifdef ADDCMUL_RECONFIG_BF8
+        reconfig_data_format(cb_y, cb_z);
+#endif
         mul_tiles_init(cb_y, cb_z);
         for (uint32_t j = 0; j < n; ++j) mul_tiles(cb_y, cb_z, j, j, j);
+#ifdef ADDCMUL_RECONFIG_BF8
+        reconfig_data_format_srcb(cb_x);
+#endif
         binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
         for (uint32_t j = 0; j < n; ++j)
             binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, j, j);

@@ -98,12 +98,14 @@ def _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz, sig_z=False):
                 modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
     defines = [("ADDCMUL_SFPU", "1")] if f32 else ([("ADDCMUL_SIG_Z", "1")] if sig_z else [])
+    if not f32 and (x.dtype != y.dtype or z.dtype != y.dtype):
+        defines.append(("ADDCMUL_RECONFIG_BF8", "1"))
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_addcmul_at.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=core_grid,
         compile_time_args=[_GRAN], defines=defines,
         runtime_args=compute_rt, config=cfg)
-    cbs = [cb(X_CB), cb(Y_CB), cb(Z_CB, z.dtype), cb(OUT_CB, out.dtype)]
+    cbs = [cb(X_CB, x.dtype), cb(Y_CB), cb(Z_CB, z.dtype), cb(OUT_CB, out.dtype)]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
 
     global ADDR_WRITE_MODE
@@ -120,12 +122,14 @@ def _rows(f, ht, row=None):
     return ht if f[1] == ht and row is None else -(-f[0][-2] // TILE)
 
 
-def _ok(f, fy, is_y, ht, row=None, is_z=False):
+def _ok(f, fy, is_y, ht, row=None, is_z=False, is_x=False):
     """An operand (its `_facts`) has y's row tiles, or (when it is not y) holds blocks of one sample's rows (y's row
     count a block): one (leading dims 1), which every sample of y reads, or several, of which it is read at block `row`.
-    Its dtype is y's, or bfloat16 for z beside a float32 y."""
+    Its dtype is y's, or bfloat16 for z beside a float32 y, or bfloat8_b for x/z beside a bfloat16 y."""
     rows = (f[1] == ht and row is None) or (not is_y and f[0][-2] == fy[0][-2] and 0 <= (row or 0) < f[3])
-    dt = f[4] == fy[4] or (is_z and f[4] == ttnn.bfloat16 and fy[4] == ttnn.float32)
+    dt = (f[4] == fy[4]
+          or (is_z and f[4] == ttnn.bfloat16 and fy[4] == ttnn.float32)
+          or ((is_x or is_z) and f[4] == ttnn.bfloat8_b and fy[4] == ttnn.bfloat16))
     return (dt and f[5] == ttnn.TILE_LAYOUT and rows
             and f[6].memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED)
 
@@ -134,8 +138,9 @@ def _ok(f, fy, is_y, ht, row=None, is_z=False):
 def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=None, z_row=None,
                memory_config=None, sig_z=False):
     """``x[.., off_x:off_x+width] + y[..] * z[..]`` (offsets and width in elements, tile-aligned; `x_row` / `z_row`
-    the row block of a stacked x / z, see the module docstring). When `sig_z=True` (bfloat16 only), applies exact
-    fp32-DST sigmoid with RNE bf16 rounding to `z` in-kernel (matching `dit_ew_f32.sigmoid_inplace` bit-for-bit).
+    the row block of a stacked x / z, see the module docstring). When `sig_z=True` (bfloat16 y, bfloat16 or bfloat8_b
+    x/z), applies exact fp32-DST sigmoid with RNE bf16 rounding to `z` in-kernel (matching
+    `dit_ew_f32.sigmoid_inplace` bit-for-bit for bfloat16 z).
 
     The result is a dense tensor of `out_dtype` (default `y`'s; the packer converts), `y`'s leading
     shape and `width` columns: bfloat16 on the
@@ -146,9 +151,9 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
     ht = fy[1]
     if (width % TILE or any(o % TILE for o in (x_off, y_off, z_off))
             or fy[4] not in (ttnn.bfloat16, ttnn.float32)
-            or (sig_z and (fy[4] != ttnn.bfloat16 or fz[4] != ttnn.bfloat16))
+            or (sig_z and (fy[4] != ttnn.bfloat16 or fz[4] not in (ttnn.bfloat16, ttnn.bfloat8_b)))
             or (out_dtype or fy[4]) not in _TILE_BYTES
-            or not all(_ok(f, fy, t is y, ht, r, t is z) for t, f, r in ((x, fx, x_row), (y, fy, None), (z, fz, z_row)))
+            or not all(_ok(f, fy, t is y, ht, r, t is z, t is x) for t, f, r in ((x, fx, x_row), (y, fy, None), (z, fz, z_row)))
             or any(o + width > f[0][-1] for f, o in ((fx, x_off), (fy, y_off), (fz, z_off)))
             or _ops.declines_under_tape("addcmul_at")):
         STATS[1] += 1
@@ -162,7 +167,7 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
                                          out_mc)
     rx, rz = _rows(fx, ht, x_row), _rows(fz, ht, z_row)
     # The buffer types are compile-time args of the TensorAccessors: an L1 operand must not reuse a DRAM program.
-    key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fy[4], fz[4], out_dtype,
+    key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fx[4], fy[4], fz[4], out_dtype,
            *(f[6].buffer_type for f in (fx, fy, fz)), out_mc.buffer_type, bool(sig_z))
     entry = _CACHE.get(key)
     if entry is None:

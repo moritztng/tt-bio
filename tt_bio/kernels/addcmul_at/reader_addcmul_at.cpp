@@ -42,7 +42,7 @@ void kernel_main() {
     const auto sz = TensorAccessor(z_args, z_addr);
 
     constexpr uint32_t cb_x = 0, cb_y = 1, cb_z = 2;
-    const uint32_t tile = get_tile_size(cb_x), tile_z = get_tile_size(cb_z);  // z may be bf16 beside fp32
+    const uint32_t tile_x = get_tile_size(cb_x), tile_y = get_tile_size(cb_y), tile_z = get_tile_size(cb_z);
 
     uint32_t r = first_tile / WT, c = first_tile % WT;
     for (uint32_t i = 0; i < num_tiles; i += GRAN) {
@@ -57,8 +57,8 @@ void kernel_main() {
             noc_async_read_page(rx * XS + x_off + c, sx, wx);
             noc_async_read_page(r * YS + y_off + c, sy, wy);
             noc_async_read_page(rz * ZS + z_off + c, sz, wz);
-            wx += tile;
-            wy += tile;
+            wx += tile_x;
+            wy += tile_y;
             wz += tile_z;
             if (++c == WT) {
                 c = 0;

@@ -2839,6 +2839,47 @@ _SIGMOID_FOLD = env_flag("RFD3_SIGMOID_FOLD", True)
 # sigmoids in the linear) and each block reads its 768 columns in place (addcmul_at), as OpenFold3's dit_shoist.
 # Folding ln_s and the fused sigmoid move rounding: graded on the normal bar (8 paired p150a seeds), so on in both modes.
 _DIT_SHOIST = env_flag("RFD3_DIT_SHOIST", True)
+# Opt-in _hoist speedups (shoistbh/p1 on qb2 1350 MHz; shfastwh on .111 1000 MHz):
+# - RFD3_DIT_SHOIST_DEF (shdef): defer sigmoid from _hoist into addcmul_at(..., sig_z=True) + 1D N-sharded mcast (bf16 HiFi4).
+# - RFD3_DIT_SHOIST_B8 (shb8): same + bfp8 weights & output (HiFi2) + bfp8 x/z reads in addcmul_at.
+# WH @1000 MHz (.111, 4 interleaved reps): normal 34.107 -> 33.147 s (-2.81%), fast 34.218 -> 33.567 s (-1.90%).
+# BH: regressed (normal +2.56%, fast -0.88%), so default-on on Wormhole only; RFD3_DIT_SHOIST_B8=0/1 overrides.
+_DIT_SHOIST_DEF = env_flag("RFD3_DIT_SHOIST_DEF", False)
+_DIT_SHOIST_B8_ENV = env_flag("RFD3_DIT_SHOIST_B8", False) if os.environ.get("RFD3_DIT_SHOIST_B8") is not None else None
+
+
+def _dit_shoist_b8_on():
+    return is_wormhole() if _DIT_SHOIST_B8_ENV is None else _DIT_SHOIST_B8_ENV
+
+
+def _dit_shoist_defer_sig_on():
+    return _DIT_SHOIST_DEF or _dit_shoist_b8_on()
+
+
+def _hoist_1d_pc(dev, m, k, n, b8=False):
+    """Explicit 1D N-sharded mcast_in0=True program config for RFD3 _hoist [1, 704, 384] @ [384, 27648]."""
+    if m != 704 or k != 384 or n != 27648:
+        return None
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = int(gs.x), int(gs.y)
+    cx, cy, pn, oh, ow = (8, 9, 12, 11, 12) if b8 else (11, 10, 8, 11, 8)
+    if gx < cx or gy < cy:
+        return None
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(cx, cy),
+        in0_block_w=6,
+        out_subblock_h=1,
+        out_subblock_w=4,
+        out_block_h=oh,
+        out_block_w=ow,
+        per_core_M=22,
+        per_core_N=pn,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+
+
 _DIT_SHOIST_BYTES = 384 << 20   # the three wide bf16 tensors of one call; 685 tokens x 1 design is 114 MB
 
 
@@ -3042,18 +3083,26 @@ class RFD3AtomBlock(Module):
         sc, sb, _ = hoist
         w, off = self.head_dim * self.n_head, (2 * self.idx + i) * self.head_dim * self.n_head
         an = ttnn.rms_norm(a, epsilon=1e-6, compute_kernel_config=self.compute_kernel_config)
-        out = _addcmul_at(sb, an, sc, w, x_off=off, z_off=off)
+        defer = _dit_shoist_defer_sig_on()
+        out = _addcmul_at(sb, an, sc, w, x_off=off, z_off=off, sig_z=defer)
         if out is None:
-            out = ttnn.add(ttnn.multiply(an, sc[..., off:off + w]), sb[..., off:off + w])
+            g = sc[..., off:off + w]
+            if defer:
+                g = ttnn.sigmoid(g)
+            out = ttnn.add(ttnn.multiply(an, g), sb[..., off:off + w])
         ttnn.deallocate(an)
         return out
 
     def _residual_at(self, q, upd, hoist, i):
         """q + upd * sigmoid(gate) with the gate's columns read from the stack's wide sigmoid gates."""
         w, off = self.head_dim * self.n_head, (2 * self.idx + i) * self.head_dim * self.n_head
-        out = _addcmul_at(q, upd, hoist[2], w, z_off=off)
+        defer = _dit_shoist_defer_sig_on()
+        out = _addcmul_at(q, upd, hoist[2], w, z_off=off, sig_z=defer)
         if out is None:
-            out = ttnn.add(q, ttnn.multiply(upd, hoist[2][..., off:off + w]))
+            g = hoist[2][..., off:off + w]
+            if defer:
+                g = ttnn.sigmoid(g)
+            out = ttnn.add(q, ttnn.multiply(upd, g))
         return out
 
     def _transition(self, norm):
@@ -3119,12 +3168,13 @@ class RFD3AtomBlock(Module):
         )
         n_key = align_tile(length)
         o_fused = False
+        defer = _dit_shoist_defer_sig_on()
         if (self.pad_w is not None and sparse_qk is None and dt == ttnn.bfloat16
                 and (sdpa_mask is not None
                      or 2 * self.n_head * n_key * n_key <= _ATOM_SDPA_MAX_MASK_BYTES)):
             out = self._dense_sdpa_padded(
                 norm, p, additive_mask, pair_bias, sdpa_mask, batch, length,
-                hoist=hoist, resid=q,
+                hoist=None if defer else hoist, resid=q,
             )
             if isinstance(out, tuple):
                 q, o_fused = out
@@ -3136,7 +3186,7 @@ class RFD3AtomBlock(Module):
                 q = self._residual_at(q, out, hoist, 0)
                 ttnn.deallocate(out)
             norm = self._adaln_at(q, hoist, 1)
-            if self.t_fc_mcast is not None and length == n_key:
+            if self.t_fc_mcast is not None and length == n_key and not defer:
                 from .. import dit_mcast as _DM
                 w_dim = self.head_dim * self.n_head
                 gate_win = (hoist[2], (2 * self.idx + 1) * w_dim, w_dim, None)
@@ -4330,15 +4380,47 @@ class LocalTokenTransformer(Module):
         """_DIT_SHOIST: every block's c-only terms off one call's `s` as three wide [L, 2 x 18 x 768] tensors:
         sigmoid adaLN gains, adaLN shifts (both off rms_norm(s), each block's ln_s folded into its weights) and
         sigmoid output gates (off s). Block i's attention terms are columns 2i x 768, its transition's 2i + 1."""
+        b8 = _dit_shoist_b8_on()
+        defer = _dit_shoist_defer_sig_on()
         if self._hoist_w is None:
-            self._hoist_w = tuple(ttnn.from_torch(t.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device,
-                                                  dtype=self.dtype)
-                                  for t in dit_hoist_weights(self.weights, len(self.blocks)))
+            sc_w, sc_b, sb_w, g_w, g_b = dit_hoist_weights(self.weights, len(self.blocks))
+            w_dt = ttnn.bfloat8_b if b8 else self.dtype
+            self._hoist_w = (
+                ttnn.from_torch(sc_w.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device, dtype=w_dt),
+                ttnn.from_torch(sc_b.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype),
+                ttnn.from_torch(sb_w.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device, dtype=w_dt),
+                ttnn.from_torch(g_w.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device, dtype=w_dt),
+                ttnn.from_torch(g_b.float().contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype),
+            )
         sc_w, sc_b, sb_w, g_w, g_b = self._hoist_w
         ckc = self.compute_kernel_config
+        s_n = ttnn.rms_norm(s, epsilon=1e-6, compute_kernel_config=ckc)
+        if defer:
+            out_dt = ttnn.bfloat8_b if b8 else self.dtype
+            h_ckc = (
+                ttnn.WormholeComputeKernelConfig(
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    packer_l1_acc=True,
+                )
+                if b8
+                else ckc
+            )
+            pc = (
+                _hoist_1d_pc(self.device, int(s.shape[-2]), int(sc_w.shape[-2]), int(sc_w.shape[-1]), b8=b8)
+                if int(s.shape[0]) == 1
+                else None
+            )
+            kw = {"program_config": pc} if pc is not None else {"core_grid": CORE_GRID_MAIN}
+            lin = lambda x, w, b=None: ttnn.linear(  # noqa: E731
+                x, w, bias=b, compute_kernel_config=h_ckc, dtype=out_dt, **kw
+            )
+            out = (lin(s_n, sc_w, sc_b), lin(s_n, sb_w), lin(s, g_w, g_b))
+            ttnn.deallocate(s_n)
+            return out
         lin = lambda x, w, b=None, act=None: ttnn.linear(x, w, bias=b, activation=act, compute_kernel_config=ckc,  # noqa
                                                          dtype=self.dtype, core_grid=CORE_GRID_MAIN)
-        s_n = ttnn.rms_norm(s, epsilon=1e-6, compute_kernel_config=ckc)
         sig = mm_sigmoid(ckc)
         out = (lin(s_n, sc_w, sc_b, sig), lin(s_n, sb_w), lin(s, g_w, g_b, sig))
         ttnn.deallocate(s_n)
