@@ -7221,9 +7221,10 @@ class Boltz2(nn.Module):
         # (a width-4 step replays in 31.9 ms against 46.5 ms at width 8, so two narrow lanes cost +15 ms/step
         # against a 3.4 ms host bubble, state/bzg/DIFFPIPE.md), so splitting anything narrower loses time.
         half = len(kws) // 2
+        min_half = int(os.environ.get("TT_BIO_DIFF_LANES_MIN_HALF", "8"))
         with torch.autocast("cuda", enabled=False):
             if (member_seeds is None and tenstorrent.lever("diff_lanes")
-                    and len(kws) % 2 == 0 and half >= 8 and self.structure_module._diffusion_trace):
+                    and len(kws) % 2 == 0 and half >= min_half and self.structure_module._diffusion_trace):
                 lanes = self.structure_module.sample_lanes(
                     [stacked(kws[:half]), stacked(kws[half:])], num_sampling_steps=k0.get("num_sampling_steps"),
                     progress_fn=k0.get("progress_fn"))
