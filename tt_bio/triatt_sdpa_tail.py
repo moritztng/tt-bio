@@ -101,12 +101,12 @@ def _tt():
 
 
 # Opt-in Wormhole dataflow switches (bit-exact, no BH-only instructions; lever `triatt_tail_wh_noc` turns NOC switches on).
-WH_ZT_SPLIT = False
-WH_ZIN_PREFETCH = False
-WH_ZIN_EARLY = False
-WH_READ_PACE = 0
-WH_QK_SEED_SRCB = False
-WH_GATE_PACK_THREAD = False
+WH_ZT_SPLIT = env_flag("TT_BIO_TRIATT_WH_ZT_SPLIT", False)
+WH_ZIN_PREFETCH = env_flag("TT_BIO_TRIATT_WH_ZIN_PREFETCH", False)
+WH_ZIN_EARLY = env_flag("TT_BIO_TRIATT_WH_ZIN_EARLY", False)
+WH_READ_PACE = int(os.environ.get("TT_BIO_TRIATT_WH_READ_PACE", "0"))
+WH_QK_SEED_SRCB = int(os.environ.get("TT_BIO_TRIATT_WH_QK_SEED_SRCB", "0"))
+WH_GATE_PACK_THREAD = env_flag("TT_BIO_TRIATT_WH_GATE_PACK_THREAD", False)
 
 
 def max_s() -> int:
@@ -743,7 +743,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            bool(EXP_CONT), int(FAST_RECIP), bool(GATE_LUT2), bool(PACK_ODD_EDGE), bool(PACK_H14_EXTRA), bool(WO_B8),
            wh_noc, wh_seed, wh_gpt,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
-           bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
+           int(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
            struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
