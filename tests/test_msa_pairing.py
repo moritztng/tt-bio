@@ -196,16 +196,24 @@ def test_protenix_and_opendde_share_the_rule():
     """Neither predict path carries its own copy of the search or the trigger."""
     import inspect
 
-    from tt_bio.worker import _WorkerState, openfold3_host_inputs
+    from tt_bio.worker import (
+        _WorkerState,
+        opendde_host_inputs,
+        openfold3_host_inputs,
+        protenix_host_inputs,
+    )
 
-    assert "self._opendde_inputs(path, cfg)" in inspect.getsource(_WorkerState._fold_opendde)
-    for name in ("_protenix_inputs", "_opendde_inputs"):
-        src = inspect.getsource(getattr(_WorkerState, name))
-        assert "_paired_a3ms(path, chains, msa_dir, cfg)" in src, name
-        assert "n_prot" not in src and "_generate_paired_a3m" not in src, name
+    assert "self._host_inputs(path, cfg, opendde_host_inputs)" in inspect.getsource(_WorkerState._fold_opendde)
+    assert "self._host_inputs(path, cfg, protenix_host_inputs)" in inspect.getsource(_WorkerState._fold_protenix)
+    assert "opendde_host_inputs(path, cfg)" in inspect.getsource(_WorkerState._opendde_inputs)
+    assert "protenix_host_inputs(path, cfg)" in inspect.getsource(_WorkerState._protenix_inputs)
+    for fn in (protenix_host_inputs, opendde_host_inputs):
+        src = inspect.getsource(fn)
+        assert "_paired_a3ms(path, chains, msa_dir, cfg)" in src, fn.__name__
+        assert "n_prot" not in src and "_generate_paired_a3m" not in src, fn.__name__
     # OF3's featurization lives in openfold3_host_inputs, which _predict_openfold3_one calls.
     of3 = inspect.getsource(openfold3_host_inputs)
-    assert "openfold3_host_inputs(path, cfg" in inspect.getsource(
+    assert "self._host_inputs(path, cfg, openfold3_host_inputs" in inspect.getsource(
         _WorkerState._predict_openfold3_one)
     assert "_paired_msa(path, chains, msa_dir, cfg)" in of3
     assert "self._esmfold2_inputs(path, cfg)" in inspect.getsource(
