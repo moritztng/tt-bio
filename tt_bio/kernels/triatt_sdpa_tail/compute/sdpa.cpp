@@ -35,6 +35,9 @@
 #include "../../triatt_sdpa/compute/compute_streaming.hpp"
 #endif
 
+#ifndef WO_B8
+#define WO_B8 0
+#endif
 #ifndef TAIL_ABL
 #define TAIL_ABL 0
 #endif
@@ -396,9 +399,15 @@ void sdpa_tail_v4_step(
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
         gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#if WO_B8
+        pack_reconfig_data_format(cb_normalized_out);
+#endif
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile<true>(j, cb_normalized_out, j);
         }
+#if WO_B8
+        pack_reconfig_data_format(cb_max_B);
+#endif
         tile_regs_release();
     }
 
@@ -554,9 +563,15 @@ void sdpa_tail_v4_step(
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
         gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#if WO_B8
+        pack_reconfig_data_format(cb_normalized_out);
+#endif
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile<true>(j, cb_normalized_out, G + j);
         }
+#if WO_B8
+        pack_reconfig_data_format(cb_out_im_B);
+#endif
         tile_regs_release();
         cb_push_back(cb_normalized_out, Sq_chunk_t);
     }
@@ -648,9 +663,15 @@ void sdpa_tail_v4_gate_epilogue(const uint32_t cb_out_im_B, const uint32_t cb_su
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
         gate_poly_tiles_pack_nostall<GATE_POLY, G, G, true>(0);
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+#if WO_B8
+        pack_reconfig_data_format(cb_normalized_out);
+#endif
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile<true>(j, cb_normalized_out, i + j);
         }
+#if WO_B8
+        pack_reconfig_data_format(cb_out_im_B);
+#endif
         tile_regs_release();
     }
     cb_pop_front(cb_out_im_B, Sq_chunk_t);
@@ -749,6 +770,9 @@ void kernel_main() {
     constexpr uint32_t y_all_cb_tiles = NQH * Sq_chunk_t;
 
     mm_init(cb_q_in, cb_k_in, cb_out);
+#if WO_B8
+    pack_reconfig_data_format(cb_qk_im);
+#endif
 #ifdef GATE_PACK_THREAD
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
 #endif
@@ -855,9 +879,13 @@ void kernel_main() {
         cb_pop_front(cb_y_all, y_all_cb_tiles);
         cb_pop_front(cb_z_in, Sq_chunk_t);
         cb_push_back(cb_z_out, Sq_chunk_t);
+#if WO_B8
+        pack_reconfig_data_format(cb_qk_im);
+#else
         if constexpr (!uniform_dataformat) {
             pack_reconfig_data_format(cb_out);
         }
+#endif
     };
 
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \

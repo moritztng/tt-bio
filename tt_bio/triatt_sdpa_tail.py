@@ -67,6 +67,7 @@ ZT_NCRISC_TILES = 3  # q-tiles of z^T (capped at Sq_chunk_t // 2) offloaded from
 ZT_SPLIT_B8 = False  # opt-in: enable ZT_SPLIT (NCRISC+NOC_0 z^T share) when out_t_b8=True
 ZIN_PREFETCH = True  # issue z_in and next g async reads before AG so noc_async_read_barrier overlaps AG
 READ_PACE = 8  # NOC read pacing (tiles per noc_async_read_barrier; 0 = legacy 64 / unpaced)
+WO_B8 = False  # opt-in: pack cb_out/cb_y_all as bfloat8_b (halves AG NOC_1 bytes and L1)
 ZT_VAR_BLK = True  # paced 2-buf R<=8 z^T staging with b_align=1 and stateful NOC_0/NOC_1 packet writes
 ZIN_EARLY = True  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives, overlapping stage_zt_row (BH only)
 KV_TRID = True  # forward K/V over KV-chain with TRID_KV=1 so flush never waits on TRID_ZOUT (BH only)
@@ -347,6 +348,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
+    y_dtype = ttnn.bfloat8_b if WO_B8 else ttnn.bfloat16
+    y_tile_b = SG.tile_bytes(y_dtype)
     persistent = p["k_num_chunks"] * qk_chunk_tiles
 
     def cb_spec_for(R: int, k_buf: int, v_buf: int, n_stages: int = 2) -> list[tuple]:
@@ -355,7 +358,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             (12, (2 if use_v4 else 1) * Sq_chunk_t, SG.tile_bytes(g.dtype), g.dtype),  # cb_gate_in
             (13, Sq_chunk_t, SG.tile_bytes(z_in.dtype), z_in.dtype),           # cb_z_in (1-slot, read after cb_z_out)
             (17, Sq_chunk_t, SG.tile_bytes(z_out.dtype), z_out.dtype),         # cb_z_out (1-slot, popped before next wo)
-            (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
+            (18, H * Sq_chunk_t, y_tile_b, y_dtype),                           # cb_y_all (dedicated, enables overlap)
         ]
         if out_t:
             t_m_tiles = St if q_loop_mode == 2 else Sq_chunk_t
@@ -370,7 +373,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
         mask_tiles = (p["q_num_chunks"] * qk_chunk_tiles) if mask_all else persistent
         spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
-                           mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
+                           mask_dtype=mask.dtype, out_dtype=y_dtype,
                            mask_cb_tiles=mask_tiles, extra_cbs=extra_cbs, one_k_trim=True)
         # Omit unused one-k CBs, apply k_buf / v_buf (and 2x q_buf when k_buf == 2), and size cb_out (c_16).
         return [(idx,
@@ -558,6 +561,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
+    if WO_B8:
+        compute_defs["WO_B8"] = "1"
     if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB):
         # Wormhole LLK omits load_replay_buf (QK_SEED_SRCB 2/4), and seed_unpack_srcb_row (3) hangs WH B0 dispatch.
         # Clamp to 1 (single-tile seed_unpack_srcb) on Wormhole unless explicitly overridden.
@@ -713,7 +718,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            int(TAIL_STREAMING), int(SUBEXP_MATH_TILES),
            int(ZT_NCRISC_TILES), bool(ZT_SPLIT_B8), bool(ZIN_PREFETCH), int(READ_PACE),
            bool(ZT_VAR_BLK), bool(ZIN_EARLY), bool(KV_TRID),
-           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE),
+           bool(EXP_CONT), int(FAST_RECIP), bool(PACK_ODD_EDGE), bool(WO_B8),
            wh_noc, wh_seed, wh_gpt,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
            bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
