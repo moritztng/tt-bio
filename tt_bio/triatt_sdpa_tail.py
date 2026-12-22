@@ -348,7 +348,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     )
     use_streaming = use_v4
     out_t_b8 = bool(out_t) and (z_out.dtype == ttnn.bfloat8_b)
-    if out_t_b8 and B % 16 != 0:
+    if out_t_b8 and (B % 16 != 0 or (bool(Q_LOOP_GROUPS) and int(Q_LOOP_ORDER) == 1)):
         return None
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
@@ -373,7 +373,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     y_tile_b = SG.tile_bytes(y_dtype)
     persistent = p["k_num_chunks"] * qk_chunk_tiles
 
-    def cb_spec_for(R: int, k_buf: int, v_buf: int) -> list[tuple]:
+    def cb_spec_for(R: int, k_buf: int, v_buf: int, n_stages: int = 2) -> list[tuple]:
         extra_cbs = [
             (11, H, SG.tile_bytes(wo.dtype), wo.dtype),                        # cb_wo: Wo[:, h]
             (12, (2 if use_v4 else 1) * Sq_chunk_t, SG.tile_bytes(g.dtype), g.dtype),  # cb_gate_in
@@ -387,7 +387,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                 # Per q-row: 32 B exponents (aligned to rf) + 2 faces * R rows * 16 B mantissas
                 q_stride_b = 32 + 32 * R
                 st_tiles = (32 * t_m_tiles * q_stride_b + 1087) // 1088
-                extra_cbs.append((19, 2 * st_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
+                extra_cbs.append((19, n_stages * st_tiles, SG.tile_bytes(z_out.dtype), z_out.dtype))
             else:
                 extra_cbs.append((19, 2 * R * t_m_tiles, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
         if not p["fp32_dest_acc"]:
@@ -426,11 +426,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     cb_spec = None
     R = 8
     chosen_kb = 1
-    for kb in kb_choices:
-        for r_try in r_choices:
-            cand = cb_spec_for(r_try, kb, kb)
-            if sum(n * page for _, n, page, _ in cand) <= budget:
-                cb_spec, R, chosen_kb = cand, r_try, kb
+    zt_stage1 = False
+    stage_choices = (2, 1) if (out_t_b8 and not use_zt_split and not zt_var_blk) else (2,)
+    for n_st in stage_choices:
+        for kb in kb_choices:
+            for r_try in r_choices:
+                cand = cb_spec_for(r_try, kb, kb, n_stages=n_st)
+                if sum(n * page for _, n, page, _ in cand) <= budget:
+                    cb_spec, R, chosen_kb, zt_stage1 = cand, r_try, kb, (n_st == 1)
+                    break
+            if cb_spec is not None:
                 break
         if cb_spec is not None:
             break
@@ -622,6 +627,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         writer_defs["Q_LOOP_GROUPS"] = str(q_loop_mode)
     if out_t_b8:
         writer_defs["ZT_OUT_B8"] = "1"
+    if zt_stage1:
+        writer_defs["ZT_STAGE_1"] = "1"
 
     q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
     wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()

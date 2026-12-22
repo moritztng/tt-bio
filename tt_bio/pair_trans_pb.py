@@ -34,6 +34,9 @@ LN1P = 2            # 0=2-pass LN, 1=1-pass + in-DST affine, 2=1-pass + batched 
 SQ_BF16 = 1         # 0=fp32 cb_tmp, 1=bf16 cb_tmp
 ALL_BF16 = 1        # 1=all intermediate CBs bf16 (zero reconfig_data_format when z/w12/w3 are bf16)
 W8 = False          # True -> pack C=128 pair_trans_pb weights as bfloat8_b in tenstorrent.py
+HM_B8 = False       # True -> allow W8/ACT8 with pb != None when pb_fold == 1 (INTER_BF16=1, ALL_BF16=0)
+HM_Z8 = False       # True -> allow bfloat8_b residual z with pb != None when pb_fold == 1
+OUT_Z8 = False      # True -> with HM_Z8 + pb != None + resid, bf16 z writes bf8 z_out (skips trailing typecast)
 ACT8 = 0            # bitmask: bit0=cb_x in bfp8, bit1=cb_hid in bfp8 (true bfp8 x bfp8 LoFi on BH)
 INTER_BF16 = 0      # 1 -> bf16 LN/fc3 intermediates even under bfp8 z/w (saves L1 + unlocks fc3_sep=1)
 BFP8_PRECISE = None # None -> True when z_out is bfp8
@@ -63,7 +66,7 @@ LAST: dict = {}
 # Verified Blackhole S=512 C_Z=256 C_H=1024 bfp8 config (1350 MHz: 1.2588 ms, pcc=0.999101, mae=0.03373).
 # Always keep rb >= cmp_batch (rb < cmp_batch produces NaN/Inf in reader/compute staging).
 C256_B8_CFG = dict(
-    cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=2,
+    cmp_batch=4, j_chunk=16, rb=4, wb=4, r_pace=1,
     b_mode=1, fc3_sep=1, mm2x2_fc3=0, ln1p=2, sq_bf16=1, all_bf16=0, inter_bf16=1,
     act8=3, bfp8_precise=True,
     gate_fid="LoFi", fc1_fid="LoFi", fc2_fid="LoFi", fc3_fid="LoFi", mean_fid="HiFi2",
@@ -199,7 +202,7 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
             + max(2 * wb, mb + wb)
             + (mb if pb_fold else 0)
         )
-        if pb_fold and not all_bf16:
+        if pb_fold and not (all_bf16 or inter_bf16):
             fp += mb
         else:
             bf += mb
@@ -459,7 +462,11 @@ def pair_trans_pb(
     act8 = int(ACT8 if act8 is None else act8)
     pb_fold = int(PB_FOLD) if pb is not None else 0
     if pb is not None:
-        if kt != 4 or z.dtype != ttnn.bfloat16:
+        _hm_b8 = bool(HM_B8) and (pb_fold == 1 or len(pb) == 2)
+        _hm_z8 = bool(HM_Z8) and (pb_fold == 1 or len(pb) == 2)
+        _z_ok = (z.dtype == ttnn.bfloat16) or (_hm_z8 and z.dtype == ttnn.bfloat8_b)
+        if (kt != 4 or not _z_ok
+                or (not _hm_b8 and (w12.dtype != ttnn.bfloat16 or int(ACT8 if act8 is None else act8) != 0))):
             STATS[2] += 1
             return None
         if len(pb) == 2:
@@ -492,16 +499,20 @@ def pair_trans_pb(
     mm2x2_fc3 = int(MM2X2_FC3 if mm2x2_fc3 is None else mm2x2_fc3)
     ln1p = int(LN1P if ln1p is None else ln1p)
     sq_bf16 = int(SQ_BF16 if sq_bf16 is None else sq_bf16)
+    act8 = int(ACT8 if act8 is None else act8)
     inter_bf16_i = int(INTER_BF16 if inter_bf16 is None else inter_bf16)
     z_b8 = int(z.dtype == ttnn.bfloat8_b)
     req_all_bf16 = ALL_BF16 if all_bf16 is None else all_bf16
+    use_out_z8 = bool(OUT_Z8 and HM_Z8 and hm > 0 and (pb_fold == 1 or (pb is not None and len(pb) == 2)) and resid and z.dtype == ttnn.bfloat16)
+    z_out_dt = ttnn.bfloat8_b if use_out_z8 else z.dtype
+    z_b8 = int(z_out_dt == ttnn.bfloat8_b)
     all_bf16 = int(req_all_bf16) if (
         z.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
         and w12.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
         and ln1p != 0 and (hm == 0 or pb_fold == 1)
     ) else 0
     req_precise = BFP8_PRECISE if bfp8_precise is None else bfp8_precise
-    bfp8_precise = (z.dtype == ttnn.bfloat8_b) if req_precise is None else bool(req_precise)
+    bfp8_precise = (z_out_dt == ttnn.bfloat8_b) if req_precise is None else bool(req_precise)
     w1_half = int(W1_HALF)
     fast_rsqrt = int(FAST_RSQRT)
     base_fid = _fid_name(fidelity)
@@ -543,18 +554,18 @@ def pair_trans_pb(
             STATS[2] += 1
             return None
 
-    z_out = z if resid else ttnn.allocate_tensor_on_device(
-        z.shape, z.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+    z_out = z if (resid and not use_out_z8) else ttnn.allocate_tensor_on_device(
+        z.shape, z_out_dt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     key = (
         dev.id(), tuple(int(d) for d in z.padded_shape),
-        kt, nh, ct, str(z.dtype), str(w12.dtype), act8, int(bfp8_precise), mt, hm,
+        kt, nh, ct, str(z.dtype), str(z_out_dt), str(w12.dtype), act8, int(bfp8_precise), mt, hm,
         str(pb_out.memory_config().buffer_type) if pb_out is not None else "none",
         tuple(grid), base_fid, float(eps),
         mb, j_chunk, rb, wb, r_pace, mcast, STAGGER, HM_SPLIT, u_stride,
         b_mode, fc3_sep, mm2x2_fc3, ln1p, sq_bf16, all_bf16, w1_half, fast_rsqrt,
         gate_fid, fc1_fid, fc2_fid, fc3_fid, pb_fid, mean_fid, pb_fold, resid,
-        inter_bf16_i, ln_fid_n, ln_rfid_n, ln_qfid_n, ln_cfid_n, ln_gfid_n, ABL, STAGE_MASK,
+        inter_bf16_i, z_b8, ln_fid_n, ln_rfid_n, ln_qfid_n, ln_cfid_n, ln_gfid_n, ABL, STAGE_MASK,
     )
     entry = _CACHE.get(key)
     entry_was_built = entry is None

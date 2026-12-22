@@ -76,6 +76,7 @@ FORCE_SPLIT = "auto_l1"
 RES_A = True
 #: Opt-in: keep res_a transposed a_cb in bfloat8_b when a is bfloat8_b (saves 246 KB L1 at 512).
 TA_B8 = False
+RES_A_KW: dict | None = None  # optional override dict for transposed-a split/pace knobs
 #: Opt-in DRAM path switches (all default off so zero default lever sets change).
 FORCE_RES_A = False
 DRAM_TAIL_SPLIT = 1
