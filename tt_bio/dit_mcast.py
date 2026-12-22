@@ -9,7 +9,19 @@
 Both kernels compute `(r_idx, c_idx)` on-device from `my_x[0]/my_y[0]` and a compile-time `phys_x/phys_y`
 LUT (zero per-core runtime args) and run on both 11x10 (p300c) and 12x10 (p150a) Blackhole grids.
 """
+import os
 from pathlib import Path
+
+SIG_POLY = False
+SILU_POLY = False
+
+
+def _sig_poly_on() -> bool:
+    return os.environ["TT_BIO_DIT_SIG_POLY"] == "1" if "TT_BIO_DIT_SIG_POLY" in os.environ else bool(SIG_POLY)
+
+
+def _silu_poly_on() -> bool:
+    return os.environ["TT_BIO_DIT_SILU_POLY"] == "1" if "TT_BIO_DIT_SILU_POLY" in os.environ else bool(SILU_POLY)
 
 import torch
 import ttnn
@@ -321,6 +333,7 @@ def matmul_gate_add_10x12(x, w, gate, resid, ckc, *, memory_config=None, kb=None
     gen = device_generation()
     key = (
         gen, id(dev), gx, gy, Mt, Kt, Nt, kb, g_stride, bool(sig_gate), bool(sig_bf16),
+        _sig_poly_on(),
         has_ig, bool(in_gate_presig) if has_ig else False,
         x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
         in_gate.dtype if has_ig else None,
@@ -373,7 +386,10 @@ def matmul_gate_add_10x12(x, w, gate, resid, ckc, *, memory_config=None, kb=None
             if has_ig else []
         )
         in0_defs = sig_defs + ig_defs
-        cmp_base_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+        _sig_poly = _sig_poly_on() and sig_gate and sig_bf16
+        cmp_base_defs = (sig_defs
+                         + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else [])
+                         + ([("MM_GRES_SIG_POLY", "1")] if _sig_poly else []))
 
         in0_cras = [x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0]
         if has_ig:
@@ -476,6 +492,7 @@ def fc12g_b2a_10x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
     gen = device_generation()
     key = (
         gen, id(dev), gx, gy, total_pairs, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16), bool(two_prod),
+        _sig_poly_on(), _silu_poly_on(),
         a.dtype, w3_12.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w3_12.memory_config().buffer_type, w_ba.memory_config().buffer_type,
         gate_t.memory_config().buffer_type, resid.memory_config().buffer_type, out.memory_config().buffer_type,
@@ -531,6 +548,10 @@ def fc12g_b2a_10x12(a, w3_12, w_ba, gate, resid, ckc, *, memory_config=None,
             c_defs.append(("MM_GRES_SIG", "1"))
             if sig_bf16:
                 c_defs.append(("MM_GRES_SIG_BF16", "1"))
+                if _sig_poly_on():
+                    c_defs.append(("MM_GRES_SIG_POLY", "1"))
+        if _silu_poly_on():
+            c_defs.append(("FC12G_SILU_POLY", "1"))
         if mul_fpu:
             c_defs.append(("FC12G_MUL_FPU", "1"))
 
