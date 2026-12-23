@@ -297,7 +297,8 @@ void add_bias_gate_resid_block(
     // to dest at fp32 and the gate multiply and residual add run on the SFPU, two dest slots a tile.
     const uint32_t dg = N_block_tiles % 2 == 0 ? 2 : 1;
 #else
-    const uint32_t dg = N_block_tiles % 4 == 0 ? 4 : N_block_tiles % 2 == 0 ? 2 : 1;
+    const uint32_t dg =
+        N_block_tiles % 4 == 0 ? 4 : (N_block_tiles % 3 == 0 ? 3 : (N_block_tiles % 2 == 0 ? 2 : 1));
 #endif
 #ifdef MM_GRES_SIG
     constexpr uint32_t sig_cb = tt::CBIndex::c_7;

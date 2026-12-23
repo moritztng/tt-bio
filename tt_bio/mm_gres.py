@@ -98,7 +98,7 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
         g_ps = list(g.padded_shape)
         if (g.layout != ttnn.TILE_LAYOUT or g_ps[-1] % 32 or n % 32
                 or col_off < 0 or col_off + n // 32 > g_ps[-1] // 32
-                or (sig_gate and (g.dtype != ttnn.bfloat16 or not bool(ck[2])))):
+                or (sig_gate and (g.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or not bool(ck[2])))):
             STATS[1] += 1
             return None
         wt = g_ps[-1] // 32
@@ -115,7 +115,7 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
     else:
         win = gate_window(gate, m_tiles)
         if (win is None or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != n
-                or (sig_gate and (win[0].dtype != ttnn.bfloat16 or not bool(ck[2])))):
+                or (sig_gate and (win[0].dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or not bool(ck[2])))):
             STATS[1] += 1
             return None
         g, page0, wt, gmt = win
@@ -168,7 +168,9 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
         g_tiles = cfg[2] if gate_1row else (cfg[0] * cfg[2])
         entry["cbs"].append(MG._cb(6, core_grid, MG.tile_bytes(g.dtype), g_tiles, g.dtype))
         if sig_gate:
-            entry["cbs"].append(MG._cb(7, core_grid, MG.tile_bytes(g.dtype), 4, g.dtype))
+            # Keep sig_cb in bfloat16 even when gate is bfloat8_b so the exact fp32 sigmoid retains mantissa precision.
+            sig_dt = ttnn.bfloat16
+            entry["cbs"].append(MG._cb(7, core_grid, MG.tile_bytes(sig_dt), 4, sig_dt))
         if dual:
             entry["cbs"].append(MG._cb(8, core_grid, MG.tile_bytes(out_lo.dtype), cfg[0] * cfg[2] * 2, out_lo.dtype))
         compute = entry["kernels"][4]

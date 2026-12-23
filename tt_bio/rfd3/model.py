@@ -545,6 +545,44 @@ _DIT_MCAST_T = env_flag("RFD3_DIT_MCAST_T", False)
 DIT_MCAST_T_CALLS = [0, 0]
 _DIT_MCAST_O = env_flag("RFD3_DIT_MCAST_O", False)
 DIT_MCAST_O_CALLS = [0, 0]
+# Fused DiT output/transition matmul+gate+residual (tt_bio/mm_gres.py) for o_proj and t_fc3.
+# Verified on BH (qb2 chip 1, AICLK p50=1350 MHz, 200 steps):
+#   p54_quiet_ab (s60..s63): fast +mmgres 13.630 -> 13.553 s (-0.077 s); normal +mmgres 13.711 -> 13.682 s (-0.030 s).
+#   p53_ab 8-seed grades: normal drift med=7.66 max=13.62 (floor_med=16.84), breaks 5/4, in_band 0.979/0.984, clashes 60/46;
+#     fast drift med=6.97 max=14.59 (floor_med=17.06), breaks 6/4, in_band 0.979/0.979, clashes 46/58.
+# On by default on Blackhole; RFD3_DIT_MMGRES=0/1 overrides. WH stays off until verified.
+_DIT_MMGRES = (
+    env_flag("RFD3_DIT_MMGRES", False)
+    if os.environ.get("RFD3_DIT_MMGRES") is not None else None
+)
+DIT_MMGRES_CALLS = [0, 0]
+
+
+def _dit_mmgres_on():
+    return (not is_wormhole()) if _DIT_MMGRES is None else _DIT_MMGRES
+
+
+def _dit_mmgres_plan(x, w, gate, resid, ckc):
+    """BH 11x10 mm_gres config for DiT o_proj [704,1024]@[1024,768] and t_fc3 [704,1536]@[1536,768]."""
+    if not _dit_mmgres_on() or is_wormhole():
+        return None
+    if resid is None or gate is None or resid.dtype != ttnn.bfloat16 or x.dtype != ttnn.bfloat16:
+        return None
+    gs = x.device().compute_with_storage_grid_size()
+    if int(gs.x) < 11 or int(gs.y) < 8:
+        return None
+    ps_x = list(x.padded_shape)
+    ps_w = list(w.padded_shape)
+    if len(ps_x) != 3 or ps_x[0] != 1:
+        return None
+    mt, kt, nt = ps_x[-2] // 32, ps_w[-2] // 32, ps_w[-1] // 32
+    if mt != 22 or nt != 24:
+        return None
+    if kt == 48:
+        return (2, 4, 3, 1, 3), (11, 8)
+    if kt == 32:
+        return (2, 4, 4, 2, 2), (11, 6)
+    return None
 _ATOM_SDPA_MP = env_flag("RFD3_ATOM_SDPA_MP", False)
 # Fused interleaved 128B [K_j|V_j] sparse atom SDPA v4 + DPB scale-folded FPU mask add.
 # Verified on BH (qb2 chip 0, AICLK p50=1350 MHz, ge1200=292-298/296-300, 200 steps, p46d_grade_solo):
@@ -583,6 +621,15 @@ _PAIR_CHAIN_V2 = (
     env_flag("RFD3_PAIR_CHAIN_V2", False)
     if os.environ.get("RFD3_PAIR_CHAIN_V2") is not None else None
 )
+# Fast-mode pair_swiglu_chain v2 LoFi override (gated on _PAIR_WS_LOFI and lofi_allowed()).
+# Verified on BH (qb2 chip 1, AICLK p50=1350 MHz, 200 steps):
+#   p54_quiet_ab (s60..s63): f_base 13.967 -> f_shasym_pf 13.630 s (-0.337 s, -2.41%).
+#   p53_ab 8-seed grade: drift med=8.43 max=13.35 (floor_med=17.06), breaks 5/4, in_band 0.979/0.979, clashes 53/58.
+# On by default on Blackhole; RFD3_PAIR_CHAIN_V2_FAST=0/1 overrides. WH stays off until verified.
+_PAIR_CHAIN_V2_FAST = (
+    env_flag("RFD3_PAIR_CHAIN_V2_FAST", False)
+    if os.environ.get("RFD3_PAIR_CHAIN_V2_FAST") is not None else None
+)
 
 
 def _pack_tiled_on():
@@ -591,6 +638,11 @@ def _pack_tiled_on():
 
 def _pair_chain_v2_on():
     return (not is_wormhole()) if _PAIR_CHAIN_V2 is None else _PAIR_CHAIN_V2
+
+
+def _pair_chain_v2_fast_on():
+    v = (not is_wormhole()) if _PAIR_CHAIN_V2_FAST is None else _PAIR_CHAIN_V2_FAST
+    return v and not is_wormhole()
 _DIT_DPB_SF = (
     env_flag("RFD3_DPB_SF", False)
     if os.environ.get("RFD3_DPB_SF") is not None else None
@@ -3010,6 +3062,21 @@ _DIT_SHOIST = env_flag("RFD3_DIT_SHOIST", True)
 # WH @1000 MHz (.111, 4 interleaved reps): normal 34.107 -> 33.147 s (-2.81%), fast 34.218 -> 33.567 s (-1.90%).
 # BH: regressed (normal +2.56%, fast -0.88%), so default-on on Wormhole only; RFD3_DIT_SHOIST_B8=0/1 overrides.
 _DIT_SHOIST_DEF = env_flag("RFD3_DIT_SHOIST_DEF", False)
+# Asymmetric _hoist (shasym): keep fused sigmoid on sc (avoids +1.45 ms/st on 22-core rnaa),
+# defer sigmoid on g to 110-core addcmul_at, and use bfp8 (HiFi2) + 1D 11x10 mcast on all three.
+# Verified on BH (qb2 chip 1, AICLK p50=1350 MHz, 200 steps):
+#   p54_quiet_ab (s60..s63): normal 13.719 -> 13.711 s (neutral); combined w/ mmgres 13.682 s (-0.037 s);
+#     fast w/ pchv2f 13.967 -> 13.630 s (-0.337 s); combined w/ mmgres 13.553 s (-0.415 s, -2.97%).
+#   p53_ab 8-seed grades: normal drift med=8.04 max=14.28 (floor_med=16.84), breaks 3/4, in_band 0.988/0.984, clashes 42/46.
+# On by default on Blackhole; RFD3_DIT_SHOIST_ASYM=0/1 overrides. WH stays off until verified.
+_DIT_SHOIST_ASYM = (
+    env_flag("RFD3_DIT_SHOIST_ASYM", False)
+    if os.environ.get("RFD3_DIT_SHOIST_ASYM") is not None else None
+)
+
+
+def _dit_shoist_asym_on():
+    return (not is_wormhole()) if _DIT_SHOIST_ASYM is None else _DIT_SHOIST_ASYM
 # Fuse rms_norm + addcmul_at in RFD3AtomBlock._adaln (tt_bio.rmsnorm_addcmul_at).
 # BH item_pch2_rnaa: 72x rnaa (2.49 ms) + 72x addcmul_at (2.34 ms) = 4.83 ms vs 6.91 ms (-2.08 ms/step).
 # BH fast (p34): 14.111 -> 13.842 s (-0.269 s). BH normal 8-seed grade (pch2+rnaa): 8/8 below floor, breaks 3=base.
@@ -3023,6 +3090,8 @@ def _dit_rnaa_on():
 
 
 def _dit_shoist_b8_on():
+    if _dit_shoist_asym_on():
+        return True
     return is_wormhole() if _DIT_SHOIST_B8_ENV is None else _DIT_SHOIST_B8_ENV
 
 
@@ -3030,13 +3099,19 @@ def _dit_shoist_defer_sig_on():
     return _DIT_SHOIST_DEF or _dit_shoist_b8_on()
 
 
-def _hoist_1d_pc(dev, m, k, n, b8=False):
+def _dit_shoist_defer_sig_sc_on():
+    if _dit_shoist_asym_on():
+        return False
+    return _dit_shoist_defer_sig_on()
+
+
+def _hoist_1d_pc(dev, m, k, n, b8=False, fused_activation=None):
     """Explicit 1D N-sharded mcast_in0=True program config for RFD3 _hoist [1, 704, 384] @ [384, 27648]."""
     if m != 704 or k != 384 or n != 27648:
         return None
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
-    cx, cy, pn, oh, ow = (8, 9, 12, 11, 12) if b8 else (11, 10, 8, 11, 8)
+    cx, cy, pn, oh, ow = (11, 10, 8, 11, 8) if (gx >= 11 and gy >= 10) else (8, 9, 12, 11, 12)
     if gx < cx or gy < cy:
         return None
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
@@ -3049,7 +3124,7 @@ def _hoist_1d_pc(dev, m, k, n, b8=False):
         per_core_M=22,
         per_core_N=pn,
         fuse_batch=True,
-        fused_activation=None,
+        fused_activation=fused_activation,
         mcast_in0=True,
     )
 
@@ -3262,7 +3337,7 @@ class RFD3AtomBlock(Module):
         """_adaln with the stack's wide sigmoid gains / shifts (LocalTokenTransformer._hoist), columns read in place."""
         sc, sb, _ = hoist
         w, off = self.head_dim * self.n_head, (2 * self.idx + i) * self.head_dim * self.n_head
-        defer = _dit_shoist_defer_sig_on()
+        defer = _dit_shoist_defer_sig_sc_on()
         if _dit_rnaa_on():
             out = _rmsnorm_addcmul_at(a, sb, sc, w, x_off=off, z_off=off, eps=1e-6, sig_z=defer)
             if out is not None:
@@ -3289,8 +3364,23 @@ class RFD3AtomBlock(Module):
             out = ttnn.add(q, ttnn.multiply(upd, g))
         return out
 
-    def _transition(self, norm):
+    def _transition(self, norm, gate_win=None, resid=None, sig_gate=False):
         ckc, dt = self.compute_kernel_config, self.dtype
+        def _finish(h_in):
+            if gate_win is not None and resid is not None:
+                plan_g = _dit_mmgres_plan(h_in, self.t_fc3, gate_win, resid, ckc)
+                if plan_g is not None:
+                    from .. import mm_gres as _MGR
+                    gcfg, ggrid = plan_g
+                    q2 = _MGR.matmul_gate_add(
+                        h_in, self.t_fc3, None, gate_win, resid, gcfg, ggrid, ckc,
+                        out_dtype=dt, transpose=True, sig_gate=sig_gate,
+                    )
+                    if q2 is not None:
+                        DIT_MMGRES_CALLS[0] += 1
+                        return q2, True
+                    DIT_MMGRES_CALLS[1] += 1
+            return _tuned_linear(h_in, self.t_fc3, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
         if self.t_fc_mmg is not None:
             from .. import mm_gate as _MG
             from ..rfd4 import swiglu_fused as _SW
@@ -3305,7 +3395,7 @@ class RFD3AtomBlock(Module):
                 )
                 if h is not None:
                     DIT_MMG_CALLS[0] += 1
-                    out = _tuned_linear(h, self.t_fc3, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
+                    out = _finish(h)
                     ttnn.deallocate(h)
                     return out
             DIT_MMG_CALLS[1] += 1
@@ -3316,7 +3406,7 @@ class RFD3AtomBlock(Module):
                 h = _SW.swiglu_fwd_packed(xg)
                 ttnn.deallocate(xg)
                 DIT_SWIGLU_CALLS[0] += 1
-                out = _tuned_linear(h, self.t_fc3, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
+                out = _finish(h)
                 ttnn.deallocate(h)
                 return out
             DIT_SWIGLU_CALLS[1] += 1
@@ -3360,7 +3450,7 @@ class RFD3AtomBlock(Module):
                      or 2 * self.n_head * n_key * n_key <= _ATOM_SDPA_MAX_MASK_BYTES)):
             out = self._dense_sdpa_padded(
                 norm, p, additive_mask, pair_bias, sdpa_mask, batch, length,
-                hoist=None if defer else hoist, resid=q,
+                hoist=hoist if (_dit_mmgres_on() or not defer) else None, resid=q,
             )
             if isinstance(out, tuple):
                 q, o_fused = out
@@ -3372,10 +3462,10 @@ class RFD3AtomBlock(Module):
                 q = self._residual_at(q, out, hoist, 0)
                 ttnn.deallocate(out)
             norm = self._adaln_at(q, hoist, 1)
+            w_dim = self.head_dim * self.n_head
+            gate_win = (hoist[2], (2 * self.idx + 1) * w_dim, w_dim, None)
             if self.t_fc_mcast is not None and length == n_key and not defer:
                 from .. import dit_mcast as _DM
-                w_dim = self.head_dim * self.n_head
-                gate_win = (hoist[2], (2 * self.idx + 1) * w_dim, w_dim, None)
                 q2 = _DM.fc12g_b2a_10x12(
                     norm, self.t_fc_mcast, self.t_fc3, gate_win, q, ckc,
                     exact_partials=True, sig_gate=False, two_prod=True,
@@ -3385,7 +3475,14 @@ class RFD3AtomBlock(Module):
                     ttnn.deallocate(norm)
                     return q2
                 DIT_MCAST_T_CALLS[1] += 1
-            update = self._transition(norm)
+            update = self._transition(
+                norm,
+                gate_win=gate_win if _dit_mmgres_on() and not f32 else None,
+                resid=q if _dit_mmgres_on() and not f32 else None,
+                sig_gate=defer,
+            )
+            if isinstance(update, tuple):
+                return update[0]
             q2 = self._residual_at(q, update, hoist, 1)
             ttnn.deallocate(update)
             return q2
@@ -3726,7 +3823,7 @@ class RFD3AtomBlock(Module):
         if length != n_key:
             o = ttnn.slice(o, [0, 0, 0, 0], [batch, 1, length, hp])
         o = ttnn.reshape(o, (batch, length, hp))
-        if _DIT_MCAST_O and hoist is not None and resid is not None and length == n_key:
+        if _DIT_MCAST_O and hoist is not None and resid is not None and length == n_key and not _dit_shoist_defer_sig_on():
             from .. import dit_mcast as _DM
             w_dim = self.head_dim * self.n_head
             gate_win = (hoist[2], (2 * self.idx) * w_dim, w_dim, None)
@@ -3740,7 +3837,24 @@ class RFD3AtomBlock(Module):
                 ttnn.deallocate(gg)
                 return q_next, True
             DIT_MCAST_O_CALLS[1] += 1
-        return _tuned_linear(_gated(o, gg), w["o"], **lin)
+        x_g = _gated(o, gg)
+        if _dit_mmgres_on() and hoist is not None and resid is not None and not self.fp32_residual:
+            w_dim = self.head_dim * self.n_head
+            gate_win = (hoist[2], (2 * self.idx) * w_dim, w_dim, None)
+            plan_g = _dit_mmgres_plan(x_g, w["o"], gate_win, resid, ckc)
+            if plan_g is not None:
+                from .. import mm_gres as _MGR
+                gcfg, ggrid = plan_g
+                q_next = _MGR.matmul_gate_add(
+                    x_g, w["o"], None, gate_win, resid, gcfg, ggrid, ckc,
+                    out_dtype=dt, transpose=True, sig_gate=_dit_shoist_defer_sig_on(),
+                )
+                if q_next is not None:
+                    DIT_MMGRES_CALLS[0] += 1
+                    ttnn.deallocate(x_g)
+                    return q_next, True
+                DIT_MMGRES_CALLS[1] += 1
+        return _tuned_linear(x_g, w["o"], **lin)
 
     def _dense_heads(self, norm, batch, length, hp):
         """q, k, v per head through three linears, two rms_norm, a concat and nlp_create_qkv_heads."""
@@ -4397,11 +4511,16 @@ class DiffusionTokenEncoder(Module):
         """run_device's pair path on `rows` only: Z3 = transition_2 then block 0's z_transition of z0, Z4 = Z3 plus
         block 1's, each row tile bit for bit what the full path writes. Falls back to the full path (and drops the
         slot) if a transition declines its rows; `full_z` then recomputes z0 when it holds `rows` only (_PZ_ROWS)."""
-        if _pair_chain_on() and _PAIR_WS and (_PAIR_CHAIN_LOFI or not (_PAIR_WS_B8 or _PAIR_WS_LOFI)):
+        _use_pchv2_fast = (
+            _pair_chain_v2_fast_on() and _PAIR_WS_LOFI and not _PAIR_WS_B8
+            and _pair_chain_v2_on() and (3 if _pair_ws_lut2_on() else _WS.SILU_POLY) == 3
+        )
+        if _pair_chain_on() and _PAIR_WS and (_PAIR_CHAIN_LOFI or _use_pchv2_fast or not (_PAIR_WS_B8 or _PAIR_WS_LOFI)):
             from .. import pair_swiglu_chain as _PWC
-            from ..tenstorrent import is_wormhole as _is_wh
+            from ..tenstorrent import is_wormhole as _is_wh, lofi_allowed as _lofi_allowed
             sp = 3 if _pair_ws_lut2_on() else _WS.SILU_POLY
             use_v2 = _pair_chain_v2_on() and sp == 3 and not _is_wh()
+            _use_lofi = _PAIR_CHAIN_LOFI or (_use_pchv2_fast and use_v2 and _lofi_allowed())
             trs = (self.transition_2[0], self.transition_2[1],
                    self.pairformer_stack[0].z_transition, self.pairformer_stack[1].z_transition)
             def _st(tr):
@@ -4415,10 +4534,10 @@ class DiffusionTokenEncoder(Module):
             stages = tuple(_st(tr) for tr in trs)
             if _PWC.eligible(z0, stages, Z3, Z4, rows=rows):
                 h2 = _pair_chain_h2_on()
-                fid = (ttnn.MathFidelity.LoFi if _PAIR_CHAIN_LOFI
+                fid = (ttnn.MathFidelity.LoFi if _use_lofi
                        else ttnn.MathFidelity.HiFi2 if h2
                        else self.compute_kernel_config.math_fidelity)
-                el_fid = (ttnn.MathFidelity.LoFi if _PAIR_CHAIN_LOFI
+                el_fid = (ttnn.MathFidelity.LoFi if _use_lofi
                           else ttnn.MathFidelity.HiFi2 if (h2 or _PAIR_CHAIN_ELH2)
                           else None)
                 _PWC.run(z0, stages, Z3, Z4, fidelity=fid, silu_poly=sp, rows=rows, el_fid=el_fid, v2=use_v2)
@@ -4676,7 +4795,26 @@ class LocalTokenTransformer(Module):
             lin = lambda x, w, b=None: ttnn.linear(  # noqa: E731
                 x, w, bias=b, compute_kernel_config=h_ckc, dtype=out_dt, **kw
             )
-            out = (lin(s_n, sc_w, sc_b), lin(s_n, sb_w), lin(s, g_w, g_b))
+            if _dit_shoist_asym_on():
+                # Keep fused sigmoid on sc so 22-core rmsnorm_addcmul_at runs with sig_z=False.
+                sig_sc = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
+                pc_sc = (
+                    _hoist_1d_pc(
+                        self.device, int(s.shape[-2]), int(sc_w.shape[-2]), int(sc_w.shape[-1]),
+                        b8=b8, fused_activation=sig_sc,
+                    )
+                    if int(s.shape[0]) == 1
+                    else None
+                )
+                kw_sc = (
+                    {"program_config": pc_sc}
+                    if pc_sc is not None
+                    else {"core_grid": CORE_GRID_MAIN, "activation": mm_sigmoid(h_ckc)}
+                )
+                sc_out = ttnn.linear(s_n, sc_w, bias=sc_b, compute_kernel_config=h_ckc, dtype=out_dt, **kw_sc)
+            else:
+                sc_out = lin(s_n, sc_w, sc_b)
+            out = (sc_out, lin(s_n, sb_w), lin(s, g_w, g_b))
             ttnn.deallocate(s_n)
             return out
         lin = lambda x, w, b=None, act=None: ttnn.linear(x, w, bias=b, activation=act, compute_kernel_config=ckc,  # noqa
