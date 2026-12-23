@@ -14844,8 +14844,7 @@ class TriangleAttention(Module):
             # ending variant, write HM + (0,1,3,2) permute instead of the 8x-padded plain bias when BIAS_B8 is
             # off (bit-exact BF16 data movement; with BIAS_B8=True, HM unlocks hb8 quantization on ending bias,
             # so keep that path gated behind TT_BIO_TRIATT_END_BH=1 until graded).
-            _end_bh_env = os.environ.get("TT_BIO_TRIATT_END_BH")
-            bias_heads = ((_end_bh_env == "1" if _end_bh_env is not None else not _triatt_ln.BIAS_B8)
+            bias_heads = (env_flag("TT_BIO_TRIATT_END_BH", not _triatt_ln.BIAS_B8)
                           if (self.ending and not self.transpose_bias) else True)
             # triatt_ln TR: the ending variant norms x^T straight out of x, no transpose pass (x is square,
             # so x^T has x's shape and the L1-qkv test above reads the same).
