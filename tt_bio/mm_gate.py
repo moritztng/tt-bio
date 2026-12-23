@@ -113,7 +113,8 @@ def layout_pair(rows: int, n2: int, grid):
 
 
 def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=False, *,
-          pair_interleave: bool = False, rfd4_sfpu: bool = False, gate_group: int | None = None):
+          pair_interleave: bool = False, rfd4_sfpu: bool = False, gate_group: int | None = None,
+          allow_padded_m: bool = False):
     """silu(x @ W1) * (x @ W2) for the interleaved `w12`, [.., N] in DRAM, or None when `plan` declines.
     `cfg` is minimal_matmul's (M_block, K_block, N_block, subblock_h, subblock_w) in tiles; the interleave
     group must be N_block / 2 tiles unless `pair_interleave=True` (1-tile pairwise `[W1_0, W2_0, ...]`,
@@ -122,7 +123,13 @@ def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=Fa
     silu (1) or silu and multiply (2), to time its parts. `pack_sfpu` runs the epilogue's silu and multiply
     on the PACK thread (the silu is calculate_silu_f32 there only under the silu_f32 metal overlay)."""
     n2 = int(w12.shape[-1])
-    rows = x.volume() // int(x.shape[-1])
+    if allow_padded_m:
+        x_ps = [int(d) for d in x.padded_shape]
+        rows = 1
+        for d in x_ps[:-1]:
+            rows *= d
+    else:
+        rows = x.volume() // int(x.shape[-1])
     if cfg[2] % 2:
         STATS[1] += 1
         return None

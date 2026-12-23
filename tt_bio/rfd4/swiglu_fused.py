@@ -511,7 +511,7 @@ def _unfused_packed(xg):
     return out
 
 
-def _fc_mm_gate_plan(x, w12, ckc):
+def _fc_mm_gate_plan(x, w12, ckc, allow_padded_m: bool = False):
     """`(cfg, grid, ckc, rfd4_sfpu, gate_group)` for pairwise-interleaved `mm_gate.gated` on `Transition`, or None.
 
     Uses fp32 DEST + single-pass `rfd4_swiglu_fwd_f32_tile` (RNE bf16) so numerics match `swiglu_packed`
@@ -527,11 +527,21 @@ def _fc_mm_gate_plan(x, w12, ckc):
         return None
     if w12.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
         return None
+    x_s = [int(d) for d in x.shape]
     x_ps = [int(d) for d in x.padded_shape]
     w_ps = [int(d) for d in w12.padded_shape]
-    if [int(d) for d in x.shape] != x_ps or [int(d) for d in w12.shape] != w_ps:
+    if [int(d) for d in w12.shape] != w_ps:
         return None
-    rows = x.volume() // x_ps[-1]
+    if allow_padded_m:
+        if x_s[:-2] != x_ps[:-2] or x_s[-1] != x_ps[-1]:
+            return None
+        rows = 1
+        for d in x_ps[:-1]:
+            rows *= d
+    else:
+        if x_s != x_ps:
+            return None
+        rows = x.volume() // x_ps[-1]
     n2 = w_ps[-1]
     kt = w_ps[0] // TILE
     if rows % TILE or kt <= 0 or n2 % (2 * TILE):

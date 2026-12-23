@@ -509,6 +509,13 @@ DIT_SWIGLU_CALLS = [0, 0]
 # 15.2-20.0 A floor (in_band 0.981->0.984, breaks 5->3, clashes 456->406, unk 0).
 # On by default on Blackhole; RFD3_DIT_MMG=0/1 forces it off/on.
 _DIT_MMG = env_flag("RFD3_DIT_MMG", False) if os.environ.get("RFD3_DIT_MMG") else None
+# Allow padded M rows on RFD3AtomBlock mm_gate (serves the 9/45 atom blocks with unaligned row count).
+# Verified on BH (qb2 chip 3): dit_mmg served 64476/16119 -> 80595/0; combined with gcaf+apbs+mwf
+# passes 8-seed grades in both normal and fast modes. On by default on Blackhole; RFD3_DIT_MMG_PAD=0/1 overrides.
+_DIT_MMG_PAD = env_flag("RFD3_DIT_MMG_PAD", False) if os.environ.get("RFD3_DIT_MMG_PAD") is not None else None
+# Fold head_dim**0.5 into _atom_b_w inside _prime_atom_pair_bias when _ATOM_SDPA and fused bias are active.
+# On by default on Blackhole; RFD3_ATOM_PB_SCALE=0/1 overrides.
+_ATOM_PB_SCALE = env_flag("RFD3_ATOM_PB_SCALE", False) if os.environ.get("RFD3_ATOM_PB_SCALE") is not None else None
 DIT_MMG_CALLS = [0, 0]
 _DIT_MCAST_T = env_flag("RFD3_DIT_MCAST_T", False)
 DIT_MCAST_T_CALLS = [0, 0]
@@ -531,6 +538,14 @@ def _dit_swiglu_on():
 
 def _dit_mmg_on():
     return _DIT_MMG if _DIT_MMG is not None else not is_wormhole()
+
+
+def _dit_mmg_pad_on():
+    return _DIT_MMG_PAD if _DIT_MMG_PAD is not None else not is_wormhole()
+
+
+def _atom_pb_scale_on():
+    return _ATOM_PB_SCALE if _ATOM_PB_SCALE is not None else not is_wormhole()
 # The DiT's stacked SDPA masks as one program (`tt_bio.dit_pair_bias`): projection, head-first layout, scale, mask
 # add and padding in a single pass over z, the packer doing the re-tiling the permute did. WH @1000, 685 tokens:
 # 24.6 -> 4.0 ms a call, closer to a float64 reference than the ttnn chain (rel err 0.0024 vs 0.0042, no element
@@ -611,6 +626,16 @@ _QKV_HEADS = env_flag("RFD3_QKV_HEADS", True)
 # 32 rows) + permute + reshape per tensor and a transpose of k. ~15 ms/step on WH fast; digests equal (WH, p150a).
 # RFD3_GCA_HEADS=0 restores it.
 _GCA_HEADS = env_flag("RFD3_GCA_HEADS", True)
+# Fused single-tile multi-head cross-attention kernel (tt_bio.gca_attn) for RFD3 GatedCrossAttention.
+# BH probe: upcast 2.90x (pcc 0.999998), downcast 2.76x (pcc 0.999994). Combined with mmgp+apbs+mwf on BH
+# (qb2 chip 3, AICLK med 1350 MHz): fast 15.113 -> 14.161 s (-6.30%), normal 15.885 -> 15.118 s (-4.83%),
+# 8-seed grades PASS both modes. On by default on Blackhole; RFD3_GCA_FUSED=0/1 overrides.
+_GCA_FUSED = env_flag("RFD3_GCA_FUSED", False) if os.environ.get("RFD3_GCA_FUSED") is not None else None
+GCA_FUSED_CALLS = [0, 0]
+
+
+def _gca_fused_on():
+    return _GCA_FUSED if _GCA_FUSED is not None else not is_wormhole()
 # A downcast GCA has one query per token. Passed as q.unsqueeze(2), each token's row is tile-padded to 32, so
 # ln_q, to_q, to_g and to_out ran on 32x the rows; an upcast's 3 keys a token pad the same way 3 -> 32 for ln_kv,
 # to_k and to_v (WH fast census ~11 ms/step together). Flat [B,rows,C] inputs run them on the real rows.
@@ -2776,6 +2801,27 @@ class GatedCrossAttention(Module):
                 kvh = ttnn.concat([kk, vv], dim=-1)
                 ttnn.deallocate(kk)
                 ttnn.deallocate(vv)
+            if _gca_fused_on():
+                from .. import gca_attn as _GA
+                qq_4d = ttnn.reshape(qq, (bt, 1, n_query, hp))
+                kvh_4d = ttnn.reshape(kvh, (bt, 1, n_key, 2 * hp))
+                m_dev = (attn_mask_dev if attn_mask_dev is not None
+                         else self._prepare_additive_mask(attn_mask, batch, tokens, n_query, n_key)
+                         if attn_mask is not None else None)
+                if m_dev is not None and _GA.eligible(qq_4d, kvh_4d, m_dev, self.n_head, self.head_dim):
+                    out = _GA.attn(qq_4d, kvh_4d, m_dev, self.head_dim**-0.5,
+                                   n_head=self.n_head, fidelity=ckc.math_fidelity)
+                    ttnn.deallocate(kvh)
+                    GCA_FUSED_CALLS[0] += 1
+                    out = ttnn.reshape(out, (batch, tokens, n_query, self.c_model))
+                    if flat:
+                        out = ttnn.reshape(out, (batch, tokens, self.c_model))
+                    if q_pack is not None:
+                        out = q_pack[1](out)
+                    out = ttnn.multiply(out, ttnn.sigmoid(gg))
+                    return ttnn.linear(out, self.to_out_w, bias=self.to_out_b,
+                                       compute_kernel_config=ckc, dtype=dt, core_grid=CORE_GRID_MAIN)
+                GCA_FUSED_CALLS[1] += 1
             qq, kt, vv = ttnn.experimental.nlp_create_qkv_heads(
                 ttnn.reshape(qq, (bt, 1, n_query, hp)), ttnn.reshape(kvh, (bt, 1, n_key, 2 * hp)),
                 num_heads=self.n_head, num_kv_heads=self.n_head, transpose_k_heads=True,
@@ -3024,10 +3070,16 @@ class RFD3AtomBlock(Module):
             hit = cache.get((id(self), "sdpa"))
             if hit is not None and hit[0] == key and hit[1] is p:
                 return hit[2]
-        pb = ttnn.multiply(self._sparse_pair_bias(p, cache), self.head_dim**0.5)
-        bias = rfd3_bias.sparse_mask_bf16(pb, attn_idx_dev,
-                                          css=None if css is None else (css[1][0], css[2]))
-        ttnn.deallocate(pb)
+        primed = self._pb_primed
+        if primed is not None and primed[0] is p and len(primed) == 3 and primed[2]:
+            pb = self._sparse_pair_bias(p, cache)
+            bias = rfd3_bias.sparse_mask_bf16(pb, attn_idx_dev,
+                                              css=None if css is None else (css[1][0], css[2]))
+        else:
+            pb = ttnn.multiply(self._sparse_pair_bias(p, cache), self.head_dim**0.5)
+            bias = rfd3_bias.sparse_mask_bf16(pb, attn_idx_dev,
+                                              css=None if css is None else (css[1][0], css[2]))
+            ttnn.deallocate(pb)
         if cache is not None:
             cache[(id(self), "sdpa")] = (key, p, bias)
         return bias
@@ -3110,12 +3162,14 @@ class RFD3AtomBlock(Module):
         if self.t_fc_mmg is not None:
             from .. import mm_gate as _MG
             from ..rfd4 import swiglu_fused as _SW
-            plan = _SW._fc_mm_gate_plan(norm, self.t_fc_mmg, ckc)
+            mmg_pad = _dit_mmg_pad_on()
+            plan = _SW._fc_mm_gate_plan(norm, self.t_fc_mmg, ckc, allow_padded_m=mmg_pad)
             if plan is not None:
                 cfg, grid, p_ckc, rfd4_sfpu, gate_group = plan
                 h = _MG.gated(
                     norm, self.t_fc_mmg, cfg, p_ckc, grid, out_dtype=dt,
                     pair_interleave=True, rfd4_sfpu=rfd4_sfpu, gate_group=gate_group,
+                    allow_padded_m=mmg_pad,
                 )
                 if h is not None:
                     DIT_MMG_CALLS[0] += 1
@@ -3588,19 +3642,25 @@ def _prime_atom_pair_bias(owner, blocks, p, cache=None):
         hit = cache.get((id(blocks[0]), "sdpa")) or cache.get((id(blocks[0]), "pb"))
         if hit is not None and hit[1] is p:
             return ()
-    w = getattr(owner, "_atom_b_w", None)
+    scale_pb = _atom_pb_scale_on() and _ATOM_SDPA and rfd3_bias.fused_enabled()
+    attr = "_atom_b_w_scaled" if scale_pb else "_atom_b_w"
+    w = getattr(owner, attr, None)
     if w is None:
-        cols = torch.cat([b.weights["attention_pair_bias.to_b.weight"].t().float() for b in blocks], dim=1)
+        cols = torch.cat(
+            [b.weights["attention_pair_bias.to_b.weight"].t().float() * (b.head_dim**0.5 if scale_pb else 1.0)
+             for b in blocks],
+            dim=1,
+        )
         # Straight from the torch weights, not torch_to_tt: see the DiT's b_w_fused.
-        w = owner._atom_b_w = ttnn.from_torch(cols, layout=ttnn.TILE_LAYOUT, device=owner.device,
-                                              dtype=owner.dtype)
+        w = ttnn.from_torch(cols, layout=ttnn.TILE_LAYOUT, device=owner.device, dtype=owner.dtype)
+        setattr(owner, attr, w)
     pb = _tuned_linear(p, w, ckc=owner.compute_kernel_config, dtype=owner.dtype, core_grid=CORE_GRID_MAIN)
     pb_t = ttnn.permute(pb, (0, 3, 1, 2))
     ttnn.deallocate(pb)
     B, _, L, K = (int(d) for d in pb_t.shape)
     lo = 0
     for b in blocks:
-        b._pb_primed = (p, ttnn.slice(pb_t, [0, lo, 0, 0], [B, lo + b.n_head, L, K]))
+        b._pb_primed = (p, ttnn.slice(pb_t, [0, lo, 0, 0], [B, lo + b.n_head, L, K]), scale_pb)
         lo += b.n_head
     ttnn.deallocate(pb_t)
     return blocks

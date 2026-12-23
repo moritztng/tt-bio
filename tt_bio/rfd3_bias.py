@@ -58,6 +58,18 @@ OUT_SLOTS = int(os.environ.get("RFD3_SPARSE_BIAS_SLOTS", "8"))
 # 1 is the per-head kernel. Clamped to a divisor of the call's head count. 4 (gap_maskhg.py, css masks): WH 2.42 ->
 # 1.95 ms/call, p150a 0.85 -> 0.54; masks and design digests equal to HG=1 on both.
 HG = int(os.environ.get("RFD3_MASKW_HG", "4"))
+# Double-buffered L1 pool + cached bound MeshProgramDescriptor for sparse_bias_fp32.
+# Verified bit-exact on Blackhole (qb2 chip 3): normal -2.76% (15.885 -> 15.447 s),
+# fast -1.47% incremental (14.372 -> 14.161 s, identical CIF digests).
+# On by default on Blackhole; RFD3_MASKW_FAST=0/1 overrides (WH stays off until verified).
+_MASKW_FAST = env_flag("RFD3_MASKW_FAST", False) if os.environ.get("RFD3_MASKW_FAST") is not None else None
+
+
+def _maskw_fast_on():
+    if _MASKW_FAST is not None:
+        return _MASKW_FAST
+    from .tenstorrent import is_wormhole
+    return not is_wormhole()
 
 ADDR_WRITE_MODE = None
 # Bench only (scripts/rfd3_port/gap_maskw.py): 1 sends every tile from the fill tile (no pokes), 2 issues no DRAM
@@ -137,8 +149,13 @@ def _build(bias, idx, out, device, ct_head, acc_args, css=None):
             cb(base + OUT_CB, out.dtype, TILE_H * TILE_W * (2 if out16 else 4), OUT_SLOTS * hg + 1),   # + the fill tile
         ]
 
+    mwf = _maskw_fast_on()
     cbs = cb_set(0) + cb_set(CB_STRIDE)
-    defines = ([("MASKW_DIAG", str(DIAG))] if DIAG else []) + ([("MASKW_HG", str(hg))] if hg > 1 else [])
+    defines = (
+        ([("MASKW_DIAG", str(DIAG))] if DIAG else [])
+        + ([("MASKW_HG", str(hg))] if hg > 1 else [])
+        + ([("MASKW_FAST", "1")] if mwf else [])
+    )
     if css is not None:
         css_w, chunk = css
         cbs += [cb(base + CSS_CB, ttnn.uint32, css_w * 4, 1) for base in (0, CB_STRIDE)]
@@ -224,8 +241,9 @@ def sparse_bias_fp32(pair_bias, idx_rm, out=None, memory_config=None, device=Non
     if css is not None:
         acc_args += list(ttnn.TensorAccessorArgs(css[0]).get_compile_time_args())
         css_shape = (int(css[0].padded_shape[-1]), int(css[1]))
+    mwf = _maskw_fast_on()
     key = _cache_key(pair_bias, idx_rm, out, device,
-                     tuple(ct_head) + tuple(acc_args) + (DIAG, css_shape, _heads_per_group(H)))
+                     tuple(ct_head) + tuple(acc_args) + (DIAG, css_shape, _heads_per_group(H), int(mwf)))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(pair_bias, idx_rm, out, device, ct_head, acc_args, css_shape)
@@ -233,6 +251,19 @@ def sparse_bias_fp32(pair_bias, idx_rm, out=None, memory_config=None, device=Non
     addrs = [pair_bias.buffer_address(), idx_rm.buffer_address(), out.buffer_address()]
     if css is not None:
         addrs.append(css[0].buffer_address())
+    if mwf:
+        from . import mm_generic as _MMG
+        mpd = _MMG.bound_mpd(entry, device, tuple(addrs))
+        if mpd is None:
+            for k in entry["kernels"]:
+                k.common_runtime_args = addrs
+            pd = ttnn.ProgramDescriptor(
+                kernels=entry["kernels"], semaphores=[], cbs=entry["cbs"]
+            )
+            mpd = _MMG.remember_bound_mpd(entry, device, tuple(addrs), pd)
+        STATS[0] += 1
+        ttnn.generic_op([pair_bias, idx_rm, out] + ([] if css is None else [css[0]]), mpd)
+        return out
     if ADDR_WRITE_MODE == "in_place":
         pd = entry["pd"]
         for k in pd.kernels:

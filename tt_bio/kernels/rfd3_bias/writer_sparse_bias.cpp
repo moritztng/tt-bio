@@ -62,6 +62,9 @@
 #ifndef MASKW_HG
 #define MASKW_HG 1
 #endif
+#ifndef MASKW_FAST
+#define MASKW_FAST 0
+#endif
 template <typename A>
 inline void out_write(uint32_t l1, const A& s, uint32_t page, uint32_t bytes) {
     if constexpr (MASKW_DIAG != 2) {
@@ -148,14 +151,31 @@ void kernel_main() {
     // Prime every output tile with the fill value once. The tile after the last slot is never written after this:
     // the all-fill tile every empty key tile is sent from, and the source every used slot is refilled from.
     const uint32_t fill_l1 = out_base + OUT_SLOTS * SLOT_BYTES;
+    constexpr uint32_t NO_TILE = 0xFFFFFFFFu;
+    const uint64_t fill_noc = get_noc_addr(fill_l1);
+#if MASKW_FAST
+    {
+        const uint32_t fill_word = OUT16 ? ((fill & 0xFFFF0000u) | (fill >> 16)) : fill;
+        volatile tt_l1_ptr uint32_t* f32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fill_l1);
+        for (uint32_t w = 0; w < OUT_TILE_BYTES / 4; ++w) {
+            f32[w] = fill_word;
+        }
+        for (uint32_t t = 0; t < OUT_SLOTS * HG; ++t) {
+            noc_async_read(fill_noc, out_base + t * OUT_TILE_BYTES, OUT_TILE_BYTES);
+        }
+        noc_async_read_barrier();
+    }
+    constexpr bool DB = (OUT_SLOTS >= 4) && ((OUT_SLOTS & (OUT_SLOTS - 1)) == 0);
+    constexpr uint32_t HALF = DB ? (OUT_SLOTS / 2) : OUT_SLOTS;
+    uint32_t pool_pending = 0;
+#else
     for (uint32_t t = 0; t <= OUT_SLOTS * HG; ++t) {
         for (uint32_t w = 0; w < OUT_TILE_WORDS; ++w) {
             put<OUT16>(out_base + t * OUT_TILE_BYTES, w, fill);
         }
     }
+#endif
 
-    constexpr uint32_t NO_TILE = 0xFFFFFFFFu;
-    const uint64_t fill_noc = get_noc_addr(fill_l1);
     uint32_t slot_jt[OUT_SLOTS];
     for (uint32_t slot = 0; slot < OUT_SLOTS; ++slot) {
         slot_jt[slot] = NO_TILE;
@@ -193,6 +213,9 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#if MASKW_FAST
+        pool_pending = 0;
+#endif
 #ifdef CSS_CPT
         if (css_fresh) {
             css_q = q;
@@ -217,6 +240,19 @@ void kernel_main() {
         for (uint32_t w = 0; w < OCC_WORDS; ++w) {
             occ[w] = 0;
         }
+#if MASKW_FAST
+        const tt_l1_ptr uint32_t* idx_c = const_cast<const tt_l1_ptr uint32_t*>(idx_l1);
+        const tt_l1_ptr uint16_t* bias_c = const_cast<const tt_l1_ptr uint16_t*>(bias_l1);
+        for (uint32_t r = 0; r < (MASKW_DIAG == 3 ? 0 : rows); ++r) {
+            const tt_l1_ptr uint32_t* irow = idx_c + r * IDX_ROW_WORDS;
+            for (uint32_t sidx = 0; sidx < K; ++sidx) {
+                const uint32_t jt = irow[sidx] >> 5;
+                if (jt < Jt) {
+                    occ[jt >> 5] |= 1u << (jt & 31);
+                }
+            }
+        }
+#else
         for (uint32_t r = 0; r < (MASKW_DIAG == 3 ? 0 : rows); ++r) {
             volatile tt_l1_ptr uint32_t* irow = idx_l1 + r * IDX_ROW_WORDS;
             for (uint32_t sidx = 0; sidx < K; ++sidx) {
@@ -226,11 +262,12 @@ void kernel_main() {
                 }
             }
         }
+#endif
         uint32_t used = 0;
 
-        // Restore every used slot to all-fill from the fill tile. Called only with their writes flushed.
-        auto refill = [&]() {
-            for (uint32_t slot = 0; slot < OUT_SLOTS; ++slot) {
+        // Restore every used slot in [lo, hi) to all-fill from the fill tile. Called only with their writes flushed.
+        auto refill_range = [&](uint32_t lo, uint32_t hi, bool wait) {
+            for (uint32_t slot = lo; slot < hi; ++slot) {
                 if (slot_jt[slot] != NO_TILE) {
                     for (uint32_t g = 0; g < HG; ++g) {
                         noc_async_read(fill_noc, out_base + slot * SLOT_BYTES + g * OUT_TILE_BYTES, OUT_TILE_BYTES);
@@ -238,7 +275,9 @@ void kernel_main() {
                     slot_jt[slot] = NO_TILE;
                 }
             }
-            noc_async_read_barrier();
+            if (wait) {
+                noc_async_read_barrier();
+            }
         };
 
         // Head g's page of key tile jt is out_page + g * It * Jt.
@@ -260,11 +299,48 @@ void kernel_main() {
                 continue;
             }
             const uint32_t slot = used++ & (OUT_SLOTS - 1);
+#if MASKW_FAST
+            if constexpr (DB) {
+                if ((slot & (HALF - 1)) == 0) {
+                    const uint32_t pool = slot / HALF;
+                    if (pool_pending & (1u << pool)) {
+                        noc_async_read_barrier();
+                        pool_pending = 0;
+                    }
+                }
+            }
+#endif
             const uint32_t out_addr_l1 = out_base + slot * SLOT_BYTES;
 
             const uint32_t col_lo = jt * 32;
             const uint32_t col_hi = col_lo + 32;
             for (uint32_t r = 0; r < rows; ++r) {
+#if MASKW_FAST
+                const tt_l1_ptr uint32_t* irow = idx_c + r * IDX_ROW_WORDS;
+                const uint32_t r_face = ((r >> 4) << 9) + ((r & 15) << 4);
+                uint32_t sidx = cur[r];
+                while (sidx < K) {
+                    const uint32_t j = irow[sidx];
+                    if (j >= col_hi) {
+                        break;
+                    }
+                    const uint32_t jc = j - col_lo;
+                    const uint32_t sc = sidx & 31;
+                    const uint32_t boff = (sidx >> 5) * (BIAS_TILE_BYTES / 2) + r_face + ((sc & 16) << 4) + (sc & 15);
+                    const uint32_t ooff = r_face + ((jc & 16) << 4) + (jc & 15);
+                    for (uint32_t g = 0; g < HG; ++g) {
+                        const uint16_t bv = bias_c[g * BIAS_HEAD_ELEMS + boff];
+                        if constexpr (OUT16) {
+                            reinterpret_cast<tt_l1_ptr uint16_t*>(out_addr_l1 + g * OUT_TILE_BYTES)[ooff] = bv;
+                        } else {
+                            reinterpret_cast<tt_l1_ptr uint32_t*>(out_addr_l1 + g * OUT_TILE_BYTES)[ooff] =
+                                static_cast<uint32_t>(bv) << 16;
+                        }
+                    }
+                    ++sidx;
+                }
+                cur[r] = sidx;
+#else
                 volatile tt_l1_ptr uint32_t* irow = idx_l1 + r * IDX_ROW_WORDS;
                 uint32_t sidx = cur[r];
                 while (sidx < K) {
@@ -281,21 +357,58 @@ void kernel_main() {
                     ++sidx;
                 }
                 cur[r] = sidx;
+#endif
             }
             slot_jt[slot] = jt;
+#if MASKW_FAST
+            asm volatile("" ::: "memory");
+#endif
 
             for (uint32_t g = 0; g < HG; ++g) {
                 out_write(out_addr_l1 + g * OUT_TILE_BYTES, s_out, out_page + g * HEAD_PAGES, OUT_TILE_BYTES);
             }
             ++out_page;
-            // Every slot is written out after this, so all of them can be refilled for jt + 1.
+            // Every slot in the pool is written out after this, so it can be refilled for reuse.
+#if MASKW_FAST
+            if constexpr (DB) {
+                if ((slot & (HALF - 1)) == HALF - 1) {
+                    const uint32_t pool = slot / HALF;
+                    noc_async_writes_flushed();
+                    refill_range(pool * HALF, (pool + 1) * HALF, false);
+                    pool_pending |= (1u << pool);
+                }
+            } else {
+                if (slot == OUT_SLOTS - 1) {
+                    noc_async_writes_flushed();
+                    refill_range(0, OUT_SLOTS, true);
+                }
+            }
+#else
             if (slot == OUT_SLOTS - 1) {
                 noc_async_write_barrier();
-                refill();
+                refill_range(0, OUT_SLOTS, true);
             }
+#endif
         }
         // Jt is not in general a multiple of OUT_SLOTS. Drain, then hand the next band a set of clean slots.
+#if MASKW_FAST
+        if (group + 1 < end_group) {
+            if (used > 0) {
+                noc_async_writes_flushed();
+                refill_range(0, OUT_SLOTS, false);
+            }
+        } else {
+            noc_async_write_barrier();
+            if constexpr (DB) {
+                if (pool_pending) {
+                    noc_async_read_barrier();
+                    pool_pending = 0;
+                }
+            }
+        }
+#else
         noc_async_write_barrier();
-        refill();
+        refill_range(0, OUT_SLOTS, true);
+#endif
     }
 }
