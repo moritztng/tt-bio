@@ -22,7 +22,9 @@ ENV_KNOBS = {"gsm": "RFD3_GATHERED_SOFTMAX", "bs": "RFD3_BLOCK_SPARSE",
              "mwf": "RFD3_MASKW_FAST", "pchain": "RFD3_PAIR_CHAIN",
              "pch2": "RFD3_PAIR_CHAIN_H2", "pche2": "RFD3_PAIR_CHAIN_ELH2",
              "pchl": "RFD3_PAIR_CHAIN_LOFI",
-             "rnaa": "RFD3_RMSNORM_ADDCMUL_AT"}
+             "rnaa": "RFD3_RMSNORM_ADDCMUL_AT",
+             "sasdpa4": "RFD3_SPARSE_ATOM_SDPA_V4",
+             "dpbsf": "RFD3_DPB_SF"}
 
 
 def apply(arm):
