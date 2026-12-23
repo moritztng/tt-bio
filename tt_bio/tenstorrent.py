@@ -17942,9 +17942,10 @@ class Transition(Module):
             # Not on Wormhole: there this fc3 accumulates K blocks of 8 in an fp32 dest, and HiFi2 moves one
             # element of 1.9M by 9.5e-7 (pair 736, b8fid_check --repeat 3, deterministic either way).
             ckc = self.compute_kernel_config
+            _fc3_wh_bf8 = is_wormhole() and os.environ.get("TT_BIO_WH_TRANSITION_FC3_BF8FID") == "1"
             x_dram = _transition_linear(
                 "fc3", x, self.fc3_weight,
-                compute_kernel_config=ckc if is_wormhole() else bfp8_fidelity(ckc, x, self.fc3_weight),
+                compute_kernel_config=bfp8_fidelity(ckc, x, self.fc3_weight) if (not is_wormhole() or _fc3_wh_bf8) else ckc,
                 dtype=dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )

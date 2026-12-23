@@ -2422,19 +2422,34 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                         and copy is None and not _t2_zw(kt, nt, x, resid=resid, retile=xcm))
         _z_single = ((bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False)) or _out_z_alias)
                      and copy is None and not _t2_zw(kt, nt, x, resid=resid, retile=xcm))
-        if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
-                   and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
-                   and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
-                                      psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                      rt_alias=bool(T2_RT_ALIAS or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok)) and not _rt_split,
-                                      mr_alias=bool(T2_MR_ALIAS or wh_h3_m4),
-                                      xc_p_alias=bool(T2_XC_P_ALIAS or wh_h3_m4) and not _rt_split,
-                                      rt_alias_split=_rt_split,
-                                      z_single=_z_single,
-                                      out_z_alias=_out_z_alias,
-                                      fold_bias=fold_bias,
-                                      wdt=wdt) <= cap
-                   for mb in mbs for rin in ins):
+        _exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", False)
+        _batch = int(xcm.shape[0])
+        _fits = False
+        for mb in mbs:
+            if TILE % mb or (mb * nt) % 4:
+                continue
+            if T2PK_MB is None and _t2pk_tail_split(nu, ncores, mb)[1] < 0.85:
+                continue
+            _lb = _t2_ln_batch_on(kt, nt, mb, False, False, None, 0, None, cap, psig=psig, batch=_batch, check_room=False) if _exact_mb_cb else False
+            _lf = (_t2_ln_fused(_lb, retile, False, False, None, 0, None) & (~2 if no_gb else ~0)) if _exact_mb_cb else 0
+            for rin in ins:
+                if _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
+                                  psig=psig, ln_batch=_lb, stats=False, pk_in=rin, no_gb=no_gb,
+                                  ln_fused=_lf,
+                                  rt_alias=bool(T2_RT_ALIAS or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok)) and not _rt_split,
+                                  drop_var=(bool(T2_DROP_VAR or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok)) if _exact_mb_cb else False),
+                                  mr_alias=bool(T2_MR_ALIAS or wh_h3_m4) if _exact_mb_cb else False,
+                                  xc_p_alias=bool(T2_XC_P_ALIAS or wh_h3_m4) and not _rt_split,
+                                  rt_alias_split=_rt_split,
+                                  z_single=_z_single,
+                                  out_z_alias=_out_z_alias,
+                                  fold_bias=fold_bias,
+                                  wdt=wdt) <= cap:
+                    _fits = True
+                    break
+            if _fits:
+                break
+        if not _fits:
             why = "l1"
     if why is not None and record:
         T2PK_WHY[why] = T2PK_WHY.get(why, 0) + 1
