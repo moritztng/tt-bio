@@ -72,7 +72,7 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert wh_normal == of3.WH_NORMAL_LEVERS | of3.WH_NORMAL_MODEL_LEVERS["openfold3"]
     ob_normal, ob_fast = of3.WH_MODEL_LEVERS["openbind"]
     assert (ob_normal | ob_fast) <= set(T.LEVERS)
-    assert ob_fast - of3.WH_FAST_LEVERS == of3._OF3_WH_FAST_DIT64
+    assert ob_fast - of3.WH_FAST_LEVERS == of3._OF3_WH_FAST_DIT64 | of3._OF3_WH_FAST_W2
     assert ob_normal == of3.WH_NORMAL_LEVERS | of3.WH_NORMAL_MODEL_LEVERS["openbind"]
 
 

@@ -451,7 +451,15 @@ _OF3_WH_FAST_DIT64 = frozenset({
 # S512: DockQ +0.0055 [-0.0013, +0.0153], lDDT-CA +0.0015, TM +0.0059, ipTM +0.0138, docking 22 -> 23/44,
 #       pose med 0.900 A vs 4.750 A floor; NO-JIT speed -5.16% (all 4 seeds GEO 0.9032).
 # cdk2x2_512 (w9a/w9b, 1000 MHz, --repeat 3): 9.958 -> 9.431 s (-5.29% c21) / 10.029 -> 9.431 s (-5.96% c23).
-# Scoped to openfold3 only; openbind keeps WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 until graded.
+# OpenBind-0 Wormhole --fast promotes _OF3_WH_FAST_W2 and _OF3_WH_FAST_KNOBS (+ _OF3_T1_NB_8).
+# Grades (.103 UF-EV-A2-GWH01, 1000 MHz, w5b0ee52524, 44 paired folds each, 0 failed/non-finite):
+# S512 PASS (grade-wh_ob_w2-g512.md): DockQ +0.0019 [-0.0078, +0.0136], lDDT-CA +0.0001, TM +0.0026,
+#       pLDDT +0.0004, ipTM -0.0020, docking 29 -> 30/44 (68.2%), pose med 0.352 A vs 0.556 A floor,
+#       repro subset (5/11) med 0.161 A max 0.444 A; speed median -6.36% (-2.38% to -6.93%, 11/11 faster).
+# S11 PASS (grade-wh_ob_w2-g1.md): DockQ -0.0097 [-0.0192, -0.0003], lDDT-CA -0.0006, TM -0.0062,
+#      pLDDT +0.0016, ipTM +0.0114, docking 26 -> 25/44 (56.8%), repro subset (9LLG) med 0.143 A max 0.154 A;
+#      speed median -1.31% (-3.00% to +0.27%, 10/11 faster).
+# cdk2x2_512 (1000 MHz): .103 load ~40 10.383 -> 9.735 s (-6.24%), .108 unloaded 10.244 -> 9.554 s (-6.74%).
 _OF3_WH_FAST_W2 = frozenset({
     "dit_w8", "dit_qkvf_h2", "dit_shoist",
     "triatt_q10", "triatt_tail_wh_noc", "triatt_ln_w8", "triatt_tail_wh_gpt",
@@ -465,7 +473,7 @@ WH_MODEL_LEVERS = {
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2),
     "openbind": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
-        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2),
 }
 # OpenBind-0 Blackhole --fast promotes the graded 2x+25x stack without _OF3_BH_FAST_3X or _OF3_BH_FAST_KNOBS
 # (so triatt_ln.BIAS_B8 stays False and ending bias_heads stays bit-exact BF16). Normal stays on NORMAL_LEVERS.
@@ -1043,7 +1051,7 @@ class OpenFold3(Module):
         )
         _wh_k_env = os.environ.get("TT_BIO_OF3_WH_KNOBS")
         self._wh_fast_knobs = (
-            _T.is_wormhole() and model == "openfold3"
+            _T.is_wormhole() and model in ("openfold3", "openbind")
             and (_wh_k_env == "1" if _wh_k_env is not None else _OF3_WH_FAST_DIT64 <= self._levers)
         )
         with _T.lever_scope(self._levers), self.bh_fast_scope():
