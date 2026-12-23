@@ -16,7 +16,7 @@ is measured on the warmup steps of the same run.
 """
 import collections, json, os, pathlib, shutil, statistics, sys, time
 
-from gap_knobs import apply                                               # noqa: E402
+from gap_knobs import apply, file_stem                                    # noqa: E402
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 opts = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
 ARM, OUT = args[0], pathlib.Path(args[1])
@@ -120,7 +120,7 @@ def main():
     M.RFD3DiffusionModule.__call__ = stepped
 
     specs = json.loads(pathlib.Path(FIXTURE).read_text())
-    out_dir = "/tmp/gap_itemise_%s" % ARM
+    out_dir = "/tmp/gap_itemise_%s" % file_stem(ARM)
     shutil.rmtree(out_dir, ignore_errors=True)
     t0 = time.perf_counter()
     rfd3_design.run_design(specs, out_dir, checkpoint_dir=str(WEIGHTS), from_pdb=True, num_timesteps=STEPS, seed=42,

@@ -27,7 +27,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 opts = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
 D = pathlib.Path(args[0])
-REF = opts.get("ref", "exact")
+from gap_knobs import file_stem
+REF = file_stem(opts.get("ref", "exact"))
 N_DES = int(opts.get("n-design", 100))
 
 spec = importlib.util.spec_from_file_location("cs", ROOT / "perf" / "wh-correctness" / "check_structure.py")
