@@ -974,7 +974,7 @@ class OF3DiffusionTransformer(Module):
             b8_adaln = (_T.lever("adaln_at")
                         and (os.environ["TT_BIO_OF3_ADALN_B8OUT"] == "1"
                              if "TT_BIO_OF3_ADALN_B8OUT" in os.environ
-                             else (not blk._wormhole and bool(ADALN_B8OUT))))
+                             else bool(ADALN_B8OUT)))
             b8_dt = ttnn.bfloat8_b if b8_adaln else None
             if (not blk._wormhole or env_flag("TT_BIO_OF3_WH_SIG_BF16", False)) and _T.lever("dit_sig_bf16"):
                 from . import sig_bf16 as _sig_bf16

@@ -400,7 +400,13 @@ _OF3_BH_FAST_KNOBS = (
 )
 _OF3_WH_FAST_KNOBS = (
     ("triatt_sdpa_tail", "K_BUF_OVERRIDE", 2),
-    ("trimul_tail", "T1_GATH_WR", 1),
+    ("triatt_sdpa_tail", "GATE_LUT2", True),
+    ("triatt_sdpa_tail", "WH_ZT_SPLIT", True),
+    ("triatt_sdpa_tail", "WH_GATE_PACK_THREAD", True),
+    ("triatt_ln", "LN_MMRED_FAST", True),
+    ("triatt_ln", "MV_CACHE", True),
+    ("triatt_ln", "BIAS_B8_MULTI", True),
+    ("trimul_tail", "T1_GATH_WR", 8),
     ("trimul_tail", "T1_ZPIPE", 2),
     ("trimul_tail", "T1_WPAIR_OP", 1),
     ("trimul_tail", "T1_GOUT_FL", 3),
@@ -409,7 +415,18 @@ _OF3_WH_FAST_KNOBS = (
     ("trimul_tail", "T2_RD_GZ", 1),
     ("trimul_tail", "T2_PSIG_FIRST", True),
     ("bmm_res", "W_TRID", True),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("tenstorrent", "OF3_APB_L1O", True),
+    ("openfold3_template", "TMPL_DEDUP", True),
+    ("openfold3_diffusion_transformer", "ADALN_B8OUT", True),
+    ("openfold3_diffusion_transformer", "ADALN_G1_FAST", True),
+    ("openfold3_diffusion_transformer", "ADALN_FSIG", True),
+    ("openfold3_confidence", "CONF_DIST_FUSE", True),
+    ("openfold3_confidence", "CONF_SLICE_D2H", True),
     ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_sample_diffusion", "NZ_BF16", True),
+    ("openfold3_sample_diffusion", "STAGE_MODE", "dev"),
     ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
     ("openfold3_host_prep", "COMPACT_APC", True),
     ("openfold3_host_prep", "DEV_LQ", True),
@@ -427,10 +444,25 @@ _OF3_WH_FAST_DIT64 = frozenset({
     "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig",
     "dit_cond_l1", "dit_sig_cons", "adaln_at", "atom_dit_fuse",
 })
+# whx-of3-w2 stack (g11nt_dd86158e6f S11 + g512nt_dd86158e6f S512 wormhole_b0 PASS, 44/44 paired folds each,
+# 0 failed/non-finite/OOM, 1000 MHz on .108; state/whx/OF3-W2.md):
+# S11: DockQ -0.0035 [-0.0086, +0.0009], lDDT-CA -0.0009, TM -0.0009, docking 22 -> 22/44,
+#      pose med 0.658 A vs 1.266 A floor, 9TY2 med 0.277 A; speed -0.65% (GEO 0.9935).
+# S512: DockQ +0.0055 [-0.0013, +0.0153], lDDT-CA +0.0015, TM +0.0059, ipTM +0.0138, docking 22 -> 23/44,
+#       pose med 0.900 A vs 4.750 A floor; NO-JIT speed -5.16% (all 4 seeds GEO 0.9032).
+# cdk2x2_512 (w9a/w9b, 1000 MHz, --repeat 3): 9.958 -> 9.431 s (-5.29% c21) / 10.029 -> 9.431 s (-5.96% c23).
+# Scoped to openfold3 only; openbind keeps WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 until graded.
+_OF3_WH_FAST_W2 = frozenset({
+    "dit_w8", "dit_qkvf_h2", "dit_shoist",
+    "triatt_q10", "triatt_tail_wh_noc", "triatt_ln_w8", "triatt_tail_wh_gpt",
+    "trimul_ln_fused", "t1_lut2z_ns",
+    "apb_qkvf_bf16", "of3_nproj_pre", "of3_alg_update",
+    "trimul_t2pk", "t2_sig_lut2", "t2_ln_fold_gb", "t2_wh_h3_m4", "trimul_t2_w8",
+})
 WH_MODEL_LEVERS = {
     "openfold3": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
-        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2),
     "openbind": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
@@ -1471,7 +1503,10 @@ class OpenFold3(Module):
             if rw is None:
                 rw = _RngWorker()
                 self._rng_worker = rw
-            nz_bf16 = env_flag("TT_BIO_OF3_NZ_BF16", False)
+            from . import openfold3_sample_diffusion as _of3_sd
+            nz_bf16 = (os.environ["TT_BIO_OF3_NZ_BF16"] == "1"
+                       if "TT_BIO_OF3_NZ_BF16" in os.environ
+                       else bool(_of3_sd.NZ_BF16))
             def _build_pre_smp():
                 xl_all, rt_all, tr_all, nz_all = rw.run(
                     seeds_pre, n_atoms_pre, NP, noise_schedule,
