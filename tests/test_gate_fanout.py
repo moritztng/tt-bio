@@ -1578,6 +1578,26 @@ def test_perf_against_last_is_the_newest_release_tag(tmp_path):
     assert gf.last_tag(tmp_path) == "v0.15.1"
 
 
+def test_prepare_fetches_only_perf_against_tag_without_silencing_errors(monkeypatch):
+    import types
+    cmds = []
+
+    def fake_ssh(self, cmd, **kw):
+        cmds.append(cmd)
+        if "worktree add" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    h = gf.Host("qb1", {"arch": "bh", "card_type": "p150a", "root": "/r", "perf_against": "v0.63.0",
+                        "lock": "/l/card{card}.lock"}, "a" * 40)
+    monkeypatch.setattr(gf.Host, "ssh", fake_ssh)
+    h.prepare()
+    prep = cmds[0]
+    assert "fetch -q --tags origin" not in prep
+    assert "rev-parse -q --verify v0.63.0^{commit}" in prep
+    assert "fetch origin tag v0.63.0" in prep
+
+
 def test_a_dead_card_is_retired_and_its_leg_runs_on_another_card(tmp_path):
     host = _host("qb2", "bh", tmp_path)
     legs = [gf.Leg(f"ux:m{i}", [], "ux") for i in range(6)]
