@@ -73,6 +73,7 @@ TILE_HW = 32
 STATS_GRES = [0, 0]   # served, declined
 STATS_FUSED = [0, 0]  # served, declined
 STATS_QKVG = [0, 0]   # served, declined
+STATS_QKVG_WHY: dict[str, int] = {}
 _GRES_8X12V3_CACHE: dict = {}
 _GRES_8X8_CACHE: dict = {}
 _FC12G_B2A_CACHE: dict = {}
@@ -1822,16 +1823,26 @@ def qkvg_8x8(
         or wq.layout != ttnn.TILE_LAYOUT or wg.layout != ttnn.TILE_LAYOUT
         or any(t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for t in (x, wq, bq, wg))
     ):
+        _why = (
+            f"g={gx}x{gy}:mc={m_chunks}:k={x_pad[-1]}:"
+            f"wq={tuple(int(d) for d in wq.shape)}/{wq.dtype}:"
+            f"wg={tuple(int(d) for d in wg.shape)}/{wg.dtype}:"
+            f"x={x.dtype}:bq={bq.dtype}:"
+            f"lay={x.memory_config().memory_layout.name}"
+        )
+        STATS_QKVG_WHY[_why] = STATS_QKVG_WHY.get(_why, 0) + 1
         STATS_QKVG[1] += 1
         return None
 
     fid, approx, fp32, dst_full = ckc_args(ckc)
     if not fp32:
+        STATS_QKVG_WHY["no_fp32"] = STATS_QKVG_WHY.get("no_fp32", 0) + 1
         STATS_QKVG[1] += 1
         return None
 
     mc_out = (ttnn.L1_MEMORY_CONFIG if m_chunks == 1 else ttnn.DRAM_MEMORY_CONFIG) if memory_config is None else memory_config
     if mc_out.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        STATS_QKVG_WHY["out_sharded"] = STATS_QKVG_WHY.get("out_sharded", 0) + 1
         STATS_QKVG[1] += 1
         return None
     oq = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x_sh[:-1]) + [3072]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, mc_out)
@@ -1846,6 +1857,7 @@ def qkvg_8x8(
             if CAPTURING[0]:
                 ttnn.deallocate(oq)
                 ttnn.deallocate(og)
+                STATS_QKVG_WHY["bq_capture"] = STATS_QKVG_WHY.get("bq_capture", 0) + 1
                 STATS_QKVG[1] += 1
                 return None
             _evict_stale(_QKVG_BQ_B8_CACHE, gen)

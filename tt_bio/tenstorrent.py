@@ -7948,6 +7948,7 @@ _TRIMUL_MM_TRANSPOSE = env_flag("TT_BIO_TRIMUL_MM_TRANSPOSE", TRIMUL_MM_TRANSPOS
 # 512 aa and, before the split path below asked for it, none at 298 aa.
 TRIMUL_MM_TRANSPOSE_STATS: dict = {}
 BRES_T2_FUSE_STATS: list[int] = [0, 0]  # [hits, declines] for opt-in trimul_bres_t2_fuse
+BRES_T2_FUSE_SKIP: dict[str, int] = {}
 
 
 def _mm_transpose_deferred(program_config) -> bool:
@@ -13365,7 +13366,8 @@ class TriangleMultiplication(Module):
                             and self.p_out_bias is None and not ops.taping() and stats_out is None
                             and not rows_tail_now()
                             and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
-                            and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
+                            and g_out_fused.dtype == ttnn.bfloat8_b
+                            and x_in.dtype in (ttnn.bfloat8_b, ttnn.bfloat16)
                             and self.out_p_weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
                             and all(t.memory_config().buffer_type == ttnn.BufferType.DRAM
                                     and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
@@ -13390,6 +13392,17 @@ class TriangleMultiplication(Module):
                             self.stats_written = False
                             return fused_z
                         BRES_T2_FUSE_STATS[1] += 1
+                    elif lever("trimul_bres_t2_fuse") and len(BRES_T2_FUSE_SKIP) < 16:
+                        _gd = g_out_fused.dtype if g_out_fused is not None else None
+                        _gm = g_out_fused.memory_config().buffer_type if g_out_fused is not None else None
+                        _sk = (
+                            f"cd={c_done}:ch={int(a_chunk.shape[1])}/{self._hidden}:ng={n_pairs // group}:"
+                            f"s32={stream32 is not None}:ai={int(add_to_input)}:go={g_out_fused is not None}:"
+                            f"xn={int(x_normed)}:pb={self.p_out_bias is not None}:tap={int(ops.taping())}:"
+                            f"dt={a_chunk.dtype}/{b_chunk.dtype}/{_gd}/{x_in.dtype}:"
+                            f"mem={a_chunk.memory_config().buffer_type}/{b_chunk.memory_config().buffer_type}/{_gm}/{x_in.memory_config().buffer_type}"
+                        )
+                        BRES_T2_FUSE_SKIP[_sk] = BRES_T2_FUSE_SKIP.get(_sk, 0) + 1
                     use_bres = bool(bres_split and branch == "t1" and (
                         bres_split != "auto_l1"
                         or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
@@ -16309,7 +16322,7 @@ class AttentionPairBias(Module):
                 1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
             if (g_pre is None and (_qkvg_bh or _qkvg_wh) and not self.recentre
                     and lp is None and self.dtype == ttnn.bfloat16
-                    and ((_qkvg_wh and _qkvg_l1_fits)
+                    and ((_qkvg_wh and (_qkvg_l1_fits or env_flag("TT_BIO_WH_QKVG_DRAM", False)))
                          or (_qkvg_bh and (tok_qkv_l1 or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE))))):
                 from tt_bio import dit_mcast
                 _qg_ckc = self.compute_kernel_config

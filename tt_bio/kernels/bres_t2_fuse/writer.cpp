@@ -25,6 +25,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "common.hpp"
 
+#ifndef BRES_T2_Z_BF16
+#define BRES_T2_Z_BF16 0
+#endif
+
 void kernel_main() {
     using namespace bres_t2;
 
@@ -55,7 +59,7 @@ void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<14>();
     const auto so = TensorAccessor(o_args, out_addr);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, false, (BRES_T2_Z_BF16 != 0)>;
     constexpr uint32_t CH_COUNT = KT_C * TILE;
     constexpr uint32_t SLOT_BYTES = CH_COUNT * BFP8_TILE_BYTES;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -116,7 +120,7 @@ void kernel_main() {
         }
 
         // Phase 2: write updated z blocks back to DRAM in place.
-        rebind_cb_df(CB_OUT, pool_base + PL::p2_out_off, PL::p2_out_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_OUT, pool_base + PL::p2_out_off, PL::p2_out_sz, PL::Z_TILE_BYTES);
         for (uint32_t bi = 0; bi < num_p2_blocks; ++bi) {
             const uint32_t si = get_arg_val<uint32_t>(5 + bi * 4 + 0);
             const uint32_t sj = get_arg_val<uint32_t>(5 + bi * 4 + 1);
@@ -130,7 +134,7 @@ void kernel_main() {
             for (uint32_t m = 0; m < MB; ++m) {
                 const uint32_t row = b * S + si * TILE + row0 + m;
                 const uint32_t base_pg = (row * ST + sj) * NT_Z;
-                for (uint32_t n = 0; n < NT_Z; ++n, rd += BFP8_TILE_BYTES) {
+                for (uint32_t n = 0; n < NT_Z; ++n, rd += PL::Z_TILE_BYTES) {
                     noc_async_write_page(base_pg + n, so, rd);
                 }
             }

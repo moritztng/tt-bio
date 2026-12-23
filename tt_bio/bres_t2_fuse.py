@@ -111,6 +111,7 @@ def phase2_t2pk_cb_bytes(
     with_c0: bool = False,
     with_c15: bool = False,
     pk_in: int = 0,
+    z_bf16: bool = False,
 ) -> tuple[int, bool]:
     """Exact ``t2pk`` CB bytes matching ``trimul_tail._t2pk_cb_bytes`` for bfp8 ``x``/``g``/``z``.
 
@@ -134,14 +135,15 @@ def phase2_t2pk_cb_bytes(
     xc_rt_bytes = 0 if xcp_on else xc_need
     c0_b = (TILE * kt * BFP8_TILE_BYTES) if with_c0 else 0
     c15_b = (TILE * pk_in * BFP8_TILE_BYTES) if with_c15 else 0
+    z_tb = BF16_TILE_BYTES if z_bf16 else BFP8_TILE_BYTES
     p2 = (
         c0_b
         + kt * nt * BF16_TILE_BYTES  # c_1 wp (doubles as retile scratch when in-place)
-        + 2 * blk * BFP8_TILE_BYTES  # c_2 out
+        + 2 * blk * z_tb             # c_2 out
         + mb * kt * BF16_TILE_BYTES  # c_3 xn
         + blk * BF16_TILE_BYTES      # c_4 p
         + 2 * blk * BFP8_TILE_BYTES  # c_5 g
-        + 2 * blk * BFP8_TILE_BYTES  # c_7 z residual
+        + 2 * blk * z_tb             # c_7 z residual
         + (gb_tiles + 1) * BF16_TILE_BYTES  # c_8 gamma/beta or scalar
         + (1 + (ln_s if mr_on else 2 * ln_s) + var_tiles + tmp_k) * FP32_TILE_BYTES
         + xc_rt_bytes
@@ -159,6 +161,7 @@ def plan_wh_fusion(
     mb: int = 2,
     ln_batch: bool = True,
     b_depth: int = 2,
+    z_bf16: bool = False,
 ) -> PhaseBudget:
     """Compute exact per-core L1 budget for Architecture 3 (all-to-all L1 scatter + in-place retile)."""
     spatial_tiles = s_tiles * s_tiles
@@ -176,6 +179,7 @@ def plan_wh_fusion(
         ln_batch=ln_batch,
         with_c0=False,
         with_c15=False,
+        z_bf16=z_bf16,
     )
     return PhaseBudget(
         x_buf_bytes=x_buf_bytes,
@@ -320,6 +324,7 @@ def eligible_shape(
     mb: int = 2,
     b_depth: int = 2,
     l1_cap: int | None = None,
+    z_bf16: bool = False,
 ) -> tuple[bool, str]:
     """Pure-host eligibility check for Architecture 3 fusion (WH 8x9/8x8 and BH p300c 11x10)."""
     if s % TILE or c_x % TILE or c_z % TILE:
@@ -327,7 +332,9 @@ def eligible_shape(
     if batch < 1 or ncores < 1:
         return False, "shape"
     cap = default_l1_cap_85(ncores) if l1_cap is None else int(l1_cap)
-    plan = plan_wh_fusion(s // TILE, c_x // TILE, c_z // TILE, ncores=ncores, mb=mb, ln_batch=True, b_depth=b_depth)
+    plan = plan_wh_fusion(
+        s // TILE, c_x // TILE, c_z // TILE, ncores=ncores, mb=mb, ln_batch=True, b_depth=b_depth, z_bf16=z_bf16
+    )
     if plan.peak_bytes > cap:
         return False, f"l1:{plan.peak_bytes}>{cap}"
     return True, "ok"
@@ -389,6 +396,7 @@ def pool_layout_bytes(
     persist_w: bool = False,
     b_depth: int = 2,
     has_bias: bool = False,
+    z_bf16: bool = False,
 ) -> dict[str, int]:
     """Exact byte sizes matching ``tt_bio/kernels/bres_t2_fuse/common.hpp:PoolLayout``."""
     sp = s_tiles * s_tiles
@@ -405,12 +413,13 @@ def pool_layout_bytes(
     rt_x = c_x_tiles * TILE * BFP8_TILE_BYTES
     rt_total = _align_up(_align_up(_align_up(rt_rm) + rt_tz) + rt_x)
 
+    z_tb = BF16_TILE_BYTES if z_bf16 else BFP8_TILE_BYTES
     wp_bytes = c_x_tiles * c_z_tiles * BF16_TILE_BYTES
     p2_w = 0 if persist_w else wp_bytes
     p2_p = 2 * blk * BF16_TILE_BYTES
-    p2_out = 2 * blk * BFP8_TILE_BYTES
+    p2_out = 2 * blk * z_tb
     p2_g = 2 * blk * BFP8_TILE_BYTES
-    p2_z = 2 * blk * BFP8_TILE_BYTES
+    p2_z = 2 * blk * z_tb
     p2_ln = mb * c_x_tiles * BF16_TILE_BYTES
     p2_bias = (c_z_tiles * BF16_TILE_BYTES) if has_bias else 0
     p2_total = _align_up(
@@ -504,6 +513,7 @@ def default_b_chunk(
     ncores: int = WH_NCORES,
     transpose_a: bool = False,
     l1_cap: int | None = None,
+    z_bf16: bool = False,
 ) -> int:
     """Return the largest ``b_chunk <= min(batch, 32)`` fitting ``l1_cap`` (max 2 slots/core)."""
     cap = default_l1_cap_85(ncores) if l1_cap is None else int(l1_cap)
@@ -512,7 +522,10 @@ def default_b_chunk(
     for bc in range(1, min(batch, 32) + 1):
         if (sp * bc + ncores - 1) // ncores > 2:
             break
-        pl = pool_layout_bytes(s_tiles, c_x_tiles, c_z_tiles, mb=mb, transpose_a=transpose_a, ncores=ncores, b_chunk=bc)
+        pl = pool_layout_bytes(
+            s_tiles, c_x_tiles, c_z_tiles, mb=mb, transpose_a=transpose_a,
+            ncores=ncores, b_chunk=bc, z_bf16=z_bf16,
+        )
         if pl["total_l1"] <= cap:
             best = bc
     return best
@@ -529,7 +542,7 @@ def fused_bres_t2(
     transpose_a: bool = False,
     transpose_b: bool = False,
     eps: float = 1e-5,
-    mb: int = 2,
+    mb: int | None = None,
     b_chunk: int | None = None,
     b_depth: int | None = None,
     grid: tuple[int, int] = WH_GRID,
@@ -542,6 +555,10 @@ def fused_bres_t2(
     """
     import os
     import ttnn
+
+    if z.dtype not in (ttnn.bfloat8_b, ttnn.bfloat16):
+        return None
+    z_bf16 = z.dtype == ttnn.bfloat16
 
     sa = [int(d) for d in a.shape]
     sb = [int(d) for d in b.shape]
@@ -564,49 +581,62 @@ def fused_bres_t2(
         bd_candidates = (2, 1)
     else:
         bd_candidates = (2,)
-    chosen_bd = None
-    for bd_try in bd_candidates:
-        if bd_try not in (1, 2):
-            continue
-        ok, _reason = eligible_shape(batch, s, c_x, c_z, ncores=ncores, mb=mb, b_depth=bd_try, l1_cap=cap)
-        if ok:
-            chosen_bd = bd_try
-            break
-    if chosen_bd is None:
-        return None
-
-    if b_chunk is None:
-        bc = default_b_chunk(batch, st, kt_c, nt_z, mb=mb, ncores=ncores, transpose_a=transpose_a, l1_cap=cap)
-    else:
-        bc = int(b_chunk)
-        if bc < 1 or bc > 32:
-            return None
-        bc = min(bc, batch)
-    allow_pw = not env_flag("BRES_T2_NO_PERSIST_W", False)
-    # Prefer (b_depth=2, persist_w=True), then (2, False), then (1, True), then (1, False) under cap.
-    plan_order = []
-    for bd_try in bd_candidates:
-        if bd_try not in (1, 2):
-            continue
-        if allow_pw:
-            plan_order.append((bd_try, True))
-        plan_order.append((bd_try, False))
+    mb_candidates = (int(mb),) if mb is not None else (2, 1)
     has_bias = bias is not None
     if has_bias and (bias.dtype != ttnn.bfloat16 or int(bias.shape[-2]) != TILE or int(bias.shape[-1]) != c_z):
         return None
+    allow_pw = not env_flag("BRES_T2_NO_PERSIST_W", False)
+
+    mb_sel = None
     bd_sel = None
     persist_w = False
+    bc = 1
     pl = None
-    for bd_try, pw_try in plan_order:
-        cand = pool_layout_bytes(
-            st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores,
-            b_chunk=bc, persist_w=pw_try, b_depth=bd_try, has_bias=has_bias,
-        )
-        if cand["total_l1"] <= cap and cand["xc_need"] <= cand["p2_p"]:
-            bd_sel, persist_w, pl = bd_try, pw_try, cand
+    for mb_try in mb_candidates:
+        if mb_try not in (1, 2, 4):
+            continue
+        ok_any = False
+        for bd_try in bd_candidates:
+            if bd_try not in (1, 2):
+                continue
+            ok, _reason = eligible_shape(
+                batch, s, c_x, c_z, ncores=ncores, mb=mb_try, b_depth=bd_try, l1_cap=cap, z_bf16=z_bf16
+            )
+            if ok:
+                ok_any = True
+                break
+        if not ok_any:
+            continue
+        if b_chunk is None:
+            bc_try = default_b_chunk(
+                batch, st, kt_c, nt_z, mb=mb_try, ncores=ncores, transpose_a=transpose_a, l1_cap=cap, z_bf16=z_bf16
+            )
+        else:
+            bc_try = int(b_chunk)
+            if bc_try < 1 or bc_try > 32:
+                return None
+            bc_try = min(bc_try, batch)
+        # Prefer (b_depth=2, persist_w=True), then (2, False), then (1, True), then (1, False) under cap.
+        plan_order = []
+        for bd_try in bd_candidates:
+            if bd_try not in (1, 2):
+                continue
+            if allow_pw:
+                plan_order.append((bd_try, True))
+            plan_order.append((bd_try, False))
+        for bd_try, pw_try in plan_order:
+            cand = pool_layout_bytes(
+                st, kt_c, nt_z, mb=mb_try, transpose_a=transpose_a, ncores=ncores,
+                b_chunk=bc_try, persist_w=pw_try, b_depth=bd_try, has_bias=has_bias, z_bf16=z_bf16,
+            )
+            if cand["total_l1"] <= cap and cand["xc_need"] <= cand["p2_p"]:
+                mb_sel, bd_sel, persist_w, bc, pl = mb_try, bd_try, pw_try, bc_try, cand
+                break
+        if pl is not None:
             break
-    if pl is None or bd_sel is None:
+    if pl is None or bd_sel is None or mb_sel is None:
         return None
+    mb = mb_sel
 
     dev = a.device()
     ck = (dev.id(), c_x, eps)
@@ -634,7 +664,7 @@ def fused_bres_t2(
     z8_fp32 = env_flag("BRES_T2_Z8_FP32", True)
     key = (
         dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b),
-        gx, gy, sbw, persist_w, bd_sel, has_bias, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
+        gx, gy, sbw, persist_w, bd_sel, has_bias, z_bf16, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
     )
     entry = _CACHE.get(key)
     if entry is None:
@@ -660,11 +690,19 @@ def fused_bres_t2(
             ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
             ttnn.CBFormatDescriptor(buffer_index=4, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
             # Phase 2 CBs (rebound inside CB_POOL; CB_W moved out when persist_w=True)
-            ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(
+                buffer_index=6,
+                data_format=ttnn.bfloat16 if z_bf16 else ttnn.bfloat8_b,
+                page_size=BF16_TILE_BYTES if z_bf16 else BFP8_TILE_BYTES,
+            ),
             ttnn.CBFormatDescriptor(buffer_index=7, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
             ttnn.CBFormatDescriptor(buffer_index=8, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
             ttnn.CBFormatDescriptor(buffer_index=9, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
-            ttnn.CBFormatDescriptor(buffer_index=13, data_format=ttnn.bfloat8_b, page_size=BFP8_TILE_BYTES),
+            ttnn.CBFormatDescriptor(
+                buffer_index=13,
+                data_format=ttnn.bfloat16 if z_bf16 else ttnn.bfloat8_b,
+                page_size=BF16_TILE_BYTES if z_bf16 else BFP8_TILE_BYTES,
+            ),
             ttnn.CBFormatDescriptor(buffer_index=16, data_format=ttnn.float32, page_size=FP32_TILE_BYTES),
             # Retile CBs (rebound inside CB_POOL)
             ttnn.CBFormatDescriptor(buffer_index=28, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES),
@@ -770,6 +808,7 @@ def fused_bres_t2(
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
         compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits, int(persist_w), int(bd_sel), int(has_bias)]
 
+        dm_defines = [("BRES_T2_Z_BF16", "1" if z_bf16 else "0")]
         k_reader = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "reader.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -777,6 +816,7 @@ def fused_bres_t2(
             compile_time_args=reader_ct,
             runtime_args=rt_desc,
             common_runtime_args=[0] * 13,
+            defines=dm_defines,
             config=ttnn.ReaderConfigDescriptor(),
         )
         k_writer = ttnn.KernelDescriptor(
@@ -786,12 +826,14 @@ def fused_bres_t2(
             compile_time_args=writer_ct,
             runtime_args=rt_desc,
             common_runtime_args=[0] * (3 + ncores),
+            defines=dm_defines,
             config=ttnn.WriterConfigDescriptor(),
         )
         compute_defines = [
             ("BRES_T2_P1_FID", str(p1_fid.value)),
             ("BRES_T2_P2_FID", str(p2_fid.value)),
             ("BRES_T2_Z8_FP32", "1" if z8_fp32 else "0"),
+            ("BRES_T2_Z_BF16", "1" if z_bf16 else "0"),
         ]
         k_compute = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "compute.cpp"),

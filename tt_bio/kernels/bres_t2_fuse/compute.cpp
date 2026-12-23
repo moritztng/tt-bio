@@ -193,7 +193,11 @@ void kernel_main() {
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, HAS_BIAS>;
+#ifndef BRES_T2_Z_BF16
+#define BRES_T2_Z_BF16 0
+#endif
+
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, HAS_BIAS, (BRES_T2_Z_BF16 != 0)>;
     constexpr uint32_t OG = ST % 4 == 0 ? 4 : (ST % 2 == 0 ? 2 : 1);
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -316,9 +320,9 @@ void kernel_main() {
         }
         rebind_up(CB_P, PL::p2_p_off, PL::p2_p_sz, BF16_TILE_BYTES);
         rebind_up(CB_XC, PL::p2_p_off, MB * KT_C * FP32_TILE_BYTES, FP32_TILE_BYTES);
-        rebind_p(CB_OUT, PL::p2_out_off, PL::p2_out_sz, BFP8_TILE_BYTES);
+        rebind_p(CB_OUT, PL::p2_out_off, PL::p2_out_sz, PL::Z_TILE_BYTES);
         rebind_u(CB_G, PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
-        rebind_u(CB_Z, PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
+        rebind_u(CB_Z, PL::p2_z_off, PL::p2_z_sz, PL::Z_TILE_BYTES);
         rebind_up(CB_LN, PL::p2_ln_off, PL::p2_ln_sz, BF16_TILE_BYTES);
 
         if constexpr (HAS_BIAS) {

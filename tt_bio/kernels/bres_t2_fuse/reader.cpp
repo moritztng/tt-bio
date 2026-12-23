@@ -26,6 +26,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "common.hpp"
 
+#ifndef BRES_T2_Z_BF16
+#define BRES_T2_Z_BF16 0
+#endif
+
 void kernel_main() {
     using namespace bres_t2;
 
@@ -76,7 +80,7 @@ void kernel_main() {
     const auto ssc = TensorAccessor(sc_args, scaler_addr);
     const auto sep = TensorAccessor(ep_args, eps_addr);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, HAS_BIAS>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, HAS_BIAS, (BRES_T2_Z_BF16 != 0)>;
     constexpr uint32_t CH_COUNT = KT_C * TILE;
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -205,7 +209,7 @@ void kernel_main() {
             rebind_cb_df(CB_W, pool_base + PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
         }
         rebind_cb_df(CB_G, pool_base + PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
-        rebind_cb_df(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
+        rebind_cb_df(CB_Z, pool_base + PL::p2_z_off, PL::p2_z_sz, PL::Z_TILE_BYTES);
 
         // Load Wp once per chunk when not persisted in its own CB.
         if constexpr (!PERSIST_W) {
@@ -247,7 +251,7 @@ void kernel_main() {
             for (uint32_t m = 0; m < MB; ++m) {
                 const uint32_t row = b * S + si * TILE + row0 + m;
                 const uint32_t base_pg = (row * ST + sj) * NT_Z;
-                for (uint32_t n = 0; n < NT_Z; ++n, wz += BFP8_TILE_BYTES) {
+                for (uint32_t n = 0; n < NT_Z; ++n, wz += PL::Z_TILE_BYTES) {
                     noc_async_read_page(base_pg + n, sz, wz);
                 }
             }

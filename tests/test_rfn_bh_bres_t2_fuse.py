@@ -175,3 +175,36 @@ def test_wh_512_cx128_8x8_bdepth1_fits(cz_tiles: int, expected_pw1: int, ta: boo
     assert ok and reason == "ok"
 
 
+@pytest.mark.parametrize("cz_tiles,mb,expected_total", [
+    (10, 2, 1_087_584),
+    (12, 2, 1_103_968),
+    (14, 1, 1_116_256),
+])
+def test_wh_512_cx128_8x8_z_bf16_fits(cz_tiles: int, mb: int, expected_total: int) -> None:
+    """bf16 z/out (Z_BF16=1) fits 512x512 c_x=128 c_z=320/384/448 on WH 8x8."""
+    pl = f.pool_layout_bytes(
+        16, 4, cz_tiles, mb=mb, transpose_a=True, ncores=64, b_chunk=1, persist_w=True, b_depth=1, z_bf16=True
+    )
+    assert pl["total_l1"] <= f.WH_L1_CAP_85
+    assert pl["total_l1"] == expected_total
+    ok, reason = f.eligible_shape(1, 512, 128, cz_tiles * f.TILE, ncores=64, mb=mb, b_depth=1, z_bf16=True)
+    assert ok and reason == "ok"
+
+
+@pytest.mark.parametrize("cz_tiles,mb", [(10, 2), (12, 2), (14, 1)])
+def test_wh_plan_fusion_z_bf16_fits(cz_tiles: int, mb: int) -> None:
+    plan = f.plan_wh_fusion(16, 4, cz_tiles, ncores=64, mb=mb, b_depth=1, z_bf16=True)
+    assert plan.mb == mb
+    assert max(plan.phase1_ta0_bytes, plan.phase1_ta1_bytes, plan.phase2_bytes) <= f.WH_L1_CAP_85
+
+
+def test_bres_t2_fuse_z_bf16_kernel_wiring() -> None:
+    common_hpp = (ROOT / "tt_bio" / "kernels" / "bres_t2_fuse" / "common.hpp").read_text()
+    for name in ("reader.cpp", "writer.cpp", "compute.cpp"):
+        src = (ROOT / "tt_bio" / "kernels" / "bres_t2_fuse" / name).read_text()
+        assert "BRES_T2_Z_BF16" in src
+        assert "Z_TILE_BYTES" in src
+    assert "bool Z_BF16 = false" in common_hpp
+    assert "Z_TILE_BYTES = Z_BF16 ? BF16_TILE_BYTES : BFP8_TILE_BYTES" in common_hpp
+
+

@@ -70,9 +70,11 @@ def _dump_stats() -> None:
     _STATS_DUMPED = True
     for mod_name, attr in (
         ("tt_bio.tenstorrent", "BRES_T2_FUSE_STATS"),
+        ("tt_bio.tenstorrent", "BRES_T2_FUSE_SKIP"),
         ("tt_bio.triatt_ln", "STATS"),
         ("tt_bio.triatt_sdpa_tail", "STATS"),
         ("tt_bio.dit_mcast", "STATS_QKVG"),
+        ("tt_bio.dit_mcast", "STATS_QKVG_WHY"),
         ("tt_bio.dit_mcast", "STATS_FUSED"),
         ("tt_bio.pair_swiglu_ws", "STATS"),
     ):
