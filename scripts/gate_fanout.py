@@ -1205,7 +1205,9 @@ class Host:
                f"test \"$(git -C {t} rev-parse HEAD)\" = {self.sha}")
         if self.cfg.get("perf_against"):
             ref, a = shlex.quote(self.cfg["perf_against"]), self.against
-            cmd += (f"; [ -d {a} ] || {{ git -C {r}/repo fetch -q --tags origin; "
+            # Avoid `fetch -q --tags`: rewritten historical tags abort the fetch (rc=1, silent under -q).
+            cmd += (f"; [ -d {a} ] || {{ git -C {r}/repo rev-parse -q --verify {ref}^{{commit}} >/dev/null 2>&1 "
+                    f"|| git -C {r}/repo fetch origin tag {ref}; "
                     f"git -C {r}/repo worktree add -q --detach {a} {ref}; }}")
         # One prep at a time per host: two runners preparing at once (a record run beside its
         # gate, 10-11 on g114) raced `git fetch` on the shared clone's ref locks and one died.
