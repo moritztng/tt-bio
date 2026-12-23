@@ -2234,8 +2234,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
     if check_free_l1 and all_dram:
-        free_l1 = int(ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank)
-        cap = min(cap, free_l1)
+        cap = min(cap, _t2_free_l1(TT.get_device()))
     return any(TILE % mb == 0 and (mb * nt) % 4 == 0
                and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
@@ -2356,43 +2355,6 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
     if why is not None and record:
         T2PK_WHY[why] = T2PK_WHY.get(why, 0) + 1
     return why
-
-
-def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, no_gb: bool = False,
-                     fold_bias: bool = False, check_free_l1: bool = False) -> bool:
-    """Pure-host pre-check before bmm_res: True when T2PK will accept [batch, kt*32, H, H] of xdt."""
-    if not (T2PK or _lever("trimul_t2pk")):
-        return False
-    if H % TILE or H < MIN_N:
-        return False
-    retile = H // TILE
-    ncores = grid[0] * grid[1]
-    nu = batch * retile * retile
-    TT = _tt()
-    block = _t2_block(kt, nt)
-    if block is None:
-        return False
-    bh_t2_ok = _t2_bh_retile_ok(retile)
-    if T2PK_MB is not None:
-        mbs = (T2PK_MB,)
-    elif _lever("t2_pk_mb4") and bh_t2_ok and block[0] < 4:
-        mbs = (4, block[0]) if block[0] >= 2 else (4,)
-    else:
-        mbs = (block[0],) if block[0] >= 2 else ()
-    ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else (T2PK_IN, 1))
-    psig = _t2_psig(False, False, False, 0)
-    all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
-    cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes())
-    if check_free_l1:
-        _free_l1 = _t2_free_l1(TT.get_device())
-        cap = min(cap, _free_l1)
-    rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok))
-    return any(TILE % mb == 0 and (mb * nt) % 4 == 0
-               and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
-               and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
-                                  psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                  rt_alias=rt_alias, fold_bias=fold_bias) <= cap
-               for mb in mbs for rin in ins)
 
 
 T2PK = False            # bench switch, as T2
