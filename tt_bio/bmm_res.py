@@ -322,6 +322,31 @@ def _wh_dram_352_b4(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
+#: Wormhole 336 b8 ([8, 256, 352, 352] bfp8, 8x9=72 cores) split-B configs from p16_bmm_c28 (`.110`, AICLK 1000 MHz):
+#:   tri_out (ta=False, tb=True):  4.7510 -> 3.7605 ms (-0.9905 ms, -20.8%, 215.09 GB/s; max_abs=0.0)
+#:   tri_in  (ta=True,  tb=False): 4.9557 -> 3.8275 ms (-1.1282 ms, -22.8%, 211.32 GB/s; max_abs=0.0)
+def _wh_dram_352_b8(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {
+            "b_split_cols": 7,
+            "tail_split": 4,
+            "a_depth": 2,
+            "b_ovlp": True,
+            "b0_ovlp": True,
+            "b_pace": 4,
+        }
+    return {
+        "b_split_cols": 8,
+        "tail_split": 4,
+        "a_depth": 11,
+        "a_bulk": True,
+        "b_ovlp": True,
+        "b0_ovlp": True,
+        "b_pace": 8,
+        "a_pace": 16,
+    }
+
+
 #: Wormhole 512 b1 ([1, 256, 512, 512] bfp8, 8x9=72 cores) split-B configs from w44-bmm-splitb (`.103`, AICLK 1000 MHz):
 #:   tri_out (ta=False, tb=True): 1.3604 -> 1.3016 ms (-4.32%; max_abs=0.0 vs tail_split=8)
 #:   tri_in  (ta=True,  tb=True): 1.6122 -> 1.3612 ms (-15.57%; max_abs=0.0 vs tail_split=8)
@@ -414,6 +439,7 @@ def _wh_dram_1280_b1(transpose_a: bool, transpose_b: bool, out_dtype=None) -> di
 WH_DRAM_CFG: dict = {
     (1, 256, 352, 352): _wh_dram_352_b1,
     (4, 256, 352, 352): _wh_dram_352_b4,
+    (8, 256, 352, 352): _wh_dram_352_b8,
     (1, 256, 512, 512): _wh_dram_512_b1,
     (1, 256, 768, 768): _wh_dram_768_b1,
     (1, 256, 1024, 1024): _wh_dram_1024_b1,
