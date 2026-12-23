@@ -1285,6 +1285,16 @@ class OpenFold3(Module):
         s_init_d, z_init_d = self.input_glue(s_input_t, relpos_t, token_bonds_t)
         # The template features stay on the host like msa_d: the trunk uploads each one, folds
         # it into its projection and frees it (TemplatePairFeatureEmbedder.features).
+        # Evict any cached confidence-head trace for a previous token length before
+        # the trunk's msa_embed allocates DRAM.
+        _ch = self.confidence_head
+        if _ch is not None and _ch.__dict__.get("_pf_traces"):
+            _want_conf_n = n_tok_trunk if pair_bucketed else n_token
+            if any(tr.get("z") is None or tuple(tr["z"].shape)[1] != _want_conf_n
+                   for tr in _ch._pf_traces.values()):
+                _ch._release_pf_traces(
+                    self.device if _ch.__dict__.get("_pf_trace_gen", (None,))[0] == _T.device_generation() else None
+                )
         s_trunk_d, z_trunk_d = self.trunk(s_init_d, z_init_d, tmpl_h, msa_d, s_input_t,
                                           progress_fn=progress_fn,
                                           template_slots=template_slots,

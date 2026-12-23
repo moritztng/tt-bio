@@ -283,6 +283,9 @@ class OF3Trunk(Module):
         # MSA block works on depth chunks (openfold3_msa_embedder.MSAModuleBlock), as in the
         # protenix trunk. A device `msa_feat` is embedded whole and consumed: at 1024 tokens x
         # 14191 alignment rows it is 1 860 042 752 B that must not be held across the trunk.
+        # Release cached traces for any previous token bucket before msa_embed
+        # allocates large DRAM buffers (prevents multi-input OOM on 12 GiB WH).
+        self._evict_stale_traces(z_init)
         keep = M_KEEP_BYTES if msa_feat.shape[2] <= M_KEEP_MAX_TOKENS else None
         m = msa_embed(msa_feat, lambda x: self.msa_embedder(x, s_input), keep=keep)
         # the template feature half is a function of template_feat alone, so it is the
@@ -326,6 +329,23 @@ class OF3Trunk(Module):
             s, z = block(s, z, pair_mask, attn_mask, attn_mask, None, None, None)
         return s, z
 
+    def _evict_stale_traces(self, z_init):
+        """Release cached trunk traces for a different pair shape before msa_embed runs."""
+        dev = z_init.device()
+        gen = device_generation()
+        want_z = tuple(z_init.shape)
+        for cache_attr, gen_attr, rel_fn in (
+            ("_pf_traces", "_pf_trace_gen", self._release_pf_traces),
+            ("_tmpl_traces", "_tmpl_trace_gen", self._release_tmpl_traces),
+            ("_msa_traces", "_msa_trace_gen", self._release_msa_traces),
+            ("_pre_traces", "_pre_trace_gen", self._release_pre_traces),
+        ):
+            traces = self.__dict__.get(cache_attr)
+            if not traces:
+                continue
+            if any(tr.get("z") is None or tuple(tr["z"].shape) != want_z for tr in traces.values()):
+                rel_fn(dev if self.__dict__.get(gen_attr, (None,))[0] == gen else None)
+
     def _release_pf_traces(self, dev=None):
         traces = self.__dict__.get("_pf_traces")
         if traces:
@@ -336,15 +356,15 @@ class OF3Trunk(Module):
                             ttnn.release_trace(dev, st["tid"])
                         except Exception:
                             pass
-                    for k in ("s", "z", "pm", "am"):
-                        t = st.get(k)
-                        if t is not None and t.is_allocated():
-                            ttnn.deallocate(t)
                     out = st.get("out")
                     if out is not None:
                         for t in out:
                             if t is not None and t.is_allocated():
                                 ttnn.deallocate(t)
+                for k in ("s", "z", "pm", "am"):
+                    t = tr.get(k)
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
             traces.clear()
         scratch = self.__dict__.pop("_pf_trace_scratch", None)
         if scratch is not None:
@@ -699,6 +719,7 @@ class OF3Trunk(Module):
         # Pairformer mutates/deallocates its inputs (add_to_input=True), so each
         # capture starts by cloning its dedicated pristine input buffers.
         span_entries = []
+        s_buf = z_buf = pm_buf = am_buf = None
         try:
             if len(spans) == 1 and spans[0] == (0, n_blk):
                 call_fn = lambda s_, z_, pm_, am_: self.pairformer(s_, z_, pm_, am_, am_)
@@ -752,14 +773,12 @@ class OF3Trunk(Module):
             print(f"[pf_trace] captured {len(spans)} span(s) {spans} rise={max_rise>>20}MiB need={need>>20}MiB", flush=True)
             return s_cur, z_cur
         except Exception as exc:
-            for e in span_entries:
-                for k in ("s", "z", "pm", "am"):
-                    _b = e.get(k)
-                    if _b is not None and _b.is_allocated():
-                        try:
-                            ttnn.deallocate(_b)
-                        except Exception:
-                            pass
+            for _b in (s_buf, z_buf, pm_buf, am_buf):
+                if _b is not None and _b.is_allocated():
+                    try:
+                        ttnn.deallocate(_b)
+                    except Exception:
+                        pass
             print(f"[pf_trace] capture refused ({type(exc).__name__}): {str(exc).splitlines()[0][:220]}", flush=True)
             failed.add(key)
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
