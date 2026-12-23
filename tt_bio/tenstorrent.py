@@ -16310,7 +16310,8 @@ class AttentionPairBias(Module):
                 )
                 if _res_aqg is not None:
                     qkv, g_pre = _res_aqg
-            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64")
+            _qkvg_wh = (is_wormhole() and lever("dit_qkvg_64")
+                        and cat_w is not None and not self.kq_norm and not self._raw_fp32())
             _qkvg_bh = (not is_wormhole() and lever("dit_qkvg_104")
                         and self.token_dit and _B2_TOKEN_DIT_SDPA and bias_precomputed
                         and seq_mask is None and lever("dit_qkvf")
