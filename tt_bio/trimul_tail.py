@@ -2289,7 +2289,8 @@ def t2pk_eligible(xcm, x, kt, Mb, wg, moved, copy):
     return None
 
 
-def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False, no_gb=False, wdt=ttnn.bfloat16):
+def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=None, record=False, no_gb=False,
+                   fold_bias=False, wdt=ttnn.bfloat16):
     """Pure-host T2PK fit check (no get_memory_view pipeline drain): None when T2PK can serve on `grid`,
     else the decline reason. Called before deferring `permute_back_pk` so shapes that decline on balance
     (352 b1) or L1 (512 b1) run `permute_back_pk` immediately without a failed T2PK attempt."""
@@ -2326,6 +2327,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                                       rt_alias=bool(T2_RT_ALIAS or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok)),
                                       mr_alias=bool(T2_MR_ALIAS or wh_h3_m4),
                                       xc_p_alias=bool(T2_XC_P_ALIAS or wh_h3_m4),
+                                      fold_bias=fold_bias,
                                       wdt=wdt) <= cap
                    for mb in mbs for rin in ins):
             why = "l1"

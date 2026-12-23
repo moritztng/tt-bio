@@ -13596,6 +13596,9 @@ class TriangleMultiplication(Module):
                                                and ((self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in))
                                                     or (not self._t2_zero_ln_b and self.p_out_bias is None
                                                         and _trimul_tail.t2_fold_bias_enabled()))),
+                                    fold_bias=bool((not t2_stream or stream32 is x_in)
+                                                   and not self._t2_zero_ln_b and self.p_out_bias is None
+                                                   and _trimul_tail.t2_fold_bias_enabled()),
                                     wdt=ttnn.bfloat8_b if lever("trimul_t2_w8") else ttnn.bfloat16) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk", x_pk_rot)
