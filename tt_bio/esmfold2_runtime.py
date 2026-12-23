@@ -1692,6 +1692,7 @@ def patch_esmfold2(model, esmc_repo: str = "biohub/ESMC-6B", persistent_lm: bool
     model._esmc = _ESMCAdapter(esmc_repo, persistent=persistent_lm, fast=fast if lm_b8 is None else lm_b8,
                                shim=model.language_model.m)
     model._tt_fast = fast
+    model._tt_full = getattr(model, "msa_encoder", None) is not None
     model._esmc_fp8 = False
 
     # Keep the pair state resident on-device across the trunk loop (hoist the
@@ -1737,7 +1738,7 @@ def load_ttnn_esmfold2(esmfold2_repo: str = "biohub/ESMFold2",
     model = ESMFold2Model.from_pretrained(esmfold2_repo, load_esmc=False, **kwargs).eval()
     # Built under the set it folds under: some levers are read when a module is built (kernel configs,
     # weight formats), the rest when it runs.
-    with fold_scope(fast):
+    with fold_scope(fast, full=getattr(model, "msa_encoder", None) is not None):
         return patch_esmfold2(model, esmc_repo=esmc_repo, persistent_lm=persistent_lm, fast=fast,
                               lm_b8=fast or is_wormhole())
 
@@ -2205,6 +2206,20 @@ _WH_NORMAL_EXTRA = (
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+ef2_atom_rms_adaln+ef2_atom_qknorm_rope"
     "+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_disto_lane+ef2_cond_pair_ws"
 )
+# Full ESMFold2 (model.msa_encoder is not None) WH normal only; ESMFold2-Fast stays on
+# _WH_NORMAL_EXTRA because trimul_sig6 failed its normal bar (iptm CI).
+# pair_trans_pb is excluded here too: w80g-esmffull-ptpb failed 4 metrics (dockq, lddt_ca, lrmsd, irmsd),
+# and ef2f512/ef2ffull-ptpb failed iptm CI (3/4 normal-bar sets FAIL).
+# Graded PASS on both normal-bar sets in w76g on ea7c85ce2d (11 complexes x 4 seeds x 5 samples,
+# 0 non-finite, 0/11 complexes exceeding own A/A pose floor on both sets):
+#   esmf_512 (44f):  PASS (dockq +0.0029, lddt +0.0011, tm +0.0005, plddt +0.0019, iptm +0.0134,
+#                          docking 32->32/44, med 36.492 -> 32.596 s -10.68%, mean -10.01%)
+#   esmf_full (44f): PASS (dockq -0.0135, lddt -0.0010, tm -0.0043, plddt -0.0006, iptm -0.0217,
+#                          docking 34->33/44, med 51.591 -> 48.337 s -6.31%, mean -7.49%)
+_WH_FULL_NORMAL_EXTRA = (
+    "+trimul_t1_or+trimul_t1_wstream+trimul_t1_il4+trimul_t1_fgate"
+    "+trimul_t1b8+trimul_t1b8_il16+trimul_sig6"
+)
 # lm_gate_ng keeps the 6B's SwiGLU gate on binary_ng in both modes (esmc._lm_gate_legacy, on for Wormhole elsewhere):
 # the legacy multiply is graded on ESMC's embeddings (6B pcc vs fp32 -0.00002 / +0.00001), not yet on a fold.
 # ef2_atom_rope is exact (rotate_half as a +-1 permutation matmul): ESMFold2-Fast 512 aa --fast CIF identical with and
@@ -2416,7 +2431,7 @@ _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
 # 0.8865 for -0.27 s) and stays fast-only for the same reason.
 
 
-def fold_levers(fast: bool) -> str:
+def fold_levers(fast: bool, full: bool = False) -> str:
     """The lever set ESMFold2 builds and folds under: TT_BIO_LEVERS when a harness grades a set through the
     serving path (no user sets it), else the mode's; a harness set that opens with a sign edits the mode's."""
     spec = os.environ.get("TT_BIO_LEVERS", "").strip()
@@ -2427,7 +2442,10 @@ def fold_levers(fast: bool) -> str:
         # ws_lofi too, since 2026-10-20: LoFi hangs Wormhole chips (tenstorrent.lofi_allowed)
         drop = _BH_ONLY + ("ws_lofi",) if fast else _BH_ONLY + _BH_NORMAL_ONLY
         levers = "+".join(n for n in levers.split("+") if n not in drop)
-        levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
+        if fast:
+            levers += _WH_FAST_EXTRA + _WH_EXTRA
+        else:
+            levers += _WH_NORMAL_EXTRA + (_WH_FULL_NORMAL_EXTRA if full else "") + _WH_EXTRA
     else:
         levers += _BH_EXTRA + (_BH_FAST_EXTRA if fast else _BH_LM_KEEP)
     return levers + _LM_STOCK + spec
@@ -2568,8 +2586,8 @@ def _wh_fast_knob_scope():
         yield
 
 
-def fold_scope(fast: bool):
-    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast))` (+ `_wh_fast_knob_scope` on
+def fold_scope(fast: bool, full: bool = False):
+    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast, full=full))` (+ `_wh_fast_knob_scope` on
     default Wormhole `--fast`, `_wh_normal_knob_scope` on default Wormhole normal, or `_bh_knob_scope` when
     `ef2_bh_knobs` is armed)."""
     from tt_bio import tenstorrent
@@ -2578,7 +2596,7 @@ def fold_scope(fast: bool):
     def scope():
         spec = os.environ.get("TT_BIO_LEVERS", "").strip()
         with contextlib.ExitStack() as stack:
-            stack.enter_context(tenstorrent.lever_scope(fold_levers(fast)))
+            stack.enter_context(tenstorrent.lever_scope(fold_levers(fast, full=full)))
             if is_wormhole() and spec[:1] in ("", "+", "-"):
                 stack.enter_context(_wh_fast_knob_scope() if fast else _wh_normal_knob_scope())
             elif tenstorrent.lever("ef2_bh_knobs"):
@@ -2640,7 +2658,7 @@ def fold_complex(model, chains, *, num_loops=3, num_sampling_steps=20,
     try:
         # A worker folds many inputs on one open chip, and the kernel binaries of every shape it
         # has folded stay in DRAM until the program cache is cleared (evicting_programs_on_refusal).
-        with fold_scope(getattr(model, "_tt_fast", False)):
+        with fold_scope(getattr(model, "_tt_fast", False), full=getattr(model, "_tt_full", False)):
             res = tenstorrent.evicting_programs_on_refusal(lambda: ESMFold2InputBuilder().fold(
                 model, spi, num_loops=num_loops, num_sampling_steps=num_sampling_steps,
                 num_diffusion_samples=num_diffusion_samples, seed=seed))
@@ -3091,7 +3109,7 @@ def fold_many(model, items_spec, *, num_loops=3, num_sampling_steps=200, seeds=N
     trunks = []
     dec_pool = ThreadPoolExecutor(n_w) if n_w > 1 else None
     try:
-        with fold_scope(getattr(model, "_tt_fast", False)):
+        with fold_scope(getattr(model, "_tt_fast", False), full=getattr(model, "_tt_full", False)):
             def _batch_inp_emb():
                 if (not env_flag("TT_BIO_ESMFOLD2_BATCH_INP_EMB", True)):
                     return None
