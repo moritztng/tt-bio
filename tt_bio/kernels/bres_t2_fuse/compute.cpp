@@ -192,7 +192,15 @@ void kernel_main() {
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
     using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W>;
+#ifdef BRES_T2_OG4
+    constexpr uint32_t OG = ST >= 4 ? 4 : ST;
+    constexpr uint32_t OG_REM = ST >= 4 ? (ST % 4) : 0;
+    constexpr uint32_t N_MAIN = ST - OG_REM;
+#else
     constexpr uint32_t OG = ST % 4 == 0 ? 4 : (ST % 2 == 0 ? 2 : 1);
+    constexpr uint32_t OG_REM = 0;
+    constexpr uint32_t N_MAIN = ST;
+#endif
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
     constexpr uint32_t RT = 4;
@@ -238,6 +246,7 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
             MATH((throttled_mop_status = 0));
 #endif
+            bool need_og_reinit = false;
             for (uint32_t db = 0; db < cur_b; ++db) {
                 for (uint32_t ci = 0; ci < count_ch; ++ci) {
                     cb_wait_front(CB_P1_B, SP_TILES);
@@ -263,11 +272,21 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
                             MATH((throttled_mop_status = 0));
 #endif
+                            need_og_reinit = false;
                             pack_reconfig_data_format(CB_P1_OUT);
+                        } else if constexpr (OG_REM > 0) {
+                            if (need_og_reinit) {
+                                mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG, 1, ST);
+                                MATH((llk_math_matmul_init<P1_FID, MM_THROTTLE>(CB_P1_A, CB_P1_B, TB, OG, 1)));
+#ifdef ARCH_BLACKHOLE
+                                MATH((throttled_mop_status = 0));
+#endif
+                                need_og_reinit = false;
+                            }
                         }
                         cb_wait_front(CB_P1_A, ST);
                         cb_reserve_back(CB_P1_OUT, ST);
-                        for (uint32_t n0 = 0; n0 < ST; n0 += OG) {
+                        for (uint32_t n0 = 0; n0 < N_MAIN; n0 += OG) {
                             tile_regs_acquire();
                             for (uint32_t k = 0; k < ST; ++k) {
                                 state_configure(CB_P1_B, CB_P1_A, __builtin_LINE());
@@ -278,6 +297,24 @@ void kernel_main() {
                             tile_regs_wait();
                             for (uint32_t i = 0; i < OG; ++i) pack_tile(i, CB_P1_OUT);
                             tile_regs_release();
+                        }
+                        if constexpr (OG_REM > 0) {
+                            mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG_REM, 1, ST);
+                            MATH((llk_math_matmul_init<P1_FID, MM_THROTTLE>(CB_P1_A, CB_P1_B, TB, OG_REM, 1)));
+#ifdef ARCH_BLACKHOLE
+                            MATH((throttled_mop_status = 0));
+#endif
+                            tile_regs_acquire();
+                            for (uint32_t k = 0; k < ST; ++k) {
+                                state_configure(CB_P1_B, CB_P1_A, __builtin_LINE());
+                                UNPACK((llk_unpack_AB_matmul(CB_P1_A, CB_P1_B, k, k * ST + N_MAIN, OG_REM, 1, ST)));
+                                MATH((p1_block_math<P1_FID, TB>(CB_P1_A, CB_P1_B, 0, OG_REM, 1)));
+                            }
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            for (uint32_t i = 0; i < OG_REM; ++i) pack_tile(i, CB_P1_OUT);
+                            tile_regs_release();
+                            need_og_reinit = true;
                         }
                         cb_pop_front(CB_P1_A, ST);
                         cb_push_back(CB_P1_OUT, ST);
