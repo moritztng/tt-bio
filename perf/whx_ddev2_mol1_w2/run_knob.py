@@ -55,6 +55,13 @@ def _apply_mod_attrs(spec: str) -> None:
                 key = _parse_val(key_s.strip())
                 d[key] = val
                 print(f"[mod_attrs] {mod_name}.{attr}[{key!r}] = {val!r}", flush=True)
+            elif "." in lhs:
+                obj_name, attr_name = lhs.rsplit(".", 1)
+                obj = mod
+                for part in obj_name.split("."):
+                    obj = getattr(obj, part.strip())
+                setattr(obj, attr_name.strip(), val)
+                print(f"[mod_attrs] {mod_name}.{lhs} = {val!r}", flush=True)
             else:
                 setattr(mod, lhs, val)
                 print(f"[mod_attrs] {mod_name}.{lhs} = {val!r}", flush=True)
