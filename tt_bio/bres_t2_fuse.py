@@ -531,6 +531,15 @@ def default_b_chunk(
     return best
 
 
+DECLINE_WHY: dict[str, int] = {}
+
+
+def _decline(reason: str) -> None:
+    if len(DECLINE_WHY) < 32:
+        DECLINE_WHY[reason] = DECLINE_WHY.get(reason, 0) + 1
+    return None
+
+
 def fused_bres_t2(
     a,
     b,
@@ -557,14 +566,14 @@ def fused_bres_t2(
     import ttnn
 
     if z.dtype not in (ttnn.bfloat8_b, ttnn.bfloat16):
-        return None
+        return _decline(f"z_dt:{z.dtype}")
     z_bf16 = z.dtype == ttnn.bfloat16
 
     sa = [int(d) for d in a.shape]
     sb = [int(d) for d in b.shape]
     sz = [int(d) for d in z.shape]
     if len(sa) != 4 or len(sb) != 4 or len(sz) != 4:
-        return None
+        return _decline(f"rank:sa={sa}:sb={sb}:sz={sz}")
     batch, c_x, s = sa[0], sa[1], sa[3] if transpose_a else sa[2]
     c_z = sz[3]
     gx, gy = grid
@@ -584,7 +593,7 @@ def fused_bres_t2(
     mb_candidates = (int(mb),) if mb is not None else (2, 1)
     has_bias = bias is not None
     if has_bias and (bias.dtype != ttnn.bfloat16 or int(bias.shape[-2]) != TILE or int(bias.shape[-1]) != c_z):
-        return None
+        return _decline(f"bias:dt={bias.dtype}:sh={list(bias.shape)}:cz={c_z}")
     allow_pw = not env_flag("BRES_T2_NO_PERSIST_W", False)
 
     mb_sel = None
@@ -592,6 +601,7 @@ def fused_bres_t2(
     persist_w = False
     bc = 1
     pl = None
+    last_rsn = "none"
     for mb_try in mb_candidates:
         if mb_try not in (1, 2, 4):
             continue
@@ -605,6 +615,7 @@ def fused_bres_t2(
             if ok:
                 ok_any = True
                 break
+            last_rsn = f"elig:{_reason}"
         if not ok_any:
             continue
         if b_chunk is None:
@@ -614,7 +625,7 @@ def fused_bres_t2(
         else:
             bc_try = int(b_chunk)
             if bc_try < 1 or bc_try > 32:
-                return None
+                return _decline(f"bc:{bc_try}")
             bc_try = min(bc_try, batch)
         # Prefer (b_depth=2, persist_w=True), then (2, False), then (1, True), then (1, False) under cap.
         plan_order = []
@@ -632,10 +643,11 @@ def fused_bres_t2(
             if cand["total_l1"] <= cap and cand["xc_need"] <= cand["p2_p"]:
                 mb_sel, bd_sel, persist_w, bc, pl = mb_try, bd_try, pw_try, bc_try, cand
                 break
+            last_rsn = f"pl:l1={cand['total_l1']}/{cap}:xc={cand['xc_need']}/{cand['p2_p']}:bd={bd_try}:pw={pw_try}"
         if pl is not None:
             break
     if pl is None or bd_sel is None or mb_sel is None:
-        return None
+        return _decline(f"plan:{last_rsn}:b={batch}:s={s}:cx={c_x}:cz={c_z}:g={gx}x{gy}:z16={int(z_bf16)}:hb={int(has_bias)}:ta={int(transpose_a)}")
     mb = mb_sel
 
     dev = a.device()

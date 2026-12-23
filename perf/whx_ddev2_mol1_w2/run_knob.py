@@ -71,6 +71,7 @@ def _dump_stats() -> None:
     for mod_name, attr in (
         ("tt_bio.tenstorrent", "BRES_T2_FUSE_STATS"),
         ("tt_bio.tenstorrent", "BRES_T2_FUSE_SKIP"),
+        ("tt_bio.bres_t2_fuse", "DECLINE_WHY"),
         ("tt_bio.triatt_ln", "STATS"),
         ("tt_bio.triatt_sdpa_tail", "STATS"),
         ("tt_bio.dit_mcast", "STATS_QKVG"),
