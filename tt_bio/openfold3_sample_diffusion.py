@@ -45,6 +45,7 @@ from . import tenstorrent as _T
 
 COMPACT_MEAN = False
 EDM_FUSED = False
+EDM_BULK = False
 NZ_BF16 = False
 STAGE_MODE = "h2d"
 from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
@@ -801,7 +802,8 @@ class OF3SampleDiffusion:
             and act == ttnn.bfloat16 and NP % 32 == 0 and B >= 1
         )
         use_edm_bulk = (
-            use_edm_fused and env_flag("TT_BIO_OF3_EDM_BULK", False)
+            use_edm_fused
+            and (env_flag("TT_BIO_OF3_EDM_BULK", False) if "TT_BIO_OF3_EDM_BULK" in os.environ else bool(EDM_BULK))
             and not _T.CAPTURING[0]
         )
         stage_mode = os.environ["TT_BIO_OF3_STAGE_MODE"] if "TT_BIO_OF3_STAGE_MODE" in os.environ else STAGE_MODE

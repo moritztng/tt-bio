@@ -467,10 +467,37 @@ _OF3_WH_FAST_W2 = frozenset({
     "apb_qkvf_bf16", "of3_nproj_pre", "of3_alg_update",
     "trimul_t2pk", "t2_sig_lut2", "t2_ln_fold_gb", "t2_wh_h3_m4", "trimul_t2_w8",
 })
+# OpenFold3 Wormhole --fast promotes the graded b2o + pair_bfp8z + bit-exact EDM/DC_WS/DiT stack
+# (wh_of3_b2o_g1 S11 + wh_of3_b2o_g512 S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed/non-finite,
+# .103 UF-EV-A2-GWH01 1000 MHz, w43b0385210; OpenBind-0 stays on W2 until its own S11+S512 grade completes):
+# S512 PASS (grade-wh_of3_b2o-g512.md): DockQ -0.0110 [-0.0375, +0.0219], lDDT-CA -0.0011, TM -0.0027,
+#       pLDDT -0.0074 [-0.0124, -0.0017], ipTM -0.0097, docking 23 -> 24/44 (54.5%); speed 11/11 faster (-0.59% med, 5 samples).
+# S11 PASS (grade-wh_of3_b2o-g1.md): DockQ -0.0389 [-0.1362, +0.0210], lDDT-CA -0.0048, TM -0.0118,
+#       pLDDT -0.0136 [-0.0181, -0.0081], ipTM -0.0097, docking 22 -> 20/44 (45.5%), repro (9TY2) med 0.539 A.
+# cdk2x2_512 (.103, 1000 MHz, n=4): wh_of3_w4_ab pair_z8_ptpb_b2 9.653 -> 9.326 s (-3.39%, 4/4);
+#       wh_of3_w5_ab of3_exact_z8_ptpb_b2o 9.659 -> 9.470 s (-1.96%, 4/4, load 34-37).
+_OF3_WH_FAST_B2O_LEVERS = frozenset({
+    "dit_mask_chain", "dit_mask_mcast", "dit_sparse_a2t", "pair_bfp8z", "of3_pair_bfp8z",
+})
+_OF3_WH_FAST_B2O_KNOBS = (
+    ("pair_trans_pb", "B_MODE", 1),
+    ("pair_trans_pb", "FC3_SEP", 0),
+    ("pair_trans_pb", "R_PACE", 2),
+    ("pair_trans_pb", "HM_B8", True),
+    ("pair_trans_pb", "HM_Z8", True),
+    ("pair_trans_pb", "OUT_Z8", True),
+    ("pair_trans_pb", "W8", True),
+    ("pair_trans_pb", "ACT8", 3),
+    ("pair_trans_pb", "INTER_BF16", 1),
+    ("pair_trans_pb", "ALL_BF16", 0),
+    ("openfold3_diffusion", "DC_WS", "2"),
+    ("openfold3_sample_diffusion", "EDM_FUSED", True),
+    ("openfold3_sample_diffusion", "EDM_BULK", True),
+)
 WH_MODEL_LEVERS = {
     "openfold3": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
-        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2),
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS),
     "openbind": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2),
@@ -1065,6 +1092,8 @@ class OpenFold3(Module):
             nb_upd = _OF3_T1_NB_8
         elif getattr(self, "_wh_fast_knobs", False):
             knobs = _OF3_WH_FAST_KNOBS
+            if self._model == "openfold3" and _OF3_WH_FAST_B2O_LEVERS <= self._levers:
+                knobs = knobs + _OF3_WH_FAST_B2O_KNOBS
             # Promoted default-on for WH --fast: S512 44/44 + S11 220/220 bit-identical
             # (0.000 A max dev); ab49a75053 WH 512 -4.4% (9.957 vs 10.417 s), 768 -8.3% (22.218 s).
             nb_upd = _OF3_T1_NB_8 if env_flag("TT_BIO_OF3_WH_NB8", True) else None
