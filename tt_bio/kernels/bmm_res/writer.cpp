@@ -36,7 +36,11 @@ void kernel_main() {
         const uint32_t rot = c % CH;
 #endif
 #ifdef BRES_ROW_ROT
+#ifdef BRES_A_MCAST
+        const uint32_t r_rot = (c & 7) % rc;
+#else
         const uint32_t r_rot = ((c + j * 4) & 7) % rc;
+#endif
 #endif
         for (uint32_t ri = 0; ri < rc; ++ri) {
 #ifdef BRES_ROW_ROT
@@ -63,11 +67,20 @@ void kernel_main() {
             }
         }
     };
+#ifdef BRES_A_MCAST
+    const uint32_t mc_j = get_arg_val<uint32_t>(5);
+    const uint32_t mc_c0 = get_arg_val<uint32_t>(6);
+    const uint32_t mc_cc = get_arg_val<uint32_t>(7);
+    for (uint32_t c = mc_c0; c < mc_c0 + mc_cc; ++c) {
+        run_unit(c * NS + mc_j, 0, MT);
+    }
+#else
     for (uint32_t u = first; u < first + count; ++u) {
         run_unit(u, 0, MT);
     }
     if (tail_rc > 0) {
         run_unit(tail_u, tail_r0, tail_rc);
     }
+#endif
     noc_async_write_barrier();
 }

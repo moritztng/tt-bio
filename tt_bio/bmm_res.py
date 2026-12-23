@@ -394,12 +394,49 @@ def _wh_dram_wide_512_b1_bf16(transpose_a: bool, transpose_b: bool, out_dtype=No
     return cfg
 
 
-#: Wormhole 1280 b1 ([1, 256, 1280, 1280] bf16 HiFi4, 8x9=72 cores) tail-split configs from
-#: w69c + w69e-bmm1280-v4 (`.108`, AICLK 1000 MHz, max_abs=0.0 vs tail_split=1):
-#:   tri_out (ta=False, tb=True): 35.8704 -> 32.4051 ms (-9.7%,  min 32.0387, ts=4, b_pace=8)
-#:   tri_in  (ta=True,  tb=True): 36.3127 -> 29.7962 ms (-17.9%, min 29.0791, ts=4, b_pace=8)
+#: Wormhole bf16 a-sibling-mcast configs (`.112`, AICLK 1000 MHz, HiFi3, `max_abs=0.0`, `fin=True`):
+#: - 768 b1  (ns=2, 32 pairs = 64 cores, w77c-amcast-sizes):
+#:   tri_in  (ta=True,  tb=False): 8.559 -> 5.528 ms (-3.031, 1.55x)
+#:   tri_out (ta=False, tb=True):  7.200 -> 5.050 ms (-2.150, 1.43x)
+#: - 1024 b1 (ns=2, 32 pairs = 64 cores, w77c-amcast-sizes):
+#:   tri_in  (ta=True,  tb=False): 14.637 -> 10.733 ms (-3.904, 1.36x)
+#:   tri_out (ta=False, tb=True):  14.186 -> 10.029 ms (-4.157, 1.41x)
+#: - 1280 b1 (ns=4, 18 quads = 72 cores, w77a + w77c + full-fold ABBA w77b2: 71.81 -> 66.541 s, -5.269 s, bit-exact):
+#:   tri_in  (ta=True,  tb=False): 34.999 (bp0) / 29.280 (bp8) -> 18.136 ms (w77c: 18.322 ms, 1.91-1.93x)
+#:   tri_out (ta=False, tb=True):  33.767 (bp0) / 30.629 (bp8) -> 18.179 ms (1.86x)
+#: - 1408 b1 (ns=4, 18 quads = 72 cores, w77c-amcast-sizes):
+#:   tri_in  (ta=True,  tb=False): 43.723 -> 27.762 ms (-15.961, 1.58x)
+#:   tri_out (ta=False, tb=True):  43.852 -> 25.866 ms (-17.986, 1.70x)
+def _wh_dram_768_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {"a_mcast": True, "a_depth": 16, "b_pace": 16}
+    if not transpose_a and transpose_b:
+        return {"a_mcast": True, "a_depth": 2, "b_pace": 16}
+    return {}
+
+
+def _wh_dram_1024_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {"a_mcast": True, "a_depth": 8, "b_pace": 8}
+    if not transpose_a and transpose_b:
+        return {"a_mcast": True, "a_depth": 2, "b_pace": 16}
+    return {}
+
+
 def _wh_dram_1280_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
-    return {"tail_split": 4, "b_pace": 8}
+    if transpose_a and not transpose_b:
+        return {"a_mcast": True, "a_depth": 16, "b_pace": 16}
+    if not transpose_a and transpose_b:
+        return {"a_mcast": True, "a_depth": 4, "b_pace": 4, "row_rot": True}
+    return {}
+
+
+def _wh_dram_1408_b1_bf16(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a and not transpose_b:
+        return {"a_mcast": True, "a_depth": 16, "b_pace": 16}
+    if not transpose_a and transpose_b:
+        return {"a_mcast": True, "a_depth": 2, "b_pace": 0}
+    return {}
 
 
 WH_DRAM_CFG_BF16: dict = {
@@ -407,7 +444,10 @@ WH_DRAM_CFG_BF16: dict = {
     (1, 320, 512, 512): _wh_dram_wide_512_b1_bf16,
     (1, 448, 512, 512): _wh_dram_wide_512_b1_bf16,
     (1, 512, 512, 512): _wh_dram_wide_512_b1_bf16,
+    (1, 256, 768, 768): _wh_dram_768_b1_bf16,
+    (1, 256, 1024, 1024): _wh_dram_1024_b1_bf16,
     (1, 256, 1280, 1280): _wh_dram_1280_b1_bf16,
+    (1, 256, 1408, 1408): _wh_dram_1408_b1_bf16,
 }
 
 
@@ -578,22 +618,89 @@ def rot_pays(device, n) -> bool:
     return (n // 32) ** 2 % nb == 0
 
 
+def _plan_a_mcast_groups(dev, g, C, ns, max_cores=0):
+    """Build contiguous row-groups of ``ns`` physically-adjacent cores sharing a-reads via multicast.
+
+    Returns ``(grid, groups)`` where each entry in ``groups`` is
+    ``(logical_coords, phys_coords, c_first, c_count)``, or ``None`` if physical adjacency fails.
+    """
+    if ns < 2 or g.x < ns:
+        return None
+    gpr = g.x // ns
+    rows = g.y
+    if max_cores:
+        max_rows = max_cores // (gpr * ns)
+        if max_rows < 1:
+            return None
+        rows = min(rows, max_rows)
+    n_groups = gpr * rows
+    if n_groups < 1 or C < n_groups:
+        return None
+    # If dropping one row yields equal max channels/group with zero tail imbalance, use fewer cores
+    # (less DRAM contention, exact same compute wave). e.g. C=256, ns=2 on 8x9 -> 32 pairs (8 ch each) vs 36 (8/7).
+    if not max_cores and rows > 1:
+        g_less = gpr * (rows - 1)
+        if g_less >= 1 and (C + g_less - 1) // g_less == (C + n_groups - 1) // n_groups:
+            rows -= 1
+            n_groups = g_less
+    groups_xy = []
+    for y in range(rows):
+        for gx in range(gpr):
+            log = [ttnn.CoreCoord(gx * ns + s, y) for s in range(ns)]
+            try:
+                phys = [dev.worker_core_from_logical_core(c) for c in log]
+            except Exception:
+                return None
+            # Require identical physical y and contiguous physical x so one mcast rect covers the exact group.
+            if any(p.y != phys[0].y for p in phys):
+                return None
+            xs = [p.x for p in phys]
+            if sorted(xs) != list(range(min(xs), max(xs) + 1)):
+                return None
+            groups_xy.append((log, phys))
+    base = C // n_groups
+    rem = C % n_groups
+    c_cur = 0
+    groups = []
+    ranges = []
+    for gi, (log, phys) in enumerate(groups_xy):
+        cc = base + (1 if gi < rem else 0)
+        groups.append((log, phys, c_cur, cc))
+        c_cur += cc
+    assert c_cur == C
+    # Full rectangle when gpr*ns == g.x, otherwise one range per row.
+    if gpr * ns == g.x:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, rows - 1)))
+    else:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gpr * ns - 1, rows - 1)))
+    return ttnn.CoreRangeSet(ranges), groups
+
+
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False,
            tail_split=1, a_depth=A_DEPTH, ta_ag=0, read_rot=None, row_rot=False, a_bulk=False, b_pace=0,
-           ta_rb=1, ta_rinner=False):
-    g = a.device().compute_with_storage_grid_size()
+           ta_rb=1, ta_rinner=False, a_mcast=False):
+    dev = a.device()
+    g = dev.compute_with_storage_grid_size()
     total_units = C * ns
     nb = _nb(nt, ns)
     ag, w = _groups(kt, nb, ns, ta, b8, ta_ag)
     avail = min(max_cores, g.x * g.y) if max_cores else g.x * g.y
     rem = total_units % avail
+    rb = ta_rb if ta else 1
+    ri = bool(ta_rinner) and ta and rb > 1
+    use_a_bulk = bool(a_bulk) and ns == 1 and not b8 and a_depth >= mt and ag == kt
+    mc_plan = (_plan_a_mcast_groups(dev, g, C, ns, max_cores)
+               if (a_mcast and ns > 1 and not b8 and not use_a_bulk and rb == 1) else None)
+    use_a_mcast = mc_plan is not None
     ts = tail_split
-    if avail == g.x * g.y and total_units >= avail and rem > 0:
+    if not use_a_mcast and avail == g.x * g.y and total_units >= avail and rem > 0:
         while ts > 1 and (mt % ts != 0 or rem * ts > avail):
             ts //= 2
-    use_ts = (ts > 1 and avail == g.x * g.y and total_units >= avail
+    use_ts = (not use_a_mcast and ts > 1 and avail == g.x * g.y and total_units >= avail
               and rem > 0 and mt % ts == 0 and rem * ts <= avail)
-    if use_ts:
+    if use_a_mcast:
+        grid, mc_groups = mc_plan
+    elif use_ts:
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     else:
         _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, total_units, max_cores)
@@ -604,7 +711,20 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
                                  format_descriptors=[fmt])
 
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    if use_ts:
+    if use_a_mcast:
+        for log, phys, c0, cc in mc_groups:
+            xs = [p.x for p in phys]
+            ys = [p.y for p in phys]
+            mx0, my0, mx1, my1 = min(xs), min(ys), max(xs), max(ys)
+            sib_xy = [(p.x << 16) | p.y for p in phys]
+            for s, coord in enumerate(log):
+                cx, cy = coord.x, coord.y
+                # compute reads arg 1 (count=cc) and arg 4 (tail_rc=0); reader/writer read args 5..
+                base_args = [0, cc, 0, 0, 0, s, c0, cc]
+                rd[cx][cy] = base_args + [mx0, my0, mx1, my1] + sib_xy
+                cp[cx][cy] = [0, cc, 0, 0, 0]
+                wr[cx][cy] = base_args
+    elif use_ts:
         base = total_units // avail
         slice_rows = mt // ts
         idx = 0
@@ -635,19 +755,18 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     wct = [mt, nt, nb, w] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     rr = READ_ROT if read_rot is None else read_rot
-    use_a_bulk = bool(a_bulk) and ns == 1 and not b8 and a_depth >= mt and ag == kt
-    rb = ta_rb if ta else 1
-    ri = bool(ta_rinner) and ta and rb > 1
     r_defs = ([("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8)
               + [("BRES_READ_ROT", "1")] * bool(rr)
               + [("BRES_ROW_ROT", "1")] * bool(row_rot)
               + [("BRES_A_BULK", "1")] * use_a_bulk
+              + [("BRES_A_MCAST", "1")] * use_a_mcast
               + ([("BRES_B_PACE", str(int(b_pace)))] if b_pace else [])
               + ([("BRES_TA_RB", str(rb))] if rb > 1 else [])
               + ([("BRES_TA_RINNER", "1")] if ri else []))
     w_defs = (([("BRES_NO_WRITE", "1")] if abl & 2 else [])
               + ([("BRES_ROT", "1")] if rot else [])
-              + ([("BRES_ROW_ROT", "1")] if row_rot else []))
+              + ([("BRES_ROW_ROT", "1")] if row_rot else [])
+              + ([("BRES_A_MCAST", "1")] if use_a_mcast else []))
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
                                    defines=r_defs, config=ttnn.ReaderConfigDescriptor())
@@ -669,7 +788,9 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
         cbs.append(cb(A_RAW_CB, (a_depth * rb * kt) if ri else (a_depth * ag), a.dtype))
     if b8:
         cbs.append(cb(B_RAW_CB, 2 * bg, b.dtype))
-    return [reader, writer, compute], cbs
+    sems = ([ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in (0, 1, 2)]
+            if use_a_mcast else [])
+    return [reader, writer, compute], cbs, sems
 
 
 def _tail_split_res_a(C, avail, mt, nt, rh, tail_split, tail_n_split):
@@ -1044,7 +1165,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
            ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=None,
            read_rot=None, row_rot=None, a_bulk=None, b_split_cols=None,
            b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
-           b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=None, a_band=0):
+           b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=None, a_band=0,
+           a_mcast=False, ta_rb=None, ta_rinner=None):
     """``a @ b`` over the channel axis as a new bf16 DRAM tensor, or None if the call is outside what the kernel does.
 
     It sums K in an fp32 dest at the caller's fidelity (HiFi4 without a config); a bf16-dest config declines.
@@ -1072,7 +1194,7 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
                   b_ovlp=b_ovlp, m2n2=m2n2, ta_rows=ta_rows, a_first=a_first, defer_bwait=defer_bwait,
                   bs_a_chunk=bs_a_chunk, b0_ovlp=b0_ovlp, out_batch=out_batch,
                   a_rot=a_rot, a_half_b0=a_half_b0, ta_b8=TA_B8 if ta_b8 is None else ta_b8,
-                  a_band=a_band)
+                  a_band=a_band, a_mcast=a_mcast, ta_rb=ta_rb, ta_rinner=ta_rinner)
     STATS[out is None] += 1
     if res_a:
         RES_A_STATS[out is None] += 1
@@ -1085,7 +1207,8 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
             ag_raw=None, a_raw_tiles=None, a_pace=4, b_pace=0, whole_ch=False,
             read_rot=True, row_rot=False, a_bulk=False, b_split_cols=None,
             b_ovlp=False, m2n2=False, ta_rows=1, a_first=False, defer_bwait=False, bs_a_chunk=1,
-            b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=False, a_band=0):
+            b0_ovlp=False, out_batch=False, a_rot=False, a_half_b0=False, ta_b8=False, a_band=0,
+            a_mcast=False, ta_rb=None, ta_rinner=None):
     if _ops().declines_under_tape("bmm_res", a, b):
         return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
@@ -1272,14 +1395,16 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
         rest_kt = _rest_bytes(kt, nb, ns, MG.tile_bytes(a.dtype), True, b8, out_bytes=ob, a_depth=a_depth, ta_ag=kt)
         if depth * kt * nb * bb + rest_kt <= budget:
             ta_ag = kt
-    ta_rb, ta_rinner = (TA_RB, bool(TA_RINNER)) if transpose_a else (1, False)
-    if (transpose_a and ta_rb == 1 and TA_RB_AUTO and not b8
+    eff_ta_rb = TA_RB if ta_rb is None else int(ta_rb)
+    eff_ta_ri = bool(TA_RINNER) if ta_rinner is None else bool(ta_rinner)
+    ta_rb_v, ta_rinner_v = (eff_ta_rb, eff_ta_ri) if transpose_a else (1, False)
+    if (transpose_a and ta_rb_v == 1 and TA_RB_AUTO and not b8
             and a.dtype == ttnn.bfloat8_b and _tt().arch_name() == "wormhole_b0"):
         nb = _nb(nt, ns)
         bb = MG.tile_bytes(b.dtype)
         auto_rb, auto_ri, auto_ad = _auto_ta_rb(mt, kt, nb, ns, depth, MG.tile_bytes(a.dtype), bb, ob, budget, ta_ag)
         if auto_rb > 1:
-            ta_rb, ta_rinner = auto_rb, auto_ri
+            ta_rb_v, ta_rinner_v = auto_rb, auto_ri
             if auto_ad is not None:
                 a_depth = auto_ad
     dev = a.device()
@@ -1292,17 +1417,18 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     nb_eff = _nb(nt, ns)
     ag_eff, _ = _groups(kt, nb_eff, ns, transpose_a, b8, ta_ag)
     use_a_bulk = bool(a_bulk) and ns == 1 and not b8 and a_depth >= mt and ag_eff == kt
+    use_mc = bool(a_mcast) and ns > 1 and not b8 and not use_a_bulk and ta_rb_v == 1
     bp = int(b_pace or DRAM_B_PACE)
     key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, bt_a, bt_b, out_mc.buffer_type,
            transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8, rot, out_dtype,
-           tail_split, a_depth, ta_ag, bool(read_rot), bool(row_rot), use_a_bulk, bp, ta_rb, ta_rinner)
+           tail_split, a_depth, ta_ag, bool(read_rot), bool(row_rot), use_a_bulk, bp, ta_rb_v, ta_rinner_v, use_mc)
     entry = _CACHE.get(key)
     if entry is None:
-        kernels, cbs = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
-                              rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag,
-                              read_rot=read_rot, row_rot=row_rot, a_bulk=use_a_bulk, b_pace=bp,
-                              ta_rb=ta_rb, ta_rinner=ta_rinner)
-        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        kernels, cbs, sems = _build(a, b, out, C, mt, kt, nt, transpose_a, transpose_b, ns, depth, fidelity, max_cores, abl, b8,
+                                    rot, tail_split=tail_split, a_depth=a_depth, ta_ag=ta_ag,
+                                    read_rot=read_rot, row_rot=row_rot, a_bulk=use_a_bulk, b_pace=bp,
+                                    ta_rb=ta_rb_v, ta_rinner=ta_rinner_v, a_mcast=use_mc)
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         entry = _CACHE[key] = {"pd": pd, "pks": list(pd.kernels)}
     elif isinstance(entry, tuple):
         entry = _CACHE[key] = {"pd": entry[0], "pks": entry[1]}
