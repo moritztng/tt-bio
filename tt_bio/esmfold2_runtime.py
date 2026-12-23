@@ -2216,11 +2216,13 @@ _WH_NORMAL_EXTRA = (
 #                          docking 32->32/44, med 36.492 -> 32.596 s -10.68%, mean -10.01%)
 #   esmf_full (44f): PASS (dockq -0.0135, lddt -0.0010, tm -0.0043, plddt -0.0006, iptm -0.0217,
 #                          docking 34->33/44, med 51.591 -> 48.337 s -6.31%, mean -7.49%)
-# pair_trans_pb + pair_trans_pb_wh_norm graded PASS on top in w89g (vs sig6 and vs exact, 44f each, 0 non-finite):
-#   esmf_512 (44f vs sig6):  PASS (dockq -0.0152, lddt -0.0021, plddt +0.0013, 0/11 > A/A floor, docking 32->31/44)
-#   esmf_full (44f vs sig6): PASS (dockq -0.0003, lddt +0.0005, plddt -0.0001, pose 0.577 A, docking 33->33/44,
-#                                  med 49.852 -> 48.493 s -2.73%, mean 51.818 -> 50.635 s -2.28%)
-#   w89b clean ABBA (1000 MHz WH): esmf512 15.353 -> 15.016 s (-2.20%).
+# pair_trans_pb + pair_trans_pb_wh_norm (now inter_bf16=2, b_mode=0, fc3_fid=HiFi2) graded PASS on top in w96g
+# (vs sig6 and vs exact, 44f each, 0 non-finite; supersedes w89g inter_bf16=0 fc3_fid=HiFi3):
+#   esmf_512 (44f vs sig6):  PASS (dockq -0.0187, lddt -0.0022, plddt +0.0016, iptm -0.0111, pose 1.108 vs 3.445 A)
+#   esmf_full (44f vs sig6): PASS (dockq -0.0049, lddt -0.0014, plddt -0.0017, iptm -0.0046, pose 0.584 vs 1.497 A,
+#                                  docking 33->33/44, med 48.337 -> 46.371 s -4.07%)
+#   w96d/w96f clean ABBA (1000 MHz WH): esmf512 15.001 -> 14.353 s (-4.32%),
+#     esmf768 33.362 -> 32.387 s (-2.92%), esmf1024 60.255 -> 58.462 s (-2.98%).
 _WH_FULL_NORMAL_EXTRA = (
     "+trimul_t1_or+trimul_t1_wstream+trimul_t1_il4+trimul_t1_fgate"
     "+trimul_t1b8+trimul_t1b8_il16+trimul_sig6"

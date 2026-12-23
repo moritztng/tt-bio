@@ -79,17 +79,22 @@ C256_B8_CFG = dict(
 # centered variance, act8=0 bf16 activations, b_mode=0, j_chunk=16, fc3_sep=0, r_pace=4, bfp8_precise=False).
 # Promoted after w70i/w70m/w70k/w70n: 4/4 fast-bar PASS (11x5=55 pairs each, 0 non-finite); 1000 MHz WH ABBA
 # ef2f-512 7.851->7.739 s (-1.43%), ef2f-1280 47.856->46.950 s (-1.89%), esmf-512 13.028->12.923 s (-0.81%).
-# Verified Wormhole normal-mode C_Z=256 C_H=1024 bfp8-weights config (w89g/w89b fc3h3, r_pace=1):
-# fp32 intermediates (inter_bf16=0), bfp8_precise=True, HiFi4 LN/mean, HiFi2 fc1/fc2/gate, HiFi3 fc3,
-# b_mode=1, mb=2. Graded PASS on full esmfold2 normal mode only (esmfold2-fast stays excluded):
-#   w89g-esmf512-fc3h3 vs sig6 (44f): PASS (dockq -0.0152, lddt -0.0021, plddt +0.0013, 0/11 > A/A floor, docking 32->31/44)
-#   w89g-esmffull-fc3h3 vs sig6 (44f): PASS (dockq -0.0003, lddt +0.0005, plddt -0.0001, pose 0.577 A, docking 33->33/44, med 49.852->48.493 s -2.73%)
-#   w89b clean ABBA (1000 MHz WH): esmf512 15.353->15.016 s (-2.20%), ef2f512 10.677->10.452 s (-2.11%), ef2f1280 65.659->64.823 s (-1.27%).
+# Verified Wormhole normal-mode C_Z=256 C_H=1024 bfp8-weights config (w96g/w96d/w96f ib2h2, r_pace=1):
+# inter_bf16=2 keeps fp32 LN/mean/var/rstd/pb stats and sq/tmp while placing inter_dt in bf16;
+# bfp8_precise=True, HiFi4 LN/mean, HiFi2 fc1/fc2/fc3/gate, b_mode=0, j_chunk=16, mb=2.
+# Graded PASS on full esmfold2 normal mode (esmfold2-fast remains excluded pending w96h follow-up grade):
+#   w96g-esmf512 vs sig6 (44f):   PASS (dockq -0.0187, lddt -0.0022, plddt +0.0016, iptm -0.0111, pose 1.108 vs 3.445 A)
+#   w96g-esmf512 vs exact (44f):  PASS (dockq -0.0159, lddt -0.0010, plddt +0.0035, iptm +0.0023, pose 1.277 vs 2.403 A)
+#   w96g-esmffull vs sig6 (44f):  PASS (dockq -0.0049, lddt -0.0014, plddt -0.0017, iptm -0.0046, pose 0.584 vs 1.497 A,
+#                                       docking 33->33/44, med 48.337->46.371 s -4.07%)
+#   w96g-esmffull vs exact (44f): PASS (dockq -0.0184, lddt -0.0023, plddt -0.0024, iptm -0.0262, pose 0.500 vs 1.351 A)
+# Clean ABBA (1000 MHz WH): esmf512 15.001->14.353 s (-4.32%, w96d),
+#   esmf768 33.362->32.387 s (-2.92%, w96f), esmf1024 60.255->58.462 s (-2.98%, w96f).
 C256_WH_NORM_CFG = dict(
     cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True,
-    b_mode=1, fc3_sep=0, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=0,
+    b_mode=0, fc3_sep=0, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=2,
     act8=0, bfp8_precise=True,
-    gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi3", mean_fid="HiFi4",
+    gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi2", mean_fid="HiFi4",
     ln_fid="HiFi4", ln_rfid="HiFi4", ln_qfid="HiFi4", ln_cfid="HiFi4", ln_gfid="HiFi4",
 )
 
@@ -205,8 +210,11 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
     bf = gate_tiles + fc2_tiles + 2 * kt + 1
     fp = 1 if need_eps else 0
-    if all_bf16 or inter_bf16:
+    if all_bf16 or inter_bf16 == 1:
         bf += 3 * mb + (mb * kt if need_xc else 0) + mb * kt + (mb * ct if (do_resid and fc3_sep) else 0)
+    elif inter_bf16 == 2:
+        fp += 3 * mb + (0 if sq_bf16 else mb * kt)
+        bf += (mb * kt if need_xc else 0) + (mb * kt if sq_bf16 else 0) + (mb * ct if (do_resid and fc3_sep) else 0)
     else:
         fp += 3 * mb + (mb * kt if need_xc else 0) + (0 if sq_bf16 else mb * kt) + (mb * ct if (do_resid and fc3_sep) else 0)
         if sq_bf16:
@@ -219,7 +227,7 @@ def _cb_bytes(kt: int, nh: int, ct: int, wdtype, mb: int, j_chunk: int, hm: int,
             + max(2 * wb, mb + wb)
             + (mb if pb_fold else 0)
         )
-        if pb_fold and not (all_bf16 or inter_bf16):
+        if pb_fold and not (all_bf16 or inter_bf16 == 1):
             fp += mb
         else:
             bf += mb
@@ -366,8 +374,9 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
     need_eps = (ln1p == 0) or (int(FAST_RSQRT) == 2) or (hm > 0 and not pb_fold)
     need_xc = (ln1p != 1) or (hm > 0 and not pb_fold)
     gate_tiles = 8 if b_mode == 1 else (mb * j_chunk)
+    stat_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16 == 1) else ttnn.float32
     inter_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16) else ttnn.float32
-    tmp_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16 or sq_bf16) else ttnn.float32
+    tmp_dt = ttnn.bfloat16 if (all_bf16 or inter_bf16 == 1 or sq_bf16) else ttnn.float32
 
     x_dt = ttnn.bfloat8_b if (act8 & 1) else ttnn.bfloat16
     hid_dt = ttnn.bfloat8_b if (act8 & 2) else ttnn.bfloat16
@@ -382,9 +391,9 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
         _cb(8, core_grid, kt),
         _cb(9, core_grid, kt),
         _cb(10, core_grid, 1),
-        _cb(12, core_grid, mb, inter_dt),
-        _cb(13, core_grid, mb, inter_dt),
-        _cb(14, core_grid, mb, inter_dt),
+        _cb(12, core_grid, mb, stat_dt),
+        _cb(13, core_grid, mb, stat_dt),
+        _cb(14, core_grid, mb, stat_dt),
         _cb(17, core_grid, mb * kt, tmp_dt),
     ]
     if b_mode != 1:
@@ -401,7 +410,7 @@ def _build(z, w12, w3, gz, bz, z_out, pb_args, grid, fidelity, eps, kt, nh, ct, 
             _cb(19, core_grid, mb * ct),
             _cb(20, core_grid, kt),
             _cb(22, core_grid, 1 if pb_fold else kt),
-            _cb(23, core_grid, mb, inter_dt if pb_fold else ttnn.bfloat16),
+            _cb(23, core_grid, mb, stat_dt if pb_fold else ttnn.bfloat16),
             _cb(24, core_grid, max(2 * wb, mb + wb)),
         ]
         if pb_fold:
