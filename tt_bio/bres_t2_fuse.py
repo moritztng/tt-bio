@@ -593,9 +593,10 @@ def fused_bres_t2(
     p2_fid = fid_map.get(p2_fid_name, ttnn.MathFidelity.HiFi2)
     bfp8_precise = env_flag("BRES_T2_BFP8_PRECISE", True)
     z8_fp32 = env_flag("BRES_T2_Z8_FP32", True)
+    og4 = env_flag("BRES_T2_OG4", False)
     key = (
         dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b),
-        gx, gy, sbw, persist_w, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
+        gx, gy, sbw, persist_w, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32, og4,
     )
     entry = _CACHE.get(key)
     if entry is None:
@@ -747,6 +748,8 @@ def fused_bres_t2(
             ("BRES_T2_P2_FID", str(p2_fid.value)),
             ("BRES_T2_Z8_FP32", "1" if z8_fp32 else "0"),
         ]
+        if og4:
+            compute_defines.append(("BRES_T2_OG4", "1"))
         k_compute = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "compute.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
