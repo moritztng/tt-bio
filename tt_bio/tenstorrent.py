@@ -12922,7 +12922,8 @@ class TriangleMultiplication(Module):
                            or (not self._t2_zero_ln_b and self.p_out_bias is None
                                and _trimul_tail.t2_fold_bias_enabled())),
                 fold_bias=bool(not self._t2_zero_ln_b and self.p_out_bias is None
-                               and _trimul_tail.t2_fold_bias_enabled())))
+                               and _trimul_tail.t2_fold_bias_enabled()),
+                wdt=ttnn.bfloat8_b if lever("trimul_t2_w8") else ttnn.bfloat16))
 
         def x8(out_mc):
             # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, or one fold under `trimul_x8`
