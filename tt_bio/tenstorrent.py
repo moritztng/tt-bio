@@ -13359,13 +13359,17 @@ class TriangleMultiplication(Module):
                     # (with optional folded norm_out.bias inside CB_POOL at zero extra L1 bytes).
                     if (lever("trimul_bres_t2_fuse")
                             and c_done == 0 and int(a_chunk.shape[1]) == self._hidden and n_pairs // group == 1
-                            and stream32 is x_in and g_out_fused is not None
-                            and not x_normed and not add_to_input
+                            and ((stream32 is x_in and not add_to_input)
+                                 or (stream32 is None and add_to_input))
+                            and g_out_fused is not None and not x_normed
                             and self.p_out_bias is None and not ops.taping() and stats_out is None
                             and not rows_tail_now()
                             and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
                             and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
-                            and self.out_p_weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)):
+                            and self.out_p_weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+                            and all(t.memory_config().buffer_type == ttnn.BufferType.DRAM
+                                    and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                                    for t in (a_chunk, b_chunk, g_out_fused, x_in))):
                         from . import bres_t2_fuse as _bres_t2_fuse
                         if self._t2_zero_ln_b:
                             t2_wp, t2_b = self._t2_weight_nogb(dtype=ttnn.bfloat16), None

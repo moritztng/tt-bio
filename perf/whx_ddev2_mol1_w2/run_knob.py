@@ -60,18 +60,26 @@ def _apply_mod_attrs(spec: str) -> None:
                 print(f"[mod_attrs] {mod_name}.{lhs} = {val!r}", flush=True)
 
 
+_STATS_DUMPED = False
+
+
 def _dump_stats() -> None:
+    global _STATS_DUMPED
+    if _STATS_DUMPED:
+        return
+    _STATS_DUMPED = True
     for mod_name, attr in (
         ("tt_bio.tenstorrent", "BRES_T2_FUSE_STATS"),
         ("tt_bio.triatt_ln", "STATS"),
         ("tt_bio.triatt_sdpa_tail", "STATS"),
         ("tt_bio.dit_mcast", "STATS_QKVG"),
         ("tt_bio.dit_mcast", "STATS_FUSED"),
+        ("tt_bio.pair_swiglu_ws", "STATS"),
     ):
         try:
             mod = importlib.import_module(mod_name)
             st = getattr(mod, attr, None)
-            if st and any(st):
+            if st is not None:
                 print(f"[stats] {mod_name}.{attr} = {st}", flush=True)
         except Exception:
             pass
@@ -80,6 +88,15 @@ def _dump_stats() -> None:
 def main() -> None:
     import atexit
     atexit.register(_dump_stats)
+    _orig_exit = os._exit
+
+    def _exit_with_stats(code: int = 0) -> None:
+        _dump_stats()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _orig_exit(code)
+
+    os._exit = _exit_with_stats  # type: ignore[assignment]
     spec = os.environ.get("TT_BIO_MOD_ATTRS", "")
     if spec:
         _apply_mod_attrs(spec)
