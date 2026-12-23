@@ -291,6 +291,18 @@ def test_wh_dram_lever_is_wh_default_and_odd_tail_slice_balances(monkeypatch):
     for ta, kw in ((False, kw_out), (True, kw_in)):
         need_cfg = 2 * 11 * 11 * b8 + kw["a_depth"] * 11 * b8 + (1 * 11 * b16 if ta else 0) + 2 * 11 * b8
         assert need_cfg <= bmm_res.L1_BUDGET and need_cfg <= WH_BANK
+    # On wormhole_b0, dram_kwargs reads WH_DRAM_CFG for 352 b8 (p16_bmm_c28).
+    mk_b8 = SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(8, 256, 352, 352),
+        padded_shape=(8, 256, 352, 352), memory_config=lambda: mc,
+    )
+    kw_b8_out = bmm_res.dram_kwargs(mk_b8, mk_b8, False, True)
+    kw_b8_in = bmm_res.dram_kwargs(mk_b8, mk_b8, True, False)
+    assert kw_b8_out["b_split_cols"] == 8 and kw_b8_out["tail_split"] == 4 and kw_b8_out["a_depth"] == 11
+    assert kw_b8_out["a_bulk"] is True and kw_b8_out["b_ovlp"] is True and kw_b8_out["b0_ovlp"] is True
+    assert kw_b8_out["b_pace"] == 8 and kw_b8_out["a_pace"] == 16
+    assert kw_b8_in["b_split_cols"] == 7 and kw_b8_in["tail_split"] == 4 and kw_b8_in["a_depth"] == 2
+    assert kw_b8_in["b_ovlp"] is True and kw_b8_in["b0_ovlp"] is True and kw_b8_in["b_pace"] == 4
     mk_512 = SimpleNamespace(
         dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(4, 256, 512, 512),
         padded_shape=(4, 256, 512, 512), memory_config=lambda: mc,
