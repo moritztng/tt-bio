@@ -544,16 +544,22 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     STATS[2] += bool(nq)
     eff_l1 = l1_outs if L1_OUTS is None else L1_OUTS
     l1_set = set()
+    hm_cand = bias_channels if (bias_heads and BIAS_HEADS[arch]
+                                and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
     if eff_l1 and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H:
         if lcf >= 1_300_000:
             cand = set(eff_l1)
+            # Plain [S, S, bias_channels] pads the last dim to TILE (8x larger at H=4) and must be permuted
+            # by the caller anyway, so only keep head-major bias in L1.
+            if not hm_cand:
+                cand.discard("b")
             cores = max(1, grid[0] * grid[1])
             mt_pad, hd_t = (shp[1] + TILE - 1) // TILE, (head_dim + TILE - 1) // TILE
             qkvg_tiles = shp[0] * n_heads * mt_pad * hd_t
             est = sum(qkvg_tiles * MG.tile_bytes(ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16)
                       for i, nm in enumerate(("q", "k", "v", "g")) if nm in cand)
             if "b" in cand:
-                est += bias_channels * ((shp[0] + TILE - 1) // TILE) * mt_pad * MG.tile_bytes(ttnn.bfloat16)
+                est += hm_cand * ((shp[0] + TILE - 1) // TILE) * mt_pad * MG.tile_bytes(ttnn.bfloat16)
             # Leave >= 650 KB/core free for sdpa_tail CBs (Boltz-2 H=4 S=512 "qgb" is ~611 KB/core;
             # OpenDDE v2 H=16 S=512 "qgb" is ~2.45 MB/core and would starve sdpa_tail, crashing stock SDPA on L1 mask).
             if (est + cores - 1) // cores <= lcf - MIN_FREE_L1:
@@ -573,14 +579,23 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]),
             ttnn.bfloat8_b if nq > i * H else ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
             ttnn.L1_MEMORY_CONFIG if in_l1 else ttnn.DRAM_MEMORY_CONFIG))
-    hm = bias_channels if (bias_heads and BIAS_HEADS[arch]
-                           and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
+    hm = hm_cand
     lcf_after = _lcf(dev) if l1_set else lcf
-    if hm and _cb_bytes(K // TILE, plan[1], plan[2], _share(plan[0], transposed, H, bool(nq)), x_dt=x.dtype, w_dt=w.dtype) \
+    lns_plan = _share(plan[0], transposed, H, bool(nq))
+    if l1_set and plan[2] == 2:
+        _c2_delta = 0
+        if cols:
+            _c2, _c4 = _cb_tiles(cols, plan[1])
+            _c2_delta = (_c2 * MG.tile_bytes(ttnn.bfloat8_b)
+                         + _c4 * MG.tile_bytes(ttnn.bfloat16)
+                         - OUT_ROWS * plan[1] * MG.tile_bytes(ttnn.bfloat16))
+        if _cb_bytes(K // TILE, plan[1], 2, lns_plan, x_dt=x.dtype, w_dt=w.dtype) + _c2_delta > lcf_after:
+            plan = (plan[0], plan[1], 1)
+    if hm and _cb_bytes(K // TILE, plan[1], plan[2], lns_plan, x_dt=x.dtype, w_dt=w.dtype) \
             + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > lcf_after:
         hm = 0
     STATS[4] += bool(hm)
-    b_l1 = "b" in l1_set
+    b_l1 = ("b" in l1_set) and bool(hm)
     hb8 = False
     if BIAS_B8 and hm and cols and nq == 4 * H and (BIAS_B8_MULTI or (plan[0] == 1 and plan[1] == 4 * H + 1)) and (HB8_ALLOW_L1 or not b_l1):
         _m = (shp[0] * shp[1]) // TILE
