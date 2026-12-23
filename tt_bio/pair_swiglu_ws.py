@@ -735,9 +735,11 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
            tuple(defines), silu_poly, None if ln is None else float(ln[2]), bias is not None, bw, WEIGHTS_MCAST,
            None if rows is None else tuple(rows[0].shape), stats is not None)
     if key not in _CACHE:
-        _CACHE[key] = _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias, bw,
-                             resid2, None if rows is None else rows[0], pb, gres, stats=stats)
-    kernels, cbs, sems, mc_args = _CACHE[key]
+        ks, cs, ss, mc = _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias, bw,
+                                resid2, None if rows is None else rows[0], pb, gres, stats=stats)
+        _CACHE[key] = {"kernels": ks, "cbs": cs, "sems": ss, "mc_args": mc}
+    ent = _CACHE[key]
+    kernels, cbs, sems, mc_args = ent["kernels"], ent["cbs"], ent["sems"], ent["mc_args"]
     g, b = (0, 0) if ln is None else (ln[0].buffer_address(), ln[1].buffer_address())
     b1, b3 = (0, 0) if bias is None else (bias[0].buffer_address(), bias[1].buffer_address())
     src = out if resid_src is None else resid_src
@@ -760,9 +762,17 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         extra += [stats]
     if pb is not None:
         extra += [pb[0]] + list(pb[1])
-    pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+    r_args = tuple(kernels[0].common_runtime_args)
+    w_args = tuple(kernels[1].common_runtime_args)
+    c_args = tuple(kernels[2].common_runtime_args) if rows is not None else ()
+    from . import mm_generic as _MMG
+    addrs = (r_args, w_args, c_args)
+    mpd = _MMG.bound_mpd(ent, device, addrs)
+    if mpd is None:
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        mpd = _MMG.remember_bound_mpd(ent, device, addrs, pd)
     return ttnn.generic_op([x, w12, w3] + ([] if ln is None else list(ln[:2])) + ([] if bias is None else list(bias))
-                           + ([] if resid2 is None else [resid2]) + ([] if gres is None else [gres]) + extra + [out], pd)
+                           + ([] if resid2 is None else [resid2]) + ([] if gres is None else [gres]) + extra + [out], mpd)
 
 
 # `pair_swiglu_hsplit`: the whole hidden width of a chunked transition as ONE program. Groups of n cores (n = the

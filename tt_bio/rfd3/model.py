@@ -35,6 +35,7 @@ from .. import dit_pair_bias as _DPB
 from .. import gather_tiled as _gather_tiled
 from .. import qk_rope_heads as _QKRH
 from ..addcmul_at import addcmul_at as _addcmul_at
+from ..rmsnorm_addcmul_at import rmsnorm_addcmul_at as _rmsnorm_addcmul_at
 from .. import eltwise_fusion as _EF
 from ..tenstorrent import (Module, get_device, CORE_GRID_MAIN, attn_value_matmul, silu_ckc, mm_sigmoid,
                            atom_pair_budget_bytes, l1_resident_budget_bytes, row_block,
@@ -463,6 +464,29 @@ _PAIR_WS_PSILU = env_flag("RFD3_PAIR_WS_PSILU", True)
 # breaks 3->3, clashes 395->376, unk 0.
 # On by default on Blackhole; RFD3_PAIR_WS_LUT2=0/1 forces it off/on (WH stays off until graded).
 _PAIR_WS_LUT2 = env_flag("RFD3_PAIR_WS_LUT2", False) if os.environ.get("RFD3_PAIR_WS_LUT2") is not None else None
+# Fuse transition_2[0..1] and pairformer_stack[0..1].z_transition into one 4-stage L1-resident
+# RMSNorm+SwiGLU+residual kernel (tt_bio.pair_swiglu_chain), bit-exact to 4 pair_swiglu_ws calls.
+# Verified on BH (qb2 chip 1, AICLK med 1350 MHz, p33/p34):
+#   pch2 normal: 15.272 -> 13.972 s (-1.300 s, -8.51%);
+#   pch2+rnaa 8-seed grade (60..67): drift_design 4.100..10.675 A (med 8.385) vs floor 12.816..19.702 A,
+#   drift_all 1.621..4.341 A vs floor 5.418..8.828 A, in_band 0.9874 -> 0.9861, breaks 3 -> 3, clashes 51.6 -> 48.1, unk 0.
+# On by default on Blackhole; RFD3_PAIR_CHAIN=0/1 overrides (WH stays off until verified).
+_PAIR_CHAIN = env_flag("RFD3_PAIR_CHAIN", False) if os.environ.get("RFD3_PAIR_CHAIN") is not None else None
+# Fidelity variants for pair_swiglu_chain:
+#   RFD3_PAIR_CHAIN_H2: bf16 HiFi2 matmuls + HiFi2 LN/gate (on by default on Blackhole; 0/1 overrides).
+#   RFD3_PAIR_CHAIN_ELH2: bf16 HiFi4 matmuls + HiFi2 LN/gate (opt-in).
+#   RFD3_PAIR_CHAIN_LOFI: bf16 LoFi matmuls + LoFi LN/gate (opt-in).
+_PAIR_CHAIN_H2 = env_flag("RFD3_PAIR_CHAIN_H2", False) if os.environ.get("RFD3_PAIR_CHAIN_H2") is not None else None
+_PAIR_CHAIN_ELH2 = env_flag("RFD3_PAIR_CHAIN_ELH2", False)
+_PAIR_CHAIN_LOFI = env_flag("RFD3_PAIR_CHAIN_LOFI", False)
+
+
+def _pair_chain_on():
+    return (not is_wormhole()) if _PAIR_CHAIN is None else _PAIR_CHAIN
+
+
+def _pair_chain_h2_on():
+    return (not is_wormhole()) if _PAIR_CHAIN_H2 is None else _PAIR_CHAIN_H2
 
 
 def _pair_ws_lut2_on():
@@ -1492,15 +1516,23 @@ class Transition(Module):
             return None
         return self._weight_stationary(x, resid=True, out=out, rows=rows)
 
+    def _ensure_ws(self):
+        if getattr(self, "_ws12", None) is None:
+            w12_bf16 = ttnn.concat([self.fc1_w, self.fc2_w], dim=1)
+            self._ws12 = w12_bf16
+            self._ws3 = self.fc3_w
+            if _PAIR_WS_B8 or _PAIR_WS_LOFI:
+                if _PAIR_CHAIN_LOFI:
+                    self._ws12_bf16 = w12_bf16
+                    self._ws3_bf16 = self.fc3_w
+                self._ws12 = ttnn.typecast(w12_bf16, ttnn.bfloat8_b)
+                self._ws3 = ttnn.typecast(self.fc3_w, ttnn.bfloat8_b)
+        return self._ws12, self._ws3
+
     def _weight_stationary(self, x, resid=False, out=None, rows=None):
         """`_swiglu` through `pair_swiglu_ws`, every batch element in one program (rows are tile-aligned per
         element, so the flattened tensor splits into whole row tiles); None where it declines."""
-        if getattr(self, "_ws12", None) is None:
-            self._ws12 = ttnn.concat([self.fc1_w, self.fc2_w], dim=1)
-            self._ws3 = self.fc3_w
-            if _PAIR_WS_B8 or _PAIR_WS_LOFI:
-                self._ws12 = ttnn.typecast(self._ws12, ttnn.bfloat8_b)
-                self._ws3 = ttnn.typecast(self.fc3_w, ttnn.bfloat8_b)
+        self._ensure_ws()
         r = (x if out is None else out) if resid else None
         if not _WS.eligible(x, self._ws12, self._ws3, resid=r):
             return None
@@ -2891,7 +2923,16 @@ _DIT_SHOIST = env_flag("RFD3_DIT_SHOIST", True)
 # WH @1000 MHz (.111, 4 interleaved reps): normal 34.107 -> 33.147 s (-2.81%), fast 34.218 -> 33.567 s (-1.90%).
 # BH: regressed (normal +2.56%, fast -0.88%), so default-on on Wormhole only; RFD3_DIT_SHOIST_B8=0/1 overrides.
 _DIT_SHOIST_DEF = env_flag("RFD3_DIT_SHOIST_DEF", False)
+# Fuse rms_norm + addcmul_at in RFD3AtomBlock._adaln (tt_bio.rmsnorm_addcmul_at).
+# BH item_pch2_rnaa: 72x rnaa (2.49 ms) + 72x addcmul_at (2.34 ms) = 4.83 ms vs 6.91 ms (-2.08 ms/step).
+# BH fast (p34): 14.111 -> 13.842 s (-0.269 s). BH normal 8-seed grade (pch2+rnaa): 8/8 below floor, breaks 3=base.
+# On by default on Blackhole; RFD3_RMSNORM_ADDCMUL_AT=0/1 overrides (WH stays off until verified).
+_DIT_RNAA = env_flag("RFD3_RMSNORM_ADDCMUL_AT", False) if os.environ.get("RFD3_RMSNORM_ADDCMUL_AT") is not None else None
 _DIT_SHOIST_B8_ENV = env_flag("RFD3_DIT_SHOIST_B8", False) if os.environ.get("RFD3_DIT_SHOIST_B8") is not None else None
+
+
+def _dit_rnaa_on():
+    return (not is_wormhole()) if _DIT_RNAA is None else _DIT_RNAA
 
 
 def _dit_shoist_b8_on():
@@ -3134,8 +3175,12 @@ class RFD3AtomBlock(Module):
         """_adaln with the stack's wide sigmoid gains / shifts (LocalTokenTransformer._hoist), columns read in place."""
         sc, sb, _ = hoist
         w, off = self.head_dim * self.n_head, (2 * self.idx + i) * self.head_dim * self.n_head
-        an = ttnn.rms_norm(a, epsilon=1e-6, compute_kernel_config=self.compute_kernel_config)
         defer = _dit_shoist_defer_sig_on()
+        if _dit_rnaa_on():
+            out = _rmsnorm_addcmul_at(a, sb, sc, w, x_off=off, z_off=off, eps=1e-6, sig_z=defer)
+            if out is not None:
+                return out
+        an = ttnn.rms_norm(a, epsilon=1e-6, compute_kernel_config=self.compute_kernel_config)
         out = _addcmul_at(sb, an, sc, w, x_off=off, z_off=off, sig_z=defer)
         if out is None:
             g = sc[..., off:off + w]
@@ -4235,6 +4280,31 @@ class DiffusionTokenEncoder(Module):
         """run_device's pair path on `rows` only: Z3 = transition_2 then block 0's z_transition of z0, Z4 = Z3 plus
         block 1's, each row tile bit for bit what the full path writes. Falls back to the full path (and drops the
         slot) if a transition declines its rows; `full_z` then recomputes z0 when it holds `rows` only (_PZ_ROWS)."""
+        if _pair_chain_on() and _PAIR_WS and (_PAIR_CHAIN_LOFI or not (_PAIR_WS_B8 or _PAIR_WS_LOFI)):
+            from .. import pair_swiglu_chain as _PWC
+            trs = (self.transition_2[0], self.transition_2[1],
+                   self.pairformer_stack[0].z_transition, self.pairformer_stack[1].z_transition)
+            def _st(tr):
+                w12, w3 = tr._ensure_ws()
+                if _PAIR_CHAIN_LOFI and hasattr(tr, "_ws12_bf16"):
+                    w12, w3 = tr._ws12_bf16, tr._ws3_bf16
+                return (w12, w3, tr.norm_w)
+            stages = tuple(_st(tr) for tr in trs)
+            if _PWC.eligible(z0, stages, Z3, Z4, rows=rows):
+                sp = 3 if _pair_ws_lut2_on() else _WS.SILU_POLY
+                h2 = _pair_chain_h2_on()
+                fid = (ttnn.MathFidelity.LoFi if _PAIR_CHAIN_LOFI
+                       else ttnn.MathFidelity.HiFi2 if h2
+                       else self.compute_kernel_config.math_fidelity)
+                el_fid = (ttnn.MathFidelity.LoFi if _PAIR_CHAIN_LOFI
+                          else ttnn.MathFidelity.HiFi2 if (h2 or _PAIR_CHAIN_ELH2)
+                          else None)
+                _PWC.run(z0, stages, Z3, Z4, fidelity=fid, silu_poly=sp, rows=rows, el_fid=el_fid)
+                ttnn.deallocate(z0)
+                s, _ = self.pairformer_stack[0](s, None, z_update=lambda _zt: Z3)
+                s, _ = self.pairformer_stack[1](s, None, z_update=lambda _zt: Z4)
+                ttnn.deallocate(rows[0])
+                return s, Z4
         steps = [(tr, src) for tr, src in zip(self.transition_2, (z0, Z3))]
         for tr, src in steps:
             if tr.add_rows(src, Z3, rows) is None:
