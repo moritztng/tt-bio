@@ -430,6 +430,7 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, C::mean);
+    pack_reconfig_data_format(C::rstd);
     pack_tile(1, C::rstd);
     tile_regs_release();
     cb_push_back(C::mean, 1);
