@@ -270,6 +270,16 @@ def test_wh_dram_lever_is_wh_default_and_odd_tail_slice_balances(monkeypatch):
     b8, b16 = bmm_res.MG.tile_bytes(ttnn.bfloat8_b), bmm_res.MG.tile_bytes(ttnn.bfloat16)
     need = 3 * 11 * 11 * b8 + 11 * 11 * b8 + 11 * 11 * b16 + 4 * 11 * b8
     assert need <= bmm_res.L1_BUDGET and need <= WH_BANK
+    # On wormhole_b0, dram_kwargs reads WH_DRAM_CFG for 352 b1 (s1_bmm_352_b1) and 352 b4.
+    mk_b1 = SimpleNamespace(
+        dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, shape=(1, 256, 352, 352),
+        padded_shape=(1, 256, 352, 352), memory_config=lambda: mc,
+    )
+    kw_b1_out = bmm_res.dram_kwargs(mk_b1, mk_b1, False, True)
+    kw_b1_in = bmm_res.dram_kwargs(mk_b1, mk_b1, True, False)
+    assert kw_b1_out["tail_split"] == 1 and kw_b1_out["a_depth"] == 2 and kw_b1_out["b_pace"] == 4
+    assert kw_b1_in["b_split_cols"] == 8 and kw_b1_in["tail_split"] == 1 and kw_b1_in["a_depth"] == 2
+    assert kw_b1_in["b_ovlp"] is True and kw_b1_in["b0_ovlp"] is True and kw_b1_in["b_pace"] == 4
     # On wormhole_b0, dram_kwargs reads WH_DRAM_CFG for 352 b4 and leaves BH 512 b4 untouched.
     kw_out = bmm_res.dram_kwargs(mk_t(), mk_t(), False, True)
     kw_in = bmm_res.dram_kwargs(mk_t(), mk_t(), True, False)
