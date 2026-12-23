@@ -1644,13 +1644,13 @@
             "versions": "tt-bio main 753f6c583, ttnn 0.68.0, qb1 p150a card 0",
             "when": "2026-12-22T15:47:36Z",
             "fast": {
-              "s_per_batch": 0.09923,
+              "s_per_batch": 0.10406,
               "n": 7,
-              "spread_pct": 37.04,
+              "spread_pct": 18.36,
               "batch": 1,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main a3c748ce4, ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-22T09:08:00Z"
+              "versions": "tt-bio main 921a0288b, ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-23T00:29:39Z"
             }
           },
           "h200": {
@@ -1786,13 +1786,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.07752,
+            "s_per_batch": 0.07956,
             "n": 7,
-            "spread_pct": 30.37,
+            "spread_pct": 14.94,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main cfd1f524c, ttnn 0.68.0, qb1 p150a card 2",
-            "when": "2026-12-20T23:40:23Z",
+            "versions": "tt-bio main 921a0288b, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-23T00:31:11Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.06124,
@@ -1849,13 +1849,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.14527,
+            "s_per_batch": 0.14839,
             "n": 7,
-            "spread_pct": 4.72,
+            "spread_pct": 11.18,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 81c07474e, ttnn None, qb1 p150a card 0",
-            "when": "2026-12-15T00:40:20Z",
+            "versions": "tt-bio main 921a0288b, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-23T00:33:06Z",
             "fast": {
               "s_per_batch": 0.11027,
               "n": 7,
