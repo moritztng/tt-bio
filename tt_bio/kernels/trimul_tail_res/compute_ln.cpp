@@ -236,7 +236,9 @@ struct LnCbs {
 #if defined(T2_RT_ALIAS_SPLIT) && T2_RT_ALIAS_SPLIT
 constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE aliased onto c_16: 32 bf16 tiles
 constexpr uint32_t cb_tz = tt::CBIndex::c_29;    // RETILE aliased onto c_17: 32 bf16 tiles
-static_assert(!(defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS), "T2_RT_ALIAS_SPLIT conflicts with T2_XC_P_ALIAS");
+#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS
+#error "T2_RT_ALIAS_SPLIT conflicts with T2_XC_P_ALIAS"
+#endif
 #ifndef T2_RM_WRAP_PAD
 #define T2_RM_WRAP_PAD 0
 #endif
