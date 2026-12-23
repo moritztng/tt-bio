@@ -74,6 +74,7 @@ def _dump_stats() -> None:
         ("tt_bio.bres_t2_fuse", "DECLINE_WHY"),
         ("tt_bio.triatt_ln", "STATS"),
         ("tt_bio.triatt_sdpa_tail", "STATS"),
+        ("tt_bio.triatt_sdpa_tail", "DECLINE_WHY"),
         ("tt_bio.dit_mcast", "STATS_QKVG"),
         ("tt_bio.dit_mcast", "STATS_QKVG_WHY"),
         ("tt_bio.dit_mcast", "STATS_FUSED"),
