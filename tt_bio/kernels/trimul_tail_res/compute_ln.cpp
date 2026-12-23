@@ -233,7 +233,17 @@ struct LnCbs {
 // cb_x. After the Kt blocks cb_x holds the unit's 32 row tiles in the order the plain form reads them, packed in cb_x's
 // format (bfp8 at a batch, as `pair_x8t` packs the moved x), so everything after is the plain form on the same bits.
 // The NOC gather of T2CM / T2m and their one-tile-a-round transposes are what lost to the move (state/rfn/WH-FUSE.md).
-#if defined(T2_RT_ALIAS) && T2_RT_ALIAS
+#if defined(T2_RT_ALIAS_SPLIT) && T2_RT_ALIAS_SPLIT
+constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE aliased onto c_16: 32 bf16 tiles
+constexpr uint32_t cb_tz = tt::CBIndex::c_29;    // RETILE aliased onto c_17: 32 bf16 tiles
+static_assert(!(defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS), "T2_RT_ALIAS_SPLIT conflicts with T2_XC_P_ALIAS");
+#ifndef T2_RM_WRAP_PAD
+#define T2_RM_WRAP_PAD 0
+#endif
+#ifndef T2_TZ_WRAP_PAD
+#define T2_TZ_WRAP_PAD 0
+#endif
+#elif defined(T2_RT_ALIAS) && T2_RT_ALIAS
 constexpr uint32_t cb_rm = tt::CBIndex::c_28;    // RETILE aliased onto c_16: 64 bf16 tiles (rm 0..31, tz 32..63)
 constexpr uint32_t cb_tz = tt::CBIndex::c_28;
 #else
@@ -356,6 +366,20 @@ ALWI void retile_unit(uint32_t row0 = 0, uint32_t nrows = 32) {
         cb_push_back(cb_rm, T2_RT_WRAP_PAD);
         cb_wait_front(cb_rm, T2_RT_WRAP_PAD);
         cb_pop_front(cb_rm, T2_RT_WRAP_PAD);
+#endif
+#if defined(T2_RT_ALIAS_SPLIT) && T2_RT_ALIAS_SPLIT
+#if defined(T2_RM_WRAP_PAD) && (T2_RM_WRAP_PAD > 0)
+        cb_reserve_back(cb_rm, T2_RM_WRAP_PAD);
+        cb_push_back(cb_rm, T2_RM_WRAP_PAD);
+        cb_wait_front(cb_rm, T2_RM_WRAP_PAD);
+        cb_pop_front(cb_rm, T2_RM_WRAP_PAD);
+#endif
+#if defined(T2_TZ_WRAP_PAD) && (T2_TZ_WRAP_PAD > 0)
+        cb_reserve_back(cb_tz, T2_TZ_WRAP_PAD);
+        cb_push_back(cb_tz, T2_TZ_WRAP_PAD);
+        cb_wait_front(cb_tz, T2_TZ_WRAP_PAD);
+        cb_pop_front(cb_tz, T2_TZ_WRAP_PAD);
+#endif
 #endif
     }
     cb_push_back(cb_x, nrows * Kt);
