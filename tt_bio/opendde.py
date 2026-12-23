@@ -801,7 +801,7 @@ WH_FAST_G11 = frozenset({
     "dit_fc12g_b2a_64", "dit_gres", "dit_gres_64", "dit_hifi2",
     "dit_lean", "dit_mask_mcast", "dit_mmgate", "dit_qkvf_h2",
     "dit_qkvg_64", "dit_sdpa_rd", "dit_sig_bf16", "dit_sig_cons", "dit_w8",
-    "opm_fused_chunked", "opm_prologue", "pz_rows_dev", "relp_gather", "small_mm",
+    "opm_fused_chunked", "opm_prologue", "relp_gather", "small_mm",
     "triatt_pack_grid", "triatt_stream", "triatt_tail_t_pipe", "triatt_tail_wh_noc",
     "trimul_bres_hifi2", "trimul_bres_wh_dram", "trimul_gin_hifi2",
     "trimul_t1_big", "trimul_t1_c256", "trimul_t1_il4", "trimul_t1_or", "trimul_t2_wmc",
