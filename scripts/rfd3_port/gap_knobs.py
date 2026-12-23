@@ -27,7 +27,10 @@ ENV_KNOBS = {"gsm": "RFD3_GATHERED_SOFTMAX", "bs": "RFD3_BLOCK_SPARSE",
              "sasdpa4": "RFD3_SPARSE_ATOM_SDPA_V4",
              "dpbsf": "RFD3_DPB_SF",
              "packtiled": "RFD3_PACK_TILED",
-             "pchv2": "RFD3_PAIR_CHAIN_V2"}
+             "pchv2": "RFD3_PAIR_CHAIN_V2",
+             "pchv2f": "RFD3_PAIR_CHAIN_V2_FAST",
+             "shasym": "RFD3_DIT_SHOIST_ASYM",
+             "mmgres": "RFD3_DIT_MMGRES"}
 
 
 def file_stem(arm):
