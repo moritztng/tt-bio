@@ -52,7 +52,7 @@ import shutil
 import sys
 import time
 
-from gap_knobs import ENV_KNOBS, apply                                   # noqa: E402
+from gap_knobs import ENV_KNOBS, apply, file_stem                       # noqa: E402
 _arm = apply(sys.argv[1] if len(sys.argv) > 1 else "")   # read at import, so before tt_bio.rfd3 loads
 
 sys.path.insert(0, os.getcwd())
@@ -260,8 +260,9 @@ for seed in SEEDS:
         from tt_bio import mm_generic as _mmg
         _bs0 = dict(_mmg.BOUND_STATS)
     s, d, cifs = fold("s%d" % seed, seed)
+    stem = file_stem(ARM)
     if PROF is not None:
-        with open(OUT / ("%s.s%d.dprof.txt" % (ARM, seed)), "w") as f:
+        with open(OUT / ("%s.s%d.dprof.txt" % (stem, seed)), "w") as f:
             # a generic_op launch at an address set it has not bound before rebuilds every core's runtime args
             print("bound descriptors this fold: %s, %d held" % ({k: v - _bs0.get(k, 0) for k, v in
                                                                 _mmg.BOUND_STATS.items()}, len(_mmg._BOUND)), file=f)
@@ -269,7 +270,7 @@ for seed in SEEDS:
             st.print_stats(60)
             st.sort_stats("cumulative").print_stats(80)
     for i, c in enumerate(cifs[:BATCH]):
-        shutil.copy(c, OUT / ("%s_s%d.cif" % (ARM, seed if BATCH == 1 else 10 * seed + i)))
+        shutil.copy(c, OUT / ("%s_s%d.cif" % (stem, seed if BATCH == 1 else 10 * seed + i)))
     rec["folds"].append({"seed": seed, "sampler_s": s, "digest": d})
     if "pmemo" in knobs:
         from tt_bio.rfd3 import model as _m
@@ -291,5 +292,6 @@ rec["sdpa_calls"] = {"atom": M.ATOM_SDPA_CALLS[0], "css": M.CSS_CALLS[0], "dense
 rec["dit_swiglu"] = {"served": M.DIT_SWIGLU_CALLS[0], "declined": M.DIT_SWIGLU_CALLS[1]}
 rec["dit_mmg"] = {"served": M.DIT_MMG_CALLS[0], "declined": M.DIT_MMG_CALLS[1]}
 rec["pf_dpb_calls"] = {"served": M.PF_DPB_CALLS[0], "declined": M.PF_DPB_CALLS[1]}
-(OUT / ("%s.json" % ARM)).write_text(json.dumps(rec, indent=1))
-print("wrote", OUT / ("%s.json" % ARM))
+stem = file_stem(ARM)
+(OUT / ("%s.json" % stem)).write_text(json.dumps(rec, indent=1))
+print("wrote", OUT / ("%s.json" % stem))
