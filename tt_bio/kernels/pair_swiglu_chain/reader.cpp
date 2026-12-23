@@ -59,10 +59,14 @@ void kernel_main() {
 
     cb_reserve_back(cb_w12, TOT_W12);
     cb_reserve_back(cb_w3, TOT_W3);
+#ifndef CHAIN_NO_GAMMA
     cb_reserve_back(cb_gamma, TOT_G);
+#endif
     const uint32_t a12 = get_write_ptr(cb_w12);
     const uint32_t a3 = get_write_ptr(cb_w3);
+#ifndef CHAIN_NO_GAMMA
     const uint32_t ag = get_write_ptr(cb_gamma);
+#endif
 
 #ifdef WS_MCAST
     const uint32_t ncores = get_common_arg_val<uint32_t>(17);
@@ -74,11 +78,15 @@ void kernel_main() {
         constexpr uint32_t NHS[4] = {NH0, NH1, NH2, NH3};
         uint32_t wp12 = a12;
         uint32_t wp3 = a3;
+#ifndef CHAIN_NO_GAMMA
         uint32_t wpg = ag;
+#endif
         for (uint32_t s = 0; s < 4; ++s) {
             const auto s12 = TensorAccessor(w12_args, get_common_arg_val<uint32_t>(1 + s));
             const auto s3 = TensorAccessor(w3_args, get_common_arg_val<uint32_t>(5 + s));
+#ifndef CHAIN_NO_GAMMA
             const auto sg = TensorAccessor(g_args, get_common_arg_val<uint32_t>(9 + s));
+#endif
             const uint32_t n12 = KT * 2 * NHS[s];
             const uint32_t n3 = NHS[s] * CT;
             for (uint32_t p = 0; p < n12; ++p, wp12 += t12) {
@@ -87,9 +95,11 @@ void kernel_main() {
             for (uint32_t p = 0; p < n3; ++p, wp3 += t3) {
                 noc_async_read_page(p, s3, wp3);
             }
+#ifndef CHAIN_NO_GAMMA
             for (uint32_t p = 0; p < KT; ++p, wpg += tg) {
                 noc_async_read_page(p, sg, wpg);
             }
+#endif
         }
 #ifdef WS_MCAST
         noc_async_read_barrier();
@@ -100,8 +110,12 @@ void kernel_main() {
         noc_semaphore_wait(ready, ncores - 1);
         noc_semaphore_set(ready, 0);
         noc_async_write_multicast(a12, m | a12, TOT_W12 * t12, ncores - 1);
+#ifdef CHAIN_NO_GAMMA
+        noc_async_write_multicast(a3, m | a3, TOT_W3 * t3, ncores - 1, true);
+#else
         noc_async_write_multicast(a3, m | a3, TOT_W3 * t3, ncores - 1);
         noc_async_write_multicast(ag, m | ag, TOT_G * tg, ncores - 1, true);
+#endif
         *valid = 1;
         noc_semaphore_set_multicast(get_semaphore(1), m | get_semaphore(1), ncores - 1);
         noc_async_write_barrier();
@@ -113,7 +127,16 @@ void kernel_main() {
         noc_async_read_barrier();
 #endif
 
+#if defined(LN_MMRED) && LN_MMRED
+    cb_reserve_back(cb_scaler, 1);
+    volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
+    for (uint32_t i = 0; i < 512; ++i) {
+        sc[i] = SCALER;
+    }
+    cb_push_back(cb_scaler, 1);
+#else
     generate_reduce_scaler(cb_scaler, SCALER);
+#endif
     cb_reserve_back(cb_eps, 1);
     volatile tt_l1_ptr uint32_t* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
     for (uint32_t i = 0; i < 1024; ++i) {
@@ -123,7 +146,9 @@ void kernel_main() {
 
     cb_push_back(cb_w12, TOT_W12);
     cb_push_back(cb_w3, TOT_W3);
+#ifndef CHAIN_NO_GAMMA
     cb_push_back(cb_gamma, TOT_G);
+#endif
 
 #ifdef WS_ROWLIST
     const auto rows = row_list_read<WS_ROWLIST, WS_LIST_BYTES>(first, get_common_arg_val<uint32_t>(19),

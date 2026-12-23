@@ -106,7 +106,7 @@ class StaticKnn:
 
     def _query(self, x, k, workers, skip_movers=False):
         L = len(x)
-        tree = cKDTree(x)
+        tree = None
         last, self.last = self.last, x
         valid = self.ids is not None and self.ids[-1] < L and np.array_equal(x[self.ids], self.xs)
         if not valid:
@@ -115,6 +115,7 @@ class StaticKnn:
             if still is not None and still.sum() >= max(MIN_STATIC * L, k + 1):
                 self._build(x, still, k, workers)
         if self.ids is None:
+            tree = cKDTree(x)
             _, nn = tree.query(x, k=k, workers=threads(L, k, workers))
             self.stats[0] += L; self.stats[1] += L
             return nn.reshape(L, k)
@@ -150,6 +151,7 @@ class StaticKnn:
             nn[mid] = -1
         redo = self.ids[~ok] if skip_movers else np.concatenate([mid, self.ids[~ok]])
         if len(redo):
+            tree = cKDTree(x)
             _, nb = tree.query(x[redo], k=k, workers=threads(len(redo), k, workers))
             nn[redo] = nb.reshape(len(redo), k)
         self.stats[0] += L; self.stats[1] += len(redo)
