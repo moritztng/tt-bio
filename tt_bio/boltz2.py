@@ -181,7 +181,9 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
                                     "triatt_tail_t_pipe", "triatt_tail_bias", "triatt_head_groups", "dit_fc123g",
                                     "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
                                     "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
-                                    "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
+                                    "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                                    "dit_gres_64", "dit_qkvg_64", "dit_qkvg_sig", "dit_fc12g_b2a_64",
+                                    "dit_fc12g_fpu", "ws_lut2", "triatt_ln_w8"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -228,7 +230,9 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1
                                 "trimul_ln_fused", "dit_fc123g",
                                 "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
                                 "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
-                                "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
+                                "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                                "dit_gres_64", "dit_qkvg_64", "dit_qkvg_sig", "dit_fc12g_b2a_64",
+                                "dit_fc12g_fpu", "dit_mask8", "ws_lut2", "triatt_ln_w8"}
 # pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
 # contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
 # one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to
@@ -575,6 +579,57 @@ _B2_BH_FAST_KNOBS = (
     })),
 )
 
+# Wormhole --fast knobs validated in wD2_d4b3435d25 (l512.yaml, 18.6738 -> 18.0564 s, -0.6174 s).
+# Strictly no LoFi knobs, no BH-only T1_FG_*/PACK_D2H knobs, no pair_trans_pb.OUT_Z8, and no WH PF/MSA traces.
+_B2_WH_FAST_KNOBS = (
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("trimul_tail", "T1_GATH_WR", 1),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "GIN_MOVE_NB", 8),
+    ("trimul_tail", "T1_LUT2Z_PHALF", 1),
+    ("trimul_tail", "T1_XN8", True),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_LN_FAST", True),
+    ("trimul_tail", "T1_H_OUTER", True),
+    ("trimul_tail", "T1_RR", True),
+    ("trimul_tail", "T1_Q_ORDER", 1),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("pair_trans_pb", "B_MODE", 1),
+    ("pair_trans_pb", "FC3_SEP", 0),
+    ("pair_trans_pb", "R_PACE", 2),
+    ("pair_trans_pb", "HM_B8", True),
+    ("pair_trans_pb", "HM_Z8", True),
+    ("pair_trans_pb", "W8", True),
+    ("pair_trans_pb", "ACT8", 3),
+    ("pair_trans_pb", "INTER_BF16", 1),
+    ("pair_trans_pb", "ALL_BF16", 0),
+    ("triatt_ln", "BIAS_B8", True),
+    ("triatt_ln", "TR_B8", True),
+    ("triatt_ln", "HB8_ALLOW_L1", True),
+    ("triatt_sdpa_tail", "WO_B8", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__W8", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__SM_INPLACE", True),
+    ("tenstorrent", "ConfidenceHeadsDevice__ZSYM_INPLACE", True),
+)
+
+
+def _apply_knob_table(table):
+    import importlib
+    saved = []
+    for mod_name, attr, value in table:
+        obj = importlib.import_module(f"tt_bio.{mod_name}")
+        parts = attr.split("__")
+        for part in parts[:-1]:
+            obj = getattr(obj, part)
+        leaf = parts[-1]
+        saved.append((obj, leaf, getattr(obj, leaf)))
+        setattr(obj, leaf, value)
+    return saved
+
 
 def _under_levers(method):
     """`tenstorrent.under_lever_scope`, looked up at call time so importing Boltz-2 does not import ttnn."""
@@ -582,7 +637,12 @@ def _under_levers(method):
 
     @functools.wraps(method)
     def run(self, *a, **kw):
-        scope = self.bh_fast_scope() if hasattr(self, "bh_fast_scope") else contextlib.nullcontext()
+        if getattr(self, "_wh_fast_knobs", False) and hasattr(self, "wh_fast_scope"):
+            scope = self.wh_fast_scope()
+        elif hasattr(self, "bh_fast_scope"):
+            scope = self.bh_fast_scope()
+        else:
+            scope = contextlib.nullcontext()
         with scope:
             return tenstorrent.under_lever_scope(method)(self, *a, **kw)
     return run
@@ -6666,6 +6726,11 @@ class Boltz2(nn.Module):
             and not tenstorrent.is_wormhole()
             and {"acc_off", "trimul_bres_bh"} <= self._levers
         )
+        self._wh_fast_knobs = (
+            use_tenstorrent
+            and tenstorrent.is_wormhole()
+            and {"acc_off", "dit_gres_64", "dit_qkvg_64"} <= self._levers
+        )
         # Reserve the DiT trace region BEFORE any module opens the device: the first
         # get_device() opens, so this must precede module construction.
         if diffusion_trace:
@@ -7099,21 +7164,26 @@ class Boltz2(nn.Module):
         return mod
 
     @contextlib.contextmanager
+    def wh_fast_scope(self):
+        """Apply Boltz-2 Wormhole --fast non-LoFi module knobs for the duration of a call."""
+        if not getattr(self, "_wh_fast_knobs", False):
+            yield
+            return
+        saved = _apply_knob_table(_B2_WH_FAST_KNOBS)
+        try:
+            yield
+        finally:
+            for mod, attr, prev in reversed(saved):
+                setattr(mod, attr, prev)
+
+    @contextlib.contextmanager
     def bh_fast_scope(self):
         """Apply Boltz-2 Blackhole --fast c_z=128 trunk module knobs for the duration of a call."""
         if not getattr(self, "_bh_fast_knobs", False):
             yield
             return
         import importlib
-        saved = []
-        for mod_name, attr, value in _B2_BH_FAST_KNOBS:
-            obj = importlib.import_module(f"tt_bio.{mod_name}")
-            parts = attr.split("__")
-            for part in parts[:-1]:
-                obj = getattr(obj, part)
-            leaf = parts[-1]
-            saved.append((obj, leaf, getattr(obj, leaf)))
-            setattr(obj, leaf, value)
+        saved = _apply_knob_table(_B2_BH_FAST_KNOBS)
         tt_mod = importlib.import_module("tt_bio.trimul_tail")
         prev_nb = tt_mod.T1_NB
         saved.append((tt_mod, "T1_NB", prev_nb))
