@@ -2206,6 +2206,8 @@ class DiffusionModule(_KeyedWeights):
                         self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                 else:
                     self._dit_w2_8(Cc, ttnn.bfloat8_b)
+                    if env_flag("TT_BIO_DIT_FC12G_W8_WH", False):
+                        self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=ttnn.bfloat8_b)
 
 
     def _up_dit(self, t):
@@ -3145,8 +3147,9 @@ class DiffusionModule(_KeyedWeights):
                     and int(self._w[Cc + "linear_nobias_a2.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
                 from . import dit_mcast
-                _fc_w_dt = (ttnn.bfloat8_b if (_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
+                _fc_w_dt = (ttnn.bfloat8_b if ((_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
                                                 and (_DIT_FC12G_W8 or env_flag("TT_BIO_DIT_FC12G_W8", False)))
+                                               or (_use_fc12_64 and env_flag("TT_BIO_DIT_FC12G_W8_WH", False)))
                             else self._dit_dtype)
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
@@ -3225,7 +3228,7 @@ class DiffusionModule(_KeyedWeights):
         w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
         w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
         ckc = self._dit_lp.ckc if w8 else self._dit_ckc
-        w8 = w8 or (_sh_w8 and not _T.is_wormhole())
+        w8 = w8 or (_sh_w8 and not _T.is_wormhole()) or (_T.is_wormhole() and env_flag("TT_BIO_DIT_SHOIST_W8_WH", False))
         if _sh_lofi:
             _sh_fp32_env = os.environ.get("TT_BIO_DIT_SHOIST_FP32", "")
             _sh_fp32 = (bool(getattr(ckc, "fp32_dest_acc_en", True)) if _DIT_SHOIST_FP32 is None else bool(_DIT_SHOIST_FP32)) if _sh_fp32_env == "" else (_sh_fp32_env == "1")
@@ -3275,7 +3278,8 @@ class DiffusionModule(_KeyedWeights):
     def _dit_shoist_weights(self, dt):
         """`_dit_shoist`'s five device weights at `dt` (bfp8 matrices under `dit_lp_w8`), uploaded once."""
         _sh_w8 = _DIT_SHOIST_W8 or env_flag("TT_BIO_DIT_SHOIST_W8", False)
-        w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole())
+        w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole()) or (
+            _T.is_wormhole() and env_flag("TT_BIO_DIT_SHOIST_W8_WH", False))
         ck = (dt, w8)
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if ck not in ws:

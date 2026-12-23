@@ -2000,14 +2000,26 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4, wdt=wp.dtype)
         ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else _t2pk_ins(bh_t2_ok, pk_retile))
         picked = None
+        exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", False)
+        batch_pk = int(x.padded_shape[0]) if len(x.padded_shape) == 4 else 1
+        psig_pk = _t2_psig(wg is not None, False, copy is not None, 0, resid=resid, retile=True)
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
                 continue
             if T2PK_MB is None and _t2pk_tail_split(nu, ncores, mb)[1] < 0.85:
                 continue
+            lb_mb = False
+            lf_mb = 0
+            if exact_mb_cb:
+                lb_mb = _t2_ln_batch_on(kt, nt, mb, wg is not None, False, moved, 0, stats, pk_limit,
+                                        psig=psig_pk, batch=batch_pk, check_room=False)
+                lf_mb = _t2_ln_fused(lb_mb, retile, wg is not None, False, moved, 0, stats)
+                if no_gb:
+                    lf_mb &= ~2
             for rin in ins:
-                cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=False,
-                                      stats=stats is not None, pk_in=rin, no_gb=no_gb, rt_alias=rt_alias,
+                cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=lb_mb,
+                                      stats=stats is not None, pk_in=rin, no_gb=no_gb, ln_fused=lf_mb,
+                                      rt_alias=rt_alias, drop_var=(drop_var if exact_mb_cb else False),
                                       fold_bias=fold_bias, mr_alias=mr_alias, xc_p_alias=xc_p_alias,
                                       rt_alias_split=rt_alias_split, z_single=z_single, wdt=wp.dtype)
                 if cb_b <= pk_limit:
@@ -2246,17 +2258,28 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     rt_alias_split = bool(T2_RT_ALIAS_SPLIT or env_flag("TT_BIO_T2_RT_ALIAS_SPLIT", False))
     z_single = bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False)) and not _t2_zw(kt, nt, resid, resid=resid)
     rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok)) and not rt_alias_split
+    exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", False)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
     if check_free_l1 and all_dram:
         cap = min(cap, _t2_free_l1(TT.get_device()))
-    return any(TILE % mb == 0 and (mb * nt) % 4 == 0
-               and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
-               and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
-                                  psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                  rt_alias=rt_alias, rt_alias_split=rt_alias_split, z_single=z_single,
-                                  fold_bias=fold_bias, wdt=wdt) <= cap
-               for mb in mbs for rin in ins)
+    for mb in mbs:
+        if not (TILE % mb == 0 and (mb * nt) % 4 == 0):
+            continue
+        if not (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85):
+            continue
+        lb_mb = _t2_ln_batch_on(kt, nt, mb, False, False, None, 0, None, cap, psig=psig, batch=batch, check_room=False) if exact_mb_cb else False
+        lf_mb = (_t2_ln_fused(lb_mb, retile, False, False, None, 0, None) & (~2 if no_gb else ~0)) if exact_mb_cb else 0
+        for rin in ins:
+            if _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
+                              psig=psig, ln_batch=lb_mb, stats=False, pk_in=rin, no_gb=no_gb,
+                              ln_fused=lf_mb, drop_var=(bool(T2_DROP_VAR) if exact_mb_cb else False),
+                              mr_alias=(bool(T2_MR_ALIAS) if exact_mb_cb else False),
+                              xc_p_alias=(bool(T2_XC_P_ALIAS) if exact_mb_cb else False) and not rt_alias_split,
+                              rt_alias=rt_alias, rt_alias_split=rt_alias_split, z_single=z_single,
+                              fold_bias=fold_bias, wdt=wdt) <= cap:
+                return True
+    return False
 
 
 def _t2pk_xc_p_alias_ok(kt, nt, Mb, psig, ln_batch, ln_fused, stats, no_gb, rt_alias,
