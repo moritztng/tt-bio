@@ -1,4 +1,5 @@
 """The RFD3 knob table the gap_* scripts share: arm token -> env flag the model reads at import."""
+import hashlib
 import os
 
 ENV_KNOBS = {"gsm": "RFD3_GATHERED_SOFTMAX", "bs": "RFD3_BLOCK_SPARSE",
@@ -24,7 +25,16 @@ ENV_KNOBS = {"gsm": "RFD3_GATHERED_SOFTMAX", "bs": "RFD3_BLOCK_SPARSE",
              "pchl": "RFD3_PAIR_CHAIN_LOFI",
              "rnaa": "RFD3_RMSNORM_ADDCMUL_AT",
              "sasdpa4": "RFD3_SPARSE_ATOM_SDPA_V4",
-             "dpbsf": "RFD3_DPB_SF"}
+             "dpbsf": "RFD3_DPB_SF",
+             "packtiled": "RFD3_PACK_TILED",
+             "pchv2": "RFD3_PAIR_CHAIN_V2"}
+
+
+def file_stem(arm):
+    """Return a filesystem-safe stem for an arm string (hashes arms >180 chars to avoid ENAMETOOLONG)."""
+    if len(arm) <= 180:
+        return arm
+    return "%s__%s" % (arm[:120], hashlib.sha1(arm.encode()).hexdigest()[:12])
 
 
 def apply(arm):
