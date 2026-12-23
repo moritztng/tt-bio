@@ -2288,10 +2288,12 @@ _WH_FAST_EXTRA = (
     # w53/w54/w55 ws_lut2 (1000 MHz on .103: ef2f 512 8.824->8.403 s -4.77%, esmf 512 14.588->13.983 s -4.15%,
     # ef2f 1280 53.948->51.971 s -3.66%; 4/4 fast-bar PASS, 11 complexes x 4 seeds = 44 paired folds each,
     # 0 non-finite; failed norm_esmf_full so stays --fast only).
-    # w63b/w64b/w65a/w67a2/w67b pair_trans_pb (WH C256_WH_CFG: ln1p=4, act8=0, j_chunk=8, HiFi2, bfp8 w):
+    # w63b/w64b/w65a/w67a2/w67b + w70i/w70k/w70m/w70n pair_trans_pb (WH C256_WH_CFG: ln1p=4, act8=0,
+    # b_mode=0, j_chunk=16, fc3_sep=0, r_pace=4, bfp8_precise=False, HiFi2, bfp8 w):
     # w64b/w65a (1000 MHz on .103, n=3): esmf 512 14.007->13.661 s (-2.47%), ef2f 1280 51.953->50.755 s (-2.31%),
-    # ef2f 512 8.294->8.186 s (-1.30%). w67b (6 complexes x 4 seeds = 24 paired folds each, 0 non-finite):
-    # 4/4 fast-bar PASS (ef2f-512, ef2f-full, esmf-512, esmf-full); stays --fast only (2/4 normal-bar PASS).
+    # ef2f 512 8.294->8.186 s (-1.30%). w70k/w70n (1000 MHz on .112): ef2f 512 7.851->7.739 s (-1.43%),
+    # ef2f 1280 47.856->46.950 s (-1.89%), esmf 512 13.028->12.923 s (-0.81%).
+    # w70i/w70m (11 complexes x 5 seeds = 55 paired folds each, 0 non-finite): 4/4 fast-bar PASS.
     "+ws_ln_t1l1+t2_sbw4+trimul_t2_wmc+trimul_sig6"
     "+ef2_atom_qknorm_rope+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_atom_l1+ef2_cond_pair_ws+ef2_disto_lane"
     "+dit_w8+dit_hifi2+dit_mask8+dit_qkvf_h2+ef2_coda2_b8+ws_lut2+pair_trans_pb"
