@@ -398,6 +398,8 @@ struct Gather {
                 ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, RB8);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
             }
+#elif T1_GATH_WR == 3
+            // Direct BabyRISC 4-word L1 copy: zero NoC packets/cmdbuf stalls, overlaps with DRAM traffic.
 #elif T1_GATH_WR == 0
             noc_async_read_one_packet_set_state(get_noc_addr(stage0), RB8);
 #endif
@@ -415,6 +417,15 @@ struct Gather {
                             noc_index, write_cmd_buf, sl, d0);
                         ncrisc_noc_write_with_state<noc_mode, false, false, true>(
                             noc_index, write_reg_cmd_buf, sr, d0 + FB8);
+#elif T1_GATH_WR == 3
+                        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(sl);
+                        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(sr);
+                        const uint32_t a0 = p0[0], a1 = p0[1], a2 = p0[2], a3 = p0[3];
+                        const uint32_t b0 = p1[0], b1 = p1[1], b2 = p1[2], b3 = p1[3];
+                        volatile tt_l1_ptr uint32_t* q0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
+                        volatile tt_l1_ptr uint32_t* q1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
+                        q0[0] = a0; q0[1] = a1; q0[2] = a2; q0[3] = a3;
+                        q1[0] = b0; q1[1] = b1; q1[2] = b2; q1[3] = b3;
 #else
                         noc_async_read_one_packet_with_state(sl, d0);
                         noc_async_read_one_packet_with_state(sr, d0 + FB8);
@@ -427,6 +438,15 @@ struct Gather {
                             noc_index, write_cmd_buf, s0, d0);
                         ncrisc_noc_write_with_state<noc_mode, false, false, true>(
                             noc_index, write_reg_cmd_buf, s0 + FB8, d0 + FB8);
+#elif T1_GATH_WR == 3
+                        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(s0);
+                        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(s0 + FB8);
+                        const uint32_t a0 = p0[0], a1 = p0[1], a2 = p0[2], a3 = p0[3];
+                        const uint32_t b0 = p1[0], b1 = p1[1], b2 = p1[2], b3 = p1[3];
+                        volatile tt_l1_ptr uint32_t* q0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
+                        volatile tt_l1_ptr uint32_t* q1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
+                        q0[0] = a0; q0[1] = a1; q0[2] = a2; q0[3] = a3;
+                        q1[0] = b0; q1[1] = b1; q1[2] = b2; q1[3] = b3;
 #else
                         noc_async_read_one_packet_with_state(s0, d0);
                         noc_async_read_one_packet_with_state(s0 + FB8, d0 + FB8);
@@ -468,6 +488,8 @@ struct Gather {
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
+#elif T1_GATH_WR == 3
+            if constexpr (!(SKIP & 32)) asm volatile("" ::: "memory");
 #else
             noc_async_read_barrier();
 #endif
