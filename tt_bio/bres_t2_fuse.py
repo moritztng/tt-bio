@@ -399,7 +399,7 @@ def pool_layout_bytes(
     p1_total = _align_up(_align_up(_align_up(_align_up(p1_b) + p1_a) + p1_araw) + p1_out)
 
     rt_rm = TILE * BF16_TILE_BYTES
-    rt_tz = TILE * BF16_TILE_BYTES
+    rt_tz = (2 if persist_w else TILE) * BF16_TILE_BYTES
     rt_x = c_x_tiles * TILE * BFP8_TILE_BYTES
     rt_total = _align_up(_align_up(_align_up(rt_rm) + rt_tz) + rt_x)
 
@@ -447,12 +447,72 @@ def _kernel_dir() -> str:
     return os.path.join(os.path.dirname(__file__), "kernels", "bres_t2_fuse")
 
 
+def build_phase2_steal_plan(
+    mt: int = 11,
+    nt: int = 11,
+    ncores: int = WH_NCORES,
+    mb: int = 2,
+) -> tuple[list[list[tuple[int, int, int, int]]], list[list[tuple[int, int, int]]], float]:
+    """Balance Phase 2 ``Mb``-row blocks across ``ncores`` when ``b_chunk == 1`` and cores own 1 or 2 tiles.
+
+    Cores owning 1 tile have ``CB_XBUF[slot=1]`` completely idle and pull excess blocks from
+    donor cores' retiled ``CB_XBUF[slot=1]`` over NoC0 after an all-core retile barrier.
+    Returns ``(p2_blocks, steal_reads, balance)`` where:
+      - ``p2_blocks[c]`` holds ``(si, sj, src_row0, slot | ((dst_row0 + 1) << 16))`` for stolen blocks
+        (or ``slot`` for local blocks).
+      - ``steal_reads[c]`` holds ``(donor_core, src_row0, dst_row0)``.
+    """
+    base_blocks = build_phase2_blocks(mt, nt, ncores, mb=mb, b_chunk=1)
+    owners = x_owner_map_chunked(1, mt, nt, ncores)
+    owned_counts = [0] * ncores
+    for cid, _slot in owners.values():
+        owned_counts[cid] += 1
+    steal_reads: list[list[tuple[int, int, int]]] = [[] for _ in range(ncores)]
+    bpt = TILE // mb
+    total_blocks = mt * nt * bpt
+    if not (bpt >= 1 and TILE % mb == 0 and set(owned_counts) <= {1, 2} and 2 in owned_counts and 1 in owned_counts):
+        max_b = max((len(blks) for blks in base_blocks), default=1)
+        return base_blocks, steal_reads, (total_blocks / (max_b * ncores) if max_b else 1.0)
+
+    base_t, rem = divmod(total_blocks, ncores)
+    targets = [base_t + (1 if c < rem else 0) for c in range(ncores)]
+    out_blocks = [list(blks) for blks in base_blocks]
+    excess: list[tuple[int, int, int, int]] = []  # (donor_core, si, sj, src_row0)
+    for c in range(ncores):
+        if len(out_blocks[c]) > targets[c]:
+            take = len(out_blocks[c]) - targets[c]
+            # Donate from the end of slot 1 (all excess blocks belong to slot 1).
+            donated = out_blocks[c][-take:]
+            for si, sj, src_row0, raw_slot in donated:
+                assert (raw_slot & 0xFF) == 1
+                excess.append((c, si, sj, src_row0))
+            out_blocks[c] = out_blocks[c][:-take]
+
+    ex_i = 0
+    for c in range(ncores):
+        need = targets[c] - len(out_blocks[c])
+        if need <= 0:
+            continue
+        assert owned_counts[c] == 1 and need <= bpt, f"core {c}: owned={owned_counts[c]} need={need} bpt={bpt}"
+        for k in range(need):
+            donor_c, si, sj, src_row0 = excess[ex_i]
+            ex_i += 1
+            dst_row0 = k * mb
+            steal_reads[c].append((donor_c, src_row0, dst_row0))
+            out_blocks[c].append((si, sj, src_row0, 1 | ((dst_row0 + 1) << 16)))
+    assert ex_i == len(excess)
+    max_b = max((len(blks) for blks in out_blocks), default=1)
+    return out_blocks, steal_reads, total_blocks / (max_b * ncores)
+
+
 def build_core_runtime_args(
     s_tiles: int,
     c_x_tiles: int,
     ncores: int = WH_NCORES,
     mb: int = 2,
     b_chunk: int = 1,
+    *,
+    p2_steal: bool = False,
 ) -> list[list[int]]:
     """Build per-core runtime args matching ``reader.cpp`` / ``writer.cpp`` / ``compute.cpp``."""
     ch_part = channel_partition(c_x_tiles * TILE, ncores)
@@ -460,9 +520,15 @@ def build_core_runtime_args(
     owned_counts = [0] * ncores
     for core_id, _slot in owners.values():
         owned_counts[core_id] += 1
-    p2_blocks = build_phase2_blocks(s_tiles, s_tiles, ncores, mb=mb, b_chunk=b_chunk)
+    if p2_steal and b_chunk == 1:
+        p2_blocks, steal_reads, _bal = build_phase2_steal_plan(s_tiles, s_tiles, ncores, mb=mb)
+    else:
+        p2_blocks = build_phase2_blocks(s_tiles, s_tiles, ncores, mb=mb, b_chunk=b_chunk)
+        steal_reads = [[] for _ in range(ncores)]
     max_blocks = max((len(blks) for blks in p2_blocks), default=0)
-    target_len = 5 + 4 * max_blocks
+    max_steal = max((len(sr) for sr in steal_reads), default=0)
+    steal_off = 5 + 4 * max_blocks
+    target_len = steal_off + (1 + 3 * max_steal if p2_steal else 0)
     args: list[list[int]] = []
     for c in range(ncores):
         first_ch, count_ch = ch_part[c]
@@ -470,6 +536,13 @@ def build_core_runtime_args(
         row = [c, first_ch, count_ch, owned_counts[c], len(blks)]
         for si, sj, row0, slot in blks:
             row.extend([si, sj, row0, slot])
+        if len(row) < steal_off:
+            row.extend([0] * (steal_off - len(row)))
+        if p2_steal:
+            sr = steal_reads[c]
+            row.append(len(sr))
+            for donor_c, src_row0, dst_row0 in sr:
+                row.extend([donor_c, src_row0, dst_row0])
         if len(row) < target_len:
             row.extend([0] * (target_len - len(row)))
         args.append(row)
@@ -594,9 +667,11 @@ def fused_bres_t2(
     bfp8_precise = env_flag("BRES_T2_BFP8_PRECISE", True)
     z8_fp32 = env_flag("BRES_T2_Z8_FP32", True)
     og4 = env_flag("BRES_T2_OG4", False)
+    want_steal = env_flag("BRES_T2_P2_STEAL", False)
+    p2_steal = bool(want_steal and bc == 1 and (st * st > ncores) and (st * st <= 2 * ncores) and (TILE % mb == 0))
     key = (
         dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b),
-        gx, gy, sbw, persist_w, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32, og4,
+        gx, gy, sbw, persist_w, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32, og4, p2_steal,
     )
     entry = _CACHE.get(key)
     if entry is None:
@@ -604,10 +679,17 @@ def fused_bres_t2(
         core_range = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))
         core_grid = ttnn.CoreRangeSet([core_range])
 
-        sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid = 0, 1, 2, 3, 4, 5
+        sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid, sem_rt_g, sem_rt_done = (
+            0, 1, 2, 3, 4, 5, 6, 7
+        )
+        sem_ids = (
+            (sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid, sem_rt_g, sem_rt_done)
+            if p2_steal
+            else (sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid)
+        )
         sems = [
             ttnn.SemaphoreDescriptor(id=sid, core_ranges=core_grid, initial_value=0)
-            for sid in (sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, sem_w_ready, sem_w_valid)
+            for sid in sem_ids
         ]
 
         pool_fmts = [
@@ -706,24 +788,31 @@ def fused_bres_t2(
         x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
         is_rect = ((x1 - x0 + 1) * (y1 - y0 + 1) == ncores)
         wp_mcast = 1 if (is_rect and ncores > 1 and not env_flag("BRES_T2_NO_WP_MCAST", False)) else 0
+        br_mcast = 1 if (is_rect and ncores > 1 and not env_flag("BRES_T2_NO_BR_MCAST", False)) else 0
         sender_xy = ((c0_x & 0xFFFF) << 16) | (c0_y & 0xFFFF)
 
-        rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb, b_chunk=bc)
+        rt_args_per_core = build_core_runtime_args(st, kt_c, ncores=ncores, mb=mb, b_chunk=bc, p2_steal=p2_steal)
         rt_desc = [(ttnn.CoreCoord(c % gx, c // gx), rt_args_per_core[c]) for c in range(ncores)]
+        max_blocks = max((row[4] for row in rt_args_per_core), default=0)
+        steal_off = 5 + 4 * max_blocks
 
         reader_ct = [
             batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b),
             ncores, sem_p1_even, sem_p1_odd, bc, sem_w_ready, sem_w_valid, wp_mcast, int(persist_w),
+            int(p2_steal), sem_rt_g, sem_rt_done, steal_off,
         ]
         for t in (a, b, wp, g, z, scaler, eps_t):
             reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
-        writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc, int(persist_w)]
+        writer_ct = [
+            batch, st, kt_c, nt_z, mb, int(transpose_a), ncores,
+            sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc, int(persist_w), br_mcast,
+        ]
         writer_ct.extend(ttnn.TensorAccessorArgs(z).get_compile_time_args())
 
         import struct
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
-        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits, int(persist_w)]
+        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits, int(persist_w), int(p2_steal)]
 
         k_reader = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "reader.cpp"),
@@ -731,7 +820,7 @@ def fused_bres_t2(
             core_ranges=core_grid,
             compile_time_args=reader_ct,
             runtime_args=rt_desc,
-            common_runtime_args=[0] * 12,
+            common_runtime_args=[0] * (12 + ncores),
             config=ttnn.ReaderConfigDescriptor(),
         )
         k_writer = ttnn.KernelDescriptor(
@@ -740,7 +829,7 @@ def fused_bres_t2(
             core_ranges=core_grid,
             compile_time_args=writer_ct,
             runtime_args=rt_desc,
-            common_runtime_args=[0] * (3 + ncores),
+            common_runtime_args=[0] * (7 + ncores),
             config=ttnn.WriterConfigDescriptor(),
         )
         compute_defines = [
@@ -772,14 +861,16 @@ def fused_bres_t2(
             "pks": list(pd.kernels),
             "noc_hdr": [c0_x, c0_y, *packed_xy],
             "mcast_hdr": [x0, y0, x1, y1, sender_xy],
+            "rect_hdr": [x0, y0, x1, y1],
+            "packed_xy": packed_xy,
         }
 
     pks = entry["pks"]
     pks[0].common_runtime_args = [
         a.buffer_address(), b.buffer_address(), wp.buffer_address(),
         g.buffer_address(), z.buffer_address(), scaler.buffer_address(), eps_t.buffer_address(),
-        *entry["mcast_hdr"],
+        *entry["mcast_hdr"], *entry["packed_xy"],
     ]
-    pks[1].common_runtime_args = [z.buffer_address(), *entry["noc_hdr"]]
+    pks[1].common_runtime_args = [z.buffer_address(), *entry["noc_hdr"], *entry["rect_hdr"]]
     ttnn.generic_op([a, b, wp, g, z, scaler, eps_t], entry["pd"])
     return z

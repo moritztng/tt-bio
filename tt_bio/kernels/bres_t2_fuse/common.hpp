@@ -103,9 +103,10 @@ struct PoolLayout {
     static constexpr uint32_t p1_out_off = align_up(p1_araw_off + p1_araw_sz, 32);
     static constexpr uint32_t p1_total = align_up(p1_out_off + p1_out_sz, 32);
 
-    // Retile offsets
+    // Retile offsets (when PERSIST_W, fuse tilize+transpose in 2-tile chunks so rt_total=348,160=5*69,632
+    // fits WH 352 b1/b4 inside 0.85 L1 cap with Wp kept resident across all chunks).
     static constexpr uint32_t rt_rm_sz = TILE * BF16_TILE_BYTES;
-    static constexpr uint32_t rt_tz_sz = TILE * BF16_TILE_BYTES;
+    static constexpr uint32_t rt_tz_sz = (PERSIST_W ? 2u : TILE) * BF16_TILE_BYTES;
     static constexpr uint32_t rt_x_sz = KT_C * TILE * BFP8_TILE_BYTES;
     static constexpr uint32_t rt_rm_off = 0;
     static constexpr uint32_t rt_tz_off = align_up(rt_rm_off + rt_rm_sz, 32);
