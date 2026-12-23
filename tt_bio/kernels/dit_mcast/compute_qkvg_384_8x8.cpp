@@ -4,7 +4,11 @@
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
 #ifdef QKVG_SIG_GATE
+#ifdef QKVG_SIG_POLY
+#include "../trimul_gin_moved/sigmoid_poly.hpp"
+#else
 #include "../dit_ew_f32/dit_ew_sfpu.hpp"
+#endif
 #endif
 
 void kernel_main() {
@@ -26,7 +30,11 @@ void kernel_main() {
 
     mm_block_init(cb_a, cb_w0, cb_out, false, 2, 2, KB_IN0);
 #ifdef QKVG_SIG_GATE
+#ifdef QKVG_SIG_POLY
+    sigmoid_poly_init<2>();
+#else
     MATH((ckernel::sfpu::_dit_ew_sfpu_init_()));
+#endif
 #endif
     if constexpr (n_q > 0) {
         cb_wait_front(cb_ones, 2);
@@ -61,7 +69,12 @@ void kernel_main() {
         }
 #ifdef QKVG_SIG_GATE
         else {
+#ifdef QKVG_SIG_POLY
+            sigmoid_poly_init<2>();
+            for (uint32_t d = 0; d < 4; ++d) sigmoid_poly_tile_noinit<2>(d);
+#else
             for (uint32_t d = 0; d < 4; ++d) dit_ew_f32_tile<0, 0, 2>(d);
+#endif
         }
 #endif
 

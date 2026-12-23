@@ -2048,7 +2048,7 @@ def qkvg_384_8x8(
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, bool(ovlp_out), bool(sig_gate),
+        gen, id(dev), gx, gy, bool(ovlp_out), bool(sig_gate), bool(sig_gate and _sig_poly_on()),
         wq.dtype, bq.dtype,
         x.memory_config().buffer_type, bq.memory_config().buffer_type,
         wq.memory_config().buffer_type, wg.memory_config().buffer_type,
@@ -2087,7 +2087,9 @@ def qkvg_384_8x8(
 
         r_ct = [12, 6, 2, 48] + phys_x + phys_y + ta_a + ta_b
         w_ct = [12, 6, 2, 48, 16, 1 if ovlp_out else 0] + phys_x + phys_y + ta_wq + ta_wg + ta_oq + ta_og
-        q_defs = [("QKVG_SIG_GATE", "1")] if sig_gate else []
+        q_defs = ([("QKVG_SIG_GATE", "1")] if sig_gate else []) + (
+            [("QKVG_SIG_POLY", "1")] if (sig_gate and _sig_poly_on()) else []
+        )
 
         k_r = ttnn.KernelDescriptor(
             kernel_source=K_QKVG_384_8X8_R, core_ranges=all_crs, compile_time_args=r_ct, defines=q_defs,
