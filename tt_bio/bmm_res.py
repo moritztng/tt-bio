@@ -484,6 +484,22 @@ def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> d
         if shp == (1, 384, 512, 512) and out_dtype == ttnn.bfloat8_b and env_flag("TT_BIO_BRES_WH_AMC384", False):
             # S25 .111 (max_abs=0.0): 3.1571 -> 3.1026 ms (1.018x)
             return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 4, "row_rot": True}
+        if env_flag("TT_BIO_BRES_WH_AMC_ALL", False):
+            # S33/S34 .108 (max_abs=0.0, finite=True):
+            #   bf16->bf16: 320 -15.7%, 384 -16.7%, 448 -16.9%, 512 -16.8%
+            #   bf16->bfp8: 320 -1.9% vs ext (-15.2% ts1), 448 -0.6% vs ext, 512 -0.3% vs ext
+            if out_dtype == ttnn.bfloat16:
+                if shp == (1, 320, 512, 512):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
+                if shp in ((1, 384, 512, 512), (1, 448, 512, 512)):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8, "row_rot": True}
+                if shp == (1, 512, 512, 512):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
+            elif out_dtype == ttnn.bfloat8_b:
+                if shp in ((1, 320, 512, 512), (1, 512, 512, 512)):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8, "row_rot": True}
+                if shp in ((1, 384, 512, 512), (1, 448, 512, 512)):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 4, "row_rot": True}
     return res
 def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
     v = v.strip().lower()

@@ -16346,7 +16346,7 @@ class AttentionPairBias(Module):
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True,
                     )
-                if (not is_wormhole() and (_DIT_QKVG_LOFI or env_flag("TT_BIO_DIT_QKVG_LOFI", False))
+                if ((_DIT_QKVG_LOFI or env_flag("TT_BIO_DIT_QKVG_LOFI", False))
                         and getattr(_qg_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi):
                     _qg_ckc = ttnn.init_device_compute_kernel_config(
                         s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,

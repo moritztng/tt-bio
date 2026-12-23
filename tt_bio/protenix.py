@@ -3151,8 +3151,8 @@ class DiffusionModule(_KeyedWeights):
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
                           else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and (_DIT_FC12G_LOFI or env_flag("TT_BIO_DIT_FC12G_LOFI", False)
-                                                     or (_T.lever("dit_lofi") and (_DIT_MC_LOFI or env_flag("TT_BIO_DIT_MC_LOFI", False)))))
+                fc_fid = (ttnn.MathFidelity.LoFi if (_DIT_FC12G_LOFI or env_flag("TT_BIO_DIT_FC12G_LOFI", False)
+                                                     or (not _T.is_wormhole() and _T.lever("dit_lofi") and (_DIT_MC_LOFI or env_flag("TT_BIO_DIT_MC_LOFI", False))))
                           else (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                                 else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4)))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
@@ -3226,7 +3226,7 @@ class DiffusionModule(_KeyedWeights):
         w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
         ckc = self._dit_lp.ckc if w8 else self._dit_ckc
         w8 = w8 or (_sh_w8 and not _T.is_wormhole())
-        if _sh_lofi and not _T.is_wormhole():
+        if _sh_lofi:
             _sh_fp32_env = os.environ.get("TT_BIO_DIT_SHOIST_FP32", "")
             _sh_fp32 = (bool(getattr(ckc, "fp32_dest_acc_en", True)) if _DIT_SHOIST_FP32 is None else bool(_DIT_SHOIST_FP32)) if _sh_fp32_env == "" else (_sh_fp32_env == "1")
             _sh_pl1_env = os.environ.get("TT_BIO_DIT_SHOIST_PL1", "")
