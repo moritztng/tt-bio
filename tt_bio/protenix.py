@@ -3163,11 +3163,6 @@ class DiffusionModule(_KeyedWeights):
                     b_m = ttnn.multiply(b_p, head_dim0 ** -0.5)
                     ttnn.deallocate(b_p)
                     b_p = b_m
-            if to != NT:
-                b_pad = _T.pad_dit_bias(b_p, NT, to)
-                if b_pad is not b_p:
-                    ttnn.deallocate(b_p)
-                    b_p = b_pad
             # dit_bias8: cast fused bf16 biases to bfp8 when unpadded keys stay 16-aligned (matches tenstorrent.py).
             use_b8 = (
                 _T.lever("dit_bias8")
@@ -3175,12 +3170,29 @@ class DiffusionModule(_KeyedWeights):
                 and (to == NT or NT % 16 == 0)
                 and raw_nt % 16 == 0
             )
-            if use_b8:
-                b_8 = ttnn.typecast(b_p, ttnn.bfloat8_b)
+            if to != NT:
+                # Slice into per-block [1, H, NT, NT] buffers and free b_p before
+                # padding/casting so we never hold 3 full [1, n*H, to, to] buffers
+                # at once (avoids cold DRAM fragmentation OOM, e.g. 9W8A NT=1504 -> 1536).
+                raw_biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
                 ttnn.deallocate(b_p)
-                b_p = b_8
-            biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
-            ttnn.deallocate(b_p)
+                biases = []
+                for fb in raw_biases:
+                    bp = _T.pad_dit_bias(fb, NT, to)
+                    if bp is not fb and bp.buffer_address() != fb.buffer_address():
+                        ttnn.deallocate(fb)
+                    if use_b8 and bp.dtype == ttnn.bfloat16:
+                        b8 = ttnn.typecast(bp, ttnn.bfloat8_b)
+                        ttnn.deallocate(bp)
+                        bp = b8
+                    biases.append(bp)
+            else:
+                if use_b8:
+                    b_8 = ttnn.typecast(b_p, ttnn.bfloat8_b)
+                    ttnn.deallocate(b_p)
+                    b_p = b_8
+                biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
+                ttnn.deallocate(b_p)
         else:
             raw_nt = int(z_dev.shape[-2])
             use_b8 = (

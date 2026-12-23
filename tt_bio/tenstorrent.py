@@ -4275,12 +4275,17 @@ def dit_rows(bias, n: int) -> int:
 def pad_dit_bias(b, n: int, to: int):
     """A `[.., n, n]` additive bias as `[.., to, to]`: new query rows 0, new key columns masked, the
     order `_stage_token_bias` pads in. Inside the last tile a pad relabels its source rather than
-    copying (`_sdpa_pad_ragged`), so nothing here is freed explicitly."""
+    copying (`_sdpa_pad_ragged`), so intermediates are freed only when their buffer is distinct."""
     if to == n:
         return b
     nb = len(b.shape)
-    b = ttnn.pad(b, [(0, 0)] * (nb - 2) + [(0, to - n), (0, 0)], value=0.0)
-    return ttnn.pad(b, [(0, 0)] * (nb - 1) + [(0, to - n)], value=_SDPA_PAD_MASK)
+    b1 = ttnn.pad(b, [(0, 0)] * (nb - 2) + [(0, to - n), (0, 0)], value=0.0)
+    b2 = ttnn.pad(b1, [(0, 0)] * (nb - 1) + [(0, to - n)], value=_SDPA_PAD_MASK)
+    if (b1 is not b and b1 is not b2
+            and b1.buffer_address() != b.buffer_address()
+            and b1.buffer_address() != b2.buffer_address()):
+        ttnn.deallocate(b1)
+    return b2
 
 
 def _sdpa_to_bias_width(fn):
