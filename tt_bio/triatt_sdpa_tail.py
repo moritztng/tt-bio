@@ -116,6 +116,11 @@ WH_QK_SEED_SRCB = False
 WH_GATE_PACK_THREAD = False
 WH_KV_TRID = False
 WH_TAIL_STREAMING = False  # opt-in WH B0 test of TAIL_STREAMING=4 (100% PACK-thread exp, zero-reconfig v4)
+WH_H2 = False  # opt-in H=2 support (1x2 pairs, RING_STEPS=0)
+
+
+def _h2_enabled() -> bool:
+    return bool(WH_H2) or env_flag("TT_BIO_TRIATT_TAIL_H2", False)
 
 
 def max_s() -> int:
@@ -131,7 +136,7 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     In every rectangle, ring_pos -> (ring_pos - 1) % (H // 2) is a 1-hop -Y (or -X) step on
     NOC_1 with zero inter-cluster sharing along the ring axis.
     """
-    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA), bool(PACK_H14_EXTRA))
+    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA), bool(PACK_H14_EXTRA), _h2_enabled())
     cached = _CORE_GROUPS_CACHE.get(ckey)
     if cached is not None:
         return cached
@@ -182,6 +187,10 @@ def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[in
             for x0 in range(0, gx - 3, 4):
                 groups.append([(x0 + r, y0 + lane) for r in range(4) for lane in range(2)])
         return groups
+    if H == 2 and _h2_enabled():
+        if gx < 2 or gy < 1:
+            return []
+        return [[(2 * g, y), (2 * g + 1, y)] for y in range(gy) for g in range(gx // 2)]
     if H == 4:
         if gx < 2 or gy < 2:
             return []
@@ -302,7 +311,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     H = int(q.shape[1])
     S = int(rows) if rows is not None else int(q.shape[2])
     DH = int(q.shape[3])
-    assert H in (4, 8, 10, 12, 14, 16) and DH == 32, (H, DH)
+    valid_h = (2, 4, 8, 10, 12, 14, 16) if _h2_enabled() else (4, 8, 10, 12, 14, 16)
+    assert H in valid_h and DH == 32, (H, DH)
     groups = core_groups(grid, H)
     wh = is_wormhole()
     wh_stream = wh and (bool(WH_TAIL_STREAMING) or env_flag("TT_BIO_TRIATT_TAIL_WH_STREAM", False))
@@ -723,7 +733,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     B, H, S_raw, DH = (int(d) for d in q.shape)
     S = int(rows) if rows is not None else S_raw
     groups = core_groups(grid, H)
-    if H not in (4, 8, 10, 12, 14, 16) or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
+    valid_h = (2, 4, 8, 10, 12, 14, 16) if _h2_enabled() else (4, 8, 10, 12, 14, 16)
+    if H not in valid_h or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
         return _decline(f"shape:B={B}:H={H}:S={S}:DH={DH}:ng={len(groups)}")
     if int(wo.shape[-2]) != H * TILE or int(wo.shape[-1]) != H * TILE:
         return _decline(f"wo_shape:{tuple(wo.shape)}:H={H}")
@@ -751,6 +762,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
            bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD), bool(WH_KV_TRID),
            bool(WH_TAIL_STREAMING) or env_flag("TT_BIO_TRIATT_TAIL_WH_STREAM", False),
+           _h2_enabled(),
            struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,

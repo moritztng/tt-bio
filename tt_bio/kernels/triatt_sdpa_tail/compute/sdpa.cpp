@@ -528,7 +528,9 @@ void sdpa_tail_v4_step(
                 tile_regs_release();
             }
         }
-    } else if constexpr (P == 0) {
+    }
+#ifdef ARCH_BLACKHOLE
+    else if constexpr (P == 0) {
         MATH(TTI_SEMWAIT(
             p_stall::STALL_SFPU | p_stall::STALL_SYNC,
             semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC),
@@ -602,6 +604,7 @@ void sdpa_tail_v4_step(
             p_stall::STALL_ON_ZERO));
         MATH(TTI_SEMGET(semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
     }
+#endif
     PACK((llk_pack_relu_config(ReluType::NO_RELU)));
     // Restore TRISC_PACK ADDR_MOD_7 (.dest.incr = 0) for GATE_PACK_THREAD.
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
