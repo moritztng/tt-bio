@@ -183,7 +183,7 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
                                     "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
                                     "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
                                     "dit_gres_64", "dit_qkvg_64", "dit_qkvg_sig", "dit_fc12g_b2a_64",
-                                    "dit_fc12g_fpu", "ws_lut2", "triatt_ln_w8"}
+                                    "dit_fc12g_fpu", "ws_lut2", "triatt_ln_w8", "dit_chunk"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -232,7 +232,7 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "trimul_sig6", "triatt_k1
                                 "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
                                 "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
                                 "dit_gres_64", "dit_qkvg_64", "dit_qkvg_sig", "dit_fc12g_b2a_64",
-                                "dit_fc12g_fpu", "dit_mask8", "ws_lut2", "triatt_ln_w8"}
+                                "dit_fc12g_fpu", "dit_mask8", "ws_lut2", "triatt_ln_w8", "dit_chunk"}
 # pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
 # contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
 # one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to
@@ -579,7 +579,7 @@ _B2_BH_FAST_KNOBS = (
     })),
 )
 
-# Wormhole --fast knobs validated in wD2_d4b3435d25 (l512.yaml, 18.6738 -> 18.0564 s, -0.6174 s).
+# Wormhole --fast knobs validated in wD2_d4b3435d25 and wE_d4b3435d25 (l512.yaml, 18.6738 -> 17.8371 s, -0.8367 s).
 # Strictly no LoFi knobs, no BH-only T1_FG_*/PACK_D2H knobs, no pair_trans_pb.OUT_Z8, and no WH PF/MSA traces.
 _B2_WH_FAST_KNOBS = (
     ("dit_mcast", "SIG_POLY", True),
@@ -598,6 +598,14 @@ _B2_WH_FAST_KNOBS = (
     ("trimul_tail", "T1_RR", True),
     ("trimul_tail", "T1_Q_ORDER", 1),
     ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_ZPRE", 3),
+    ("trimul_tail", "T1_LN_FUSED", 3),
+    ("trimul_tail", "T2_LN_FUSED", 3),
+    ("trimul_tail", "T1_LN_BATCH", 2),
+    ("trimul_tail", "T2_LN_BATCH", True),
+    ("trimul_tail", "T2_GPACE", 2),
+    ("trimul_tail", "T2PK_ROT", True),
+    ("bmm_res", "DRAM_TAIL_SPLIT", 8),
     ("pair_trans_pb", "B_MODE", 1),
     ("pair_trans_pb", "FC3_SEP", 0),
     ("pair_trans_pb", "R_PACE", 2),
