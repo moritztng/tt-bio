@@ -19,6 +19,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tilize.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 
@@ -110,6 +111,26 @@ void kernel_main() {
             }
             tilize_uninit(cb_rm, cb_t);
 
+#ifdef DPB_SCALE_FOLDED
+            // Scale already folded into W^T: add mask tile on the FPU at SW=4 width (matches writer.cpp).
+            add_tiles_init(cb_t, cb_m);
+            for (uint32_t h0 = 0; h0 < 32; h0 += SW) {
+                cb_wait_front(cb_t, SW);
+                cb_reserve_back(cb_out, SW);
+                tile_regs_acquire();
+                for (uint32_t t = 0; t < SW; ++t) {
+                    add_tiles(cb_t, cb_m, t, 0, t);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t t = 0; t < SW; ++t) {
+                    pack_tile(t, cb_out);
+                }
+                tile_regs_release();
+                cb_push_back(cb_out, SW);
+                cb_pop_front(cb_t, SW);
+            }
+#else
             // dest t = head tile, dest t + 2 = the mask tile, both fp32 on the SFPU: no srcA round trip, and no
             // dest-reuse binary (on Wormhole its tail raced the next phase in trimul_in_t1).
             for (uint32_t h0 = 0; h0 < 32; h0 += 2) {
@@ -136,6 +157,7 @@ void kernel_main() {
                 cb_push_back(cb_out, 2);
                 cb_pop_front(cb_t, 2);
             }
+#endif
         }
         cb_pop_front(cb_z, 32 * KT);
         cb_pop_front(cb_m, 1);
