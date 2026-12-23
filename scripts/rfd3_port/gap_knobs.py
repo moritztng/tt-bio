@@ -19,7 +19,10 @@ ENV_KNOBS = {"gsm": "RFD3_GATHERED_SOFTMAX", "bs": "RFD3_BLOCK_SPARSE",
              "dgs": "RFD3_DIT_SDPA_GEN", "dgsm": "RFD3_DIT_SDPA_MP", "dsw": "RFD3_DIT_SWIGLU",
              "dmmg": "RFD3_DIT_MMG", "mmgp": "RFD3_DIT_MMG_PAD", "dmct": "RFD3_DIT_MCAST_T", "dmco": "RFD3_DIT_MCAST_O",
              "amp": "RFD3_ATOM_SDPA_MP", "apbs": "RFD3_ATOM_PB_SCALE",
-             "mwf": "RFD3_MASKW_FAST"}
+             "mwf": "RFD3_MASKW_FAST", "pchain": "RFD3_PAIR_CHAIN",
+             "pch2": "RFD3_PAIR_CHAIN_H2", "pche2": "RFD3_PAIR_CHAIN_ELH2",
+             "pchl": "RFD3_PAIR_CHAIN_LOFI",
+             "rnaa": "RFD3_RMSNORM_ADDCMUL_AT"}
 
 
 def apply(arm):

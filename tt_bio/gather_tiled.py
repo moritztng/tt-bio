@@ -151,13 +151,25 @@ def gather_tiled(idx, table, batch, width, copies=1, fma=None, rows=None):
     if key not in _CACHE:
         _CACHE[key] = _build(idx, table, out, device, BR * JT, W, Wp, JT, CT, copies, fma,
                              None if rows is None else rows[0])
-    kernels, cbs = _CACHE[key]
+    ent = _CACHE[key]
+    if isinstance(ent, tuple):
+        kernels, cbs = ent
+        ent = _CACHE[key] = {"kernels": kernels, "cbs": cbs}
     ra = [idx.buffer_address(), table.buffer_address()]
     ra += [0, 0, 0] if rows is None else [rows[0].buffer_address(), rows[1], int(rows[0].shape[0])]
     ra += [0, 0] if fma is None else [fma[0].buffer_address(), fma[1].buffer_address()]
-    kernels[0].common_runtime_args = ra
-    kernels[1].common_runtime_args = [out.buffer_address()] + ra[2:5]
-    kernels[2].common_runtime_args = [0, 0] if rows is None else [rows[1], int(rows[0].shape[0])]
+    wa = [out.buffer_address()] + ra[2:5]
+    ca = [0, 0] if rows is None else [rows[1], int(rows[0].shape[0])]
+    from . import mm_generic as _MMG
+    addrs = tuple(ra) + tuple(wa) + tuple(ca)
+    mpd = _MMG.bound_mpd(ent, device, addrs)
+    if mpd is None:
+        kernels = ent["kernels"]
+        kernels[0].common_runtime_args = ra
+        kernels[1].common_runtime_args = wa
+        kernels[2].common_runtime_args = ca
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=ent["cbs"])
+        mpd = _MMG.remember_bound_mpd(ent, device, addrs, pd)
     io = [idx, table] + list(fma or ()) + ([] if rows is None else [rows[0]]) + [out]
-    ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    ttnn.generic_op(io, mpd)
     return out
