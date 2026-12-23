@@ -15,28 +15,28 @@
   ],
   "cards": {
     "p150a": {
-      "recorded": "2026-12-04",
+      "recorded": "2026-12-23",
       "host": "tt-quietbox",
-      "commit": "cb12519fe",
+      "commit": "ae16ac6faa",
       "host_threads": 8,
       "models": {
         "openbind": {
           "grid": "11x10",
-          "recorded": "2026-12-04",
+          "recorded": "2026-12-23",
           "host": "tt-quietbox",
-          "commit": "cb12519fe",
+          "commit": "ae16ac6faa",
           "host_threads": 8,
           "runtime_s": {
-            "256": 9.9,
-            "512": 13.1,
-            "640": 16.4,
-            "768": 20.2,
-            "896": 25.4,
-            "1024": 31.5,
-            "1152": 38.8,
-            "1280": 45.8,
-            "1408": 61.5,
-            "1536": 66.8
+            "256": 10.1,
+            "512": 24.0,
+            "640": 15.1,
+            "768": 18.4,
+            "896": 23.4,
+            "1024": 27.7,
+            "1152": 34.4,
+            "1280": 40.0,
+            "1408": 54.8,
+            "1536": 58.2
           },
           "levers": {
             "256": {
@@ -99,13 +99,13 @@
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1714,
+                "declined": 1762,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "memory": 1714
+                  "memory": 1762
                 },
-                "reason": "declines all 1714 calls on memory x1714: the dual-NoC in-projection needs a DRAM-interleaved activation and destination, and the pair buffer is L1-resident at this size"
+                "reason": "declines all 1762 calls on memory x1762: the dual-NoC in-projection needs a DRAM-interleaved activation and destination, and the pair buffer is L1-resident at this size"
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
@@ -133,25 +133,21 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:256x256x64": 16,
                   "l1_dest_is_faster:256x256x128": 4
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:256x256x64 x16, l1_dest_is_faster:256x256x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 4 calls on l1_dest_is_faster:256x256x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=2:(2,1)": 16
-                },
-                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -160,17 +156,17 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "act_memcfg_pair": 16,
-                  "k_tiles=4": 424
+                  "k_tiles=4": 440
                 },
-                "reason": "declines all 440 calls on k_tiles=4 x424, act_memcfg_pair x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 440 calls on k_tiles=4 x440: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -182,13 +178,13 @@
               "REBLOCK_PERMUTE": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1713,
+                "declined": 1761,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "back_l1_src_narrow": 1713
+                  "back_l1_src_narrow": 1761
                 },
-                "reason": "declines all 1713 calls on back_l1_src_narrow x1713: the gate's L1 leg admits 288 <= N <= 352 only, and its own docstring records N=256 on an L1 output measuring 0.952x, a real loss"
+                "reason": "declines all 1761 calls on back_l1_src_narrow x1761: the gate's L1 leg admits 288 <= N <= 352 only, and its own docstring records N=256 on an L1 output measuring 0.952x, a real loss"
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
@@ -200,14 +196,14 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 3426,
+                "served": 3522,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 3426,
+                "served": 3522,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
@@ -260,13 +256,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -325,7 +318,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -425,10 +418,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -457,25 +450,21 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:512x512x64": 16,
                   "l1_dest_is_faster:512x512x128": 4
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:512x512x64 x16, l1_dest_is_faster:512x512x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 4 calls on l1_dest_is_faster:512x512x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=2:(2,1)": 16
-                },
-                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -483,18 +472,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -513,24 +499,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -580,13 +568,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -645,7 +630,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -745,10 +730,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -777,25 +762,21 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:640x640x64": 16,
                   "l1_dest_is_faster:640x640x128": 4
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:640x640x64 x16, l1_dest_is_faster:640x640x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 4 calls on l1_dest_is_faster:640x640x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=2:(2,1)": 16
-                },
-                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1282 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1282 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -803,18 +784,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -833,24 +811,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -903,13 +883,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -968,7 +945,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -1068,10 +1045,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -1099,25 +1076,21 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
-                "declined": 8,
-                "frac": 0.6,
-                "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:768x768x64": 8
-                }
+                "served": 4,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 24,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 24 calls on k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -1125,18 +1098,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -1155,24 +1125,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -1225,13 +1197,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -1290,10 +1259,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 4 calls: it is a fit test, not a tuned constant. On Blackhole (11x10) the pair tensor stops fitting the 1.25 L1 headroom at 768 and PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over all 4 calls (0->4 served at 768..1536), so no transpose is unoptimised at any size."
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -1390,10 +1360,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from rung 768] [carried from p300c]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -1421,25 +1391,21 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
-                "declined": 8,
-                "frac": 0.6,
-                "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:896x896x64": 8
-                }
+                "served": 4,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 24,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 24 calls on k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -1447,18 +1413,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -1477,24 +1440,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -1547,13 +1512,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -1612,10 +1574,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 4 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from tt-galaxy-wh-l]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -1712,10 +1675,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from rung 768] [carried from p300c]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -1743,7 +1706,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -1751,15 +1714,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -1767,18 +1728,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -1797,24 +1755,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -1867,13 +1827,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -1933,10 +1890,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from rung 896] [carried from tt-galaxy-wh-l]"
+                "reason": "declines all 4 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from rung 896] [carried from tt-galaxy-wh-l]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -2033,10 +1990,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -2064,7 +2021,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -2072,15 +2029,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -2088,18 +2043,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N, so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N, so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -2118,24 +2070,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -2184,13 +2138,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -2250,10 +2201,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
+                "reason": "declines all 4 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -2350,10 +2301,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -2381,7 +2332,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -2389,15 +2340,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -2405,18 +2354,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p300c] [carried from p150a] [carried from rung 768] [carried from tt-galaxy-wh-l]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p300c] [carried from p150a] [carried from rung 768] [carried from tt-galaxy-wh-l]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -2435,24 +2381,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -2501,13 +2449,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -2567,10 +2512,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
+                "reason": "declines all 4 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -2667,10 +2612,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -2698,7 +2643,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -2706,15 +2651,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -2722,18 +2665,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p300c] [carried from p150a] [carried from tt-galaxy-wh-l] [carried from rung 768]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p300c] [carried from p150a] [carried from tt-galaxy-wh-l] [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -2752,24 +2692,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -2818,13 +2760,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -2884,10 +2823,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
+                "reason": "declines all 4 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -2984,10 +2923,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 32,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -3015,7 +2954,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -3023,34 +2962,29 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 72,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 48,
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 72 calls on k_tiles=2:(2,2) x48, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "k_tiles=2": 16
-                },
-                "reason": "declines all 16 calls on t1:key=2x4x2 x16, k_tiles=2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p300c] [carried from p150a] [carried from rung 768] [carried from tt-galaxy-wh-l]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p300c] [carried from p150a] [carried from rung 768] [carried from tt-galaxy-wh-l]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p150a at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -3069,24 +3003,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 40,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 64,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; timing improved at 640..1536 (e.g. 1536aa 66.8s -> 58.2s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 64,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p150a at 512..1536 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -3135,13 +3071,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). On p150a triangle attention runs whole-tensor through 1536 tokens (Blackhole SEQ_LEN_MORE_CHUNKING = 1536), so triatt_ln serves and these stay dark at every rung. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -3201,10 +3134,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
+                "reason": "declines all 4 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -3246,47 +3179,63 @@
           },
           "runtime_reps_s": {
             "256": [
-              10.4,
-              10.2,
-              9.8,
-              9.9,
-              9.5
+              9.2,
+              10.1,
+              10.0,
+              13.0,
+              14.8
             ],
             "512": [
-              13.0,
-              13.1,
-              13.1,
-              12.9,
-              13.3
+              25.5,
+              21.2,
+              19.9,
+              29.5,
+              24.0
             ],
             "640": [
-              16.4
+              25.5,
+              15.1,
+              15.0
             ],
             "768": [
-              20.2
+              35.7,
+              18.4,
+              18.4
             ],
             "896": [
-              25.4
+              32.2,
+              22.8,
+              23.4
             ],
             "1024": [
-              31.5
+              36.5,
+              27.7,
+              27.6
             ],
             "1152": [
-              38.8
+              36.0,
+              34.4,
+              34.4
             ],
             "1280": [
-              45.8
+              40.0,
+              40.1,
+              39.4
             ],
             "1408": [
-              61.5
+              54.7,
+              54.9,
+              54.8
             ],
             "1536": [
-              66.8
+              58.2,
+              58.0,
+              58.2
             ]
           },
           "aiclk": {
             "256": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -3296,10 +3245,10 @@
                 1350,
                 1350
               ],
-              "n": 38
+              "n": 41
             },
             "512": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -3309,148 +3258,180 @@
                 1350,
                 1350
               ],
-              "n": 40
+              "n": 59
             },
             "640": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 9
+              "n": 31
             },
             "768": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 10
+              "n": 33
             },
             "896": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 11
+              "n": 34
             },
             "1024": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 12
+              "n": 36
             },
             "1152": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 13
+              "n": 37
             },
             "1280": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 15
+              "n": 42
             },
             "1408": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 18
+              "n": 51
             },
             "1536": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
+                1350,
                 1350
               ],
-              "n": 19
+              "n": 51
             }
           },
           "load": {
             "256": {
-              "max": 0.35,
+              "max": 0.41,
               "rep_median": [
-                0.29,
-                0.25,
-                0.31,
                 0.32,
-                0.27
+                0.39,
+                0.32,
+                0.3,
+                0.32
               ]
             },
             "512": {
-              "max": 0.29,
+              "max": 0.49,
               "rep_median": [
-                0.26,
-                0.27,
-                0.26,
-                0.25,
-                0.21
+                0.42,
+                0.4,
+                0.4,
+                0.41,
+                0.46
               ]
             },
             "640": {
-              "max": 0.3,
+              "max": 0.34,
               "rep_median": [
-                0.28
+                0.33,
+                0.28,
+                0.26
               ]
             },
             "768": {
-              "max": 0.26,
+              "max": 0.41,
               "rep_median": [
-                0.24
+                0.37,
+                0.24,
+                0.23
               ]
             },
             "896": {
-              "max": 0.31,
+              "max": 0.45,
               "rep_median": [
-                0.28
+                0.42,
+                0.24,
+                0.21
               ]
             },
             "1024": {
-              "max": 0.29,
+              "max": 0.44,
               "rep_median": [
-                0.28
+                0.41,
+                0.26,
+                0.24
               ]
             },
             "1152": {
-              "max": 0.35,
+              "max": 0.5,
               "rep_median": [
-                0.33
+                0.46,
+                0.2,
+                0.22
               ]
             },
             "1280": {
-              "max": 0.26,
+              "max": 0.3,
               "rep_median": [
-                0.23
+                0.23,
+                0.24,
+                0.27
               ]
             },
             "1408": {
-              "max": 0.31,
+              "max": 0.35,
               "rep_median": [
-                0.28
+                0.3,
+                0.29,
+                0.27
               ]
             },
             "1536": {
-              "max": 0.24,
+              "max": 0.31,
               "rep_median": [
-                0.23
+                0.28,
+                0.24,
+                0.2
               ]
             }
           },
@@ -3459,33 +3440,32 @@
               "file": "cdk2x2_256.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 109.0546,
-              "radius_of_gyration_A": 83.374,
-              "plddt_mean": 0.292267,
+              "ca_ca_median_A": 109.0387,
+              "radius_of_gyration_A": 83.769,
+              "plddt_mean": 0.292458,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 109.055 A outside [3.6, 4.0]",
+                "median CA-CA 109.039 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 83.4 A outside [9.0, 45.2]"
+                "radius of gyration 83.8 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0234,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.4042,
-              "radius_of_gyration_A": 86.834,
-              "plddt_mean": 0.285226,
+              "ca_ca_median_A": 110.4585,
+              "radius_of_gyration_A": 86.693,
+              "plddt_mean": 0.286802,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.404 A outside [3.6, 4.0]",
+                "median CA-CA 110.458 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 86.8 A outside [11.8, 58.9]"
+                "radius of gyration 86.7 A outside [11.8, 58.9]"
               ]
             },
             "640": {
@@ -3494,12 +3474,12 @@
               "n_ca": 640,
               "clash_frac": 0.0187,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.7869,
-              "radius_of_gyration_A": 86.646,
-              "plddt_mean": 0.277939,
+              "ca_ca_median_A": 105.538,
+              "radius_of_gyration_A": 86.631,
+              "plddt_mean": 0.278443,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.787 A outside [3.6, 4.0]",
+                "median CA-CA 105.538 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 86.6 A outside [12.8, 64.1]"
               ]
@@ -3510,30 +3490,31 @@
               "n_ca": 768,
               "clash_frac": 0.0208,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.2105,
-              "radius_of_gyration_A": 82.894,
-              "plddt_mean": 0.275656,
+              "ca_ca_median_A": 105.4748,
+              "radius_of_gyration_A": 82.728,
+              "plddt_mean": 0.275552,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.211 A outside [3.6, 4.0]",
+                "median CA-CA 105.475 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 82.9 A outside [13.7, 68.7]"
+                "radius of gyration 82.7 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0335,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 108.1078,
-              "radius_of_gyration_A": 87.43,
-              "plddt_mean": 0.274008,
+              "ca_ca_median_A": 108.4965,
+              "radius_of_gyration_A": 87.401,
+              "plddt_mean": 0.274175,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 108.108 A outside [3.6, 4.0]",
+                "median CA-CA 108.497 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
+                "3.4% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 87.4 A outside [14.6, 72.8]"
               ]
             },
@@ -3541,33 +3522,33 @@
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0215,
+              "clash_frac": 0.0371,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.8688,
-              "radius_of_gyration_A": 85.281,
-              "plddt_mean": 0.284805,
+              "ca_ca_median_A": 104.5967,
+              "radius_of_gyration_A": 85.41,
+              "plddt_mean": 0.285627,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.869 A outside [3.6, 4.0]",
+                "median CA-CA 104.597 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 85.3 A outside [15.3, 76.6]"
+                "3.7% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 85.4 A outside [15.3, 76.6]"
               ]
             },
             "1152": {
               "file": "cdk2x2_1152.cif",
               "steps": 6,
               "n_ca": 1152,
-              "clash_frac": 0.0347,
+              "clash_frac": 0.026,
               "chain_break_frac": 0.9991,
-              "ca_ca_median_A": 103.1675,
-              "radius_of_gyration_A": 84.164,
-              "plddt_mean": 0.277714,
+              "ca_ca_median_A": 102.5313,
+              "radius_of_gyration_A": 84.186,
+              "plddt_mean": 0.278322,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.168 A outside [3.6, 4.0]",
+                "median CA-CA 102.531 A outside [3.6, 4.0]",
                 "99.9% of consecutive CA pairs exceed 5.0 A",
-                "3.5% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "2.6% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 84.2 A outside [16.0, 80.1]"
               ]
             },
@@ -3575,101 +3556,101 @@
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0625,
+              "clash_frac": 0.05,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.4083,
-              "radius_of_gyration_A": 86.368,
-              "plddt_mean": 0.29375,
+              "ca_ca_median_A": 105.0529,
+              "radius_of_gyration_A": 86.249,
+              "plddt_mean": 0.293326,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.408 A outside [3.6, 4.0]",
+                "median CA-CA 105.053 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "6.2% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 86.4 A outside [16.7, 83.4]"
+                "5.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 86.2 A outside [16.7, 83.4]"
               ]
             },
             "1408": {
               "file": "cdk2x2_1408.cif",
               "steps": 6,
               "n_ca": 1408,
-              "clash_frac": 0.0405,
+              "clash_frac": 0.0447,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.7586,
-              "radius_of_gyration_A": 85.216,
-              "plddt_mean": 0.293855,
+              "ca_ca_median_A": 106.2022,
+              "radius_of_gyration_A": 85.241,
+              "plddt_mean": 0.293526,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.759 A outside [3.6, 4.0]",
+                "median CA-CA 106.202 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.0% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "4.5% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0495,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.8416,
-              "radius_of_gyration_A": 84.783,
-              "plddt_mean": 0.301431,
+              "clash_frac": 0.0651,
+              "chain_break_frac": 0.9993,
+              "ca_ca_median_A": 105.5708,
+              "radius_of_gyration_A": 84.82,
+              "plddt_mean": 0.301013,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.842 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "5.0% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "median CA-CA 105.571 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "6.5% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             }
           },
-          "reps": 1,
-          "sigma_runtime_512": 0.0113,
+          "reps": 3,
+          "sigma_runtime_512": 0.1574,
           "exponents": {
             "256->512": {
-              "k": 0.404,
-              "tol": 0.5
+              "k": 1.249,
+              "tol": 0.652
             },
             "512->768": {
-              "k": 1.068,
-              "tol": 0.5
+              "k": -0.655,
+              "tol": 0.951
             }
           },
           "sigma_runtime": {
-            "256": 0.0352,
-            "512": 0.0113
+            "256": 0.2082,
+            "512": 0.1574
           },
           "exponents_measured": {
-            "256->512": 0.404,
-            "512->640": 1.007,
-            "640->768": 1.143,
-            "768->896": 1.486,
-            "896->1024": 1.612,
-            "1024->1152": 1.77,
-            "1152->1280": 1.574,
-            "1280->1408": 3.093,
-            "1408->1536": 0.95
+            "256->512": 1.249,
+            "512->640": -2.077,
+            "640->768": 1.084,
+            "768->896": 1.559,
+            "896->1024": 1.263,
+            "1024->1152": 1.839,
+            "1152->1280": 1.431,
+            "1280->1408": 3.303,
+            "1408->1536": 0.692
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-12-04",
+      "recorded": "2026-12-23",
       "host": "tt-quietbox2",
-      "commit": "cb12519fe",
+      "commit": "ae16ac6faa",
       "host_threads": 5,
       "models": {
         "openbind": {
           "grid": "11x10",
-          "recorded": "2026-12-04",
+          "recorded": "2026-12-23",
           "host": "tt-quietbox2",
-          "commit": "cb12519fe",
+          "commit": "ae16ac6faa",
           "host_threads": 5,
           "runtime_s": {
-            "256": 4.8,
-            "512": 8.1,
-            "640": 11.1,
-            "768": 14.9,
-            "896": 19.4,
-            "1024": 25.2
+            "256": 10.4,
+            "512": 6.7,
+            "640": 9.9,
+            "768": 13.1,
+            "896": 17.6,
+            "1024": 156.9
           },
           "levers": {
             "256": {
@@ -3732,13 +3713,13 @@
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1714,
+                "declined": 1762,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "memory": 1714
+                  "memory": 1762
                 },
-                "reason": "declines all 1714 calls on memory x1714: the dual-NoC in-projection needs a DRAM-interleaved activation and destination, and the pair buffer is L1-resident at this size"
+                "reason": "declines all 1762 calls on memory x1762: the dual-NoC in-projection needs a DRAM-interleaved activation and destination, and the pair buffer is L1-resident at this size"
               },
               "ADALN_S_HOIST": {
                 "resolved": "True",
@@ -3766,25 +3747,21 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:256x256x64": 16,
                   "l1_dest_is_faster:256x256x128": 4
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:256x256x64 x16, l1_dest_is_faster:256x256x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 4 calls on l1_dest_is_faster:256x256x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=2:(2,1)": 16
-                },
-                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -3793,17 +3770,17 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "act_memcfg_pair": 16,
-                  "k_tiles=4": 424
+                  "k_tiles=4": 440
                 },
-                "reason": "declines all 440 calls on k_tiles=4 x424, act_memcfg_pair x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 440 calls on k_tiles=4 x440: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p300c at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -3815,13 +3792,13 @@
               "REBLOCK_PERMUTE": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1713,
+                "declined": 1761,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "back_l1_src_narrow": 1713
+                  "back_l1_src_narrow": 1761
                 },
-                "reason": "declines all 1713 calls on back_l1_src_narrow x1713: the gate's L1 leg admits 288 <= N <= 352 only, and its own docstring records N=256 on an L1 output measuring 0.952x, a real loss"
+                "reason": "declines all 1761 calls on back_l1_src_narrow x1761: the gate's L1 leg admits 288 <= N <= 352 only, and its own docstring records N=256 on an L1 output measuring 0.952x, a real loss"
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
@@ -3833,14 +3810,14 @@
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 3426,
+                "served": 3522,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 3426,
+                "served": 3522,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
@@ -3893,13 +3870,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -3958,7 +3932,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4058,10 +4032,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4090,25 +4064,21 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:512x512x64": 16,
                   "l1_dest_is_faster:512x512x128": 4
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:512x512x64 x16, l1_dest_is_faster:512x512x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 4 calls on l1_dest_is_faster:512x512x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=2:(2,1)": 16
-                },
-                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4116,18 +4086,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p300c at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -4146,24 +4113,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4213,13 +4182,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -4278,7 +4244,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4378,10 +4344,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4410,25 +4376,21 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:640x640x64": 16,
                   "l1_dest_is_faster:640x640x128": 4
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:640x640x64 x16, l1_dest_is_faster:640x640x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 4 calls on l1_dest_is_faster:640x640x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=2:(2,1)": 16
-                },
-                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1282 at 640 and above, which is the pair track taking its row-blocked path"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1282 at 640 and above, which is the pair track taking its row-blocked path"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4436,18 +4398,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p300c at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -4466,24 +4425,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4536,13 +4497,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -4601,7 +4559,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -4701,10 +4659,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -4732,25 +4690,21 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
-                "declined": 8,
-                "frac": 0.6,
-                "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:768x768x64": 8
-                }
+                "served": 4,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 24,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 24 calls on k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4758,18 +4712,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p300c at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -4788,24 +4739,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -4858,13 +4811,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -4923,10 +4873,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 4 calls: it is a fit test, not a tuned constant. On Blackhole (11x10) the pair tensor stops fitting the 1.25 L1 headroom at 768 and PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over all 4 calls (4/4 served at 768 and 1024), so no transpose is unoptimised at any size."
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -5023,10 +4974,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from rung 768]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -5054,25 +5005,21 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
-                "declined": 8,
-                "frac": 0.6,
-                "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:896x896x64": 8
-                }
+                "served": 4,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 24,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 24 calls on k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -5080,18 +5027,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p300c at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -5110,24 +5054,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -5180,13 +5126,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -5245,10 +5188,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 4 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from tt-galaxy-wh-l]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -5345,10 +5289,10 @@
                 "reason": "declines all 0 calls: an ESMC pair-FFN lever; openbind does not run that module [carried from rung 768]"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 16,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -5376,7 +5320,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 4,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -5384,15 +5328,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
                   "k_tiles=4:(4,4)": 8
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768]"
+                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -5400,18 +5342,15 @@
                 "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "t1:key=2x4x2": 16,
-                  "t2:key=2x2": 16
-                },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x16, t2:key=2x2 x16: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and openbind's trimul tails resolve 4 and 2 K tiles, which are properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 48,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "unreached on p300c at ae16ac6faa: 0 served and 0 declined at every rung (down from 48 served at cb12519fe). Blackhole bypasses the legacy qkv/trimul wrapper path that emits those 16/32/48 calls; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -5430,24 +5369,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 24,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Blackhole bypasses the 32 gated reblock-permute calls above 256 on ae16ac6faa; low-load timing improved at 512..896 (e.g. 512aa 8.1s -> 6.7s, 896aa 19.4s -> 17.6s)."
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 32,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "unreached on p300c at 512..1024 (0 served, 0 declined; 3522 served at 256). Shares REBLOCK_PERMUTE_GATED's counter and follows the same Blackhole bypass above 256 on ae16ac6faa."
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -5500,13 +5441,10 @@
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 16,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "head_dim_or_width": 16
-                },
-                "reason": "declines all 16 calls on head_dim_or_width x16: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
+                "reason": "declines all 0 calls: triatt_ln (Blackhole OpenFold3/OpenBind-0 normal, 7f6f0444b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called at 256-1024 (the 16 QKV declines on head_dim_or_width are the same 16 as at v0.21.1). Above 1024 triangle attention is chunked, triatt_ln is not reached and these serve. Graded: OpenFold3 0.688 A vs 1.208 A floor, OpenBind-0 0.519 A vs 1.898 A, 44 paired folds each. Falsifier: calls served here mean triatt_ln declined"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
@@ -5566,10 +5504,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from rung 896] [carried from tt-galaxy-wh-l]"
+                "reason": "declines all 4 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from rung 896] [carried from tt-galaxy-wh-l]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -5611,30 +5549,30 @@
           },
           "runtime_reps_s": {
             "256": [
+              4.7,
               4.8,
-              4.8,
-              4.5,
-              5.3,
-              4.6
+              10.4,
+              17.7,
+              55.3
             ],
             "512": [
-              7.7,
-              8.4,
-              8.2,
-              8.1,
-              7.5
+              10.7,
+              6.7,
+              7.0,
+              6.5,
+              6.7
             ],
             "640": [
-              11.1
+              9.9
             ],
             "768": [
-              14.9
+              13.1
             ],
             "896": [
-              19.4
+              17.6
             ],
             "1024": [
-              25.2
+              156.9
             ]
           },
           "aiclk": {
@@ -5645,11 +5583,11 @@
               "rep_median": [
                 1350,
                 1350,
-                1331,
+                1350,
                 1350,
                 1350
               ],
-              "n": 30
+              "n": 56
             },
             "512": {
               "card": "0",
@@ -5658,18 +5596,18 @@
               "rep_median": [
                 1350,
                 1350,
-                1343,
+                1350,
                 1350,
                 1350
               ],
-              "n": 32
+              "n": 31
             },
             "640": {
               "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1337
+                1350
               ],
               "n": 7
             },
@@ -5680,70 +5618,70 @@
               "rep_median": [
                 1350
               ],
-              "n": 8
+              "n": 7
             },
             "896": {
               "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1306
+                1350
               ],
-              "n": 9
+              "n": 8
             },
             "1024": {
               "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1325
+                1350
               ],
-              "n": 10
+              "n": 42
             }
           },
           "load": {
             "256": {
-              "max": 0.42,
+              "max": 0.76,
               "rep_median": [
-                0.41,
-                0.4,
-                0.34,
-                0.33,
-                0.32
+                0.42,
+                0.38,
+                0.43,
+                0.53,
+                0.65
               ]
             },
             "512": {
-              "max": 0.45,
+              "max": 0.59,
               "rep_median": [
-                0.36,
-                0.39,
+                0.53,
                 0.4,
-                0.42,
-                0.38
+                0.32,
+                0.25,
+                0.26
               ]
             },
             "640": {
-              "max": 0.45,
+              "max": 0.31,
               "rep_median": [
-                0.44
+                0.29
               ]
             },
             "768": {
-              "max": 0.43,
+              "max": 0.33,
               "rep_median": [
-                0.39
+                0.31
               ]
             },
             "896": {
-              "max": 0.47,
+              "max": 0.34,
               "rep_median": [
-                0.45
+                0.34
               ]
             },
             "1024": {
-              "max": 0.39,
+              "max": 1.05,
               "rep_median": [
-                0.38
+                0.89
               ]
             }
           },
@@ -5752,33 +5690,32 @@
               "file": "cdk2x2_256.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 109.0546,
-              "radius_of_gyration_A": 83.374,
-              "plddt_mean": 0.292267,
+              "ca_ca_median_A": 109.0387,
+              "radius_of_gyration_A": 83.769,
+              "plddt_mean": 0.292458,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 109.055 A outside [3.6, 4.0]",
+                "median CA-CA 109.039 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 83.4 A outside [9.0, 45.2]"
+                "radius of gyration 83.8 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0234,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.4042,
-              "radius_of_gyration_A": 86.834,
-              "plddt_mean": 0.285226,
+              "ca_ca_median_A": 110.4585,
+              "radius_of_gyration_A": 86.693,
+              "plddt_mean": 0.286802,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.404 A outside [3.6, 4.0]",
+                "median CA-CA 110.458 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 86.8 A outside [11.8, 58.9]"
+                "radius of gyration 86.7 A outside [11.8, 58.9]"
               ]
             },
             "640": {
@@ -5787,12 +5724,12 @@
               "n_ca": 640,
               "clash_frac": 0.0187,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.7869,
-              "radius_of_gyration_A": 86.646,
-              "plddt_mean": 0.277939,
+              "ca_ca_median_A": 105.538,
+              "radius_of_gyration_A": 86.631,
+              "plddt_mean": 0.278443,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.787 A outside [3.6, 4.0]",
+                "median CA-CA 105.538 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 86.6 A outside [12.8, 64.1]"
               ]
@@ -5803,30 +5740,31 @@
               "n_ca": 768,
               "clash_frac": 0.0208,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.2105,
-              "radius_of_gyration_A": 82.894,
-              "plddt_mean": 0.275656,
+              "ca_ca_median_A": 105.4748,
+              "radius_of_gyration_A": 82.728,
+              "plddt_mean": 0.275552,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.211 A outside [3.6, 4.0]",
+                "median CA-CA 105.475 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 82.9 A outside [13.7, 68.7]"
+                "radius of gyration 82.7 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0335,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 108.1078,
-              "radius_of_gyration_A": 87.43,
-              "plddt_mean": 0.274008,
+              "ca_ca_median_A": 108.4965,
+              "radius_of_gyration_A": 87.401,
+              "plddt_mean": 0.274175,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 108.108 A outside [3.6, 4.0]",
+                "median CA-CA 108.497 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
+                "3.4% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 87.4 A outside [14.6, 72.8]"
               ]
             },
@@ -5834,67 +5772,52 @@
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0215,
+              "clash_frac": 0.0371,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.8688,
-              "radius_of_gyration_A": 85.281,
-              "plddt_mean": 0.284805,
+              "ca_ca_median_A": 104.5967,
+              "radius_of_gyration_A": 85.41,
+              "plddt_mean": 0.285627,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.869 A outside [3.6, 4.0]",
+                "median CA-CA 104.597 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 85.3 A outside [15.3, 76.6]"
+                "3.7% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 85.4 A outside [15.3, 76.6]"
               ]
             }
           },
-          "reps": 1,
-          "sigma_runtime_512": 0.0464,
-          "exponents": {
-            "256->512": {
-              "k": 0.755,
-              "tol": 0.5
-            },
-            "512->768": {
-              "k": 1.503,
-              "tol": 0.5
-            }
-          },
-          "sigma_runtime": {
-            "256": 0.0642,
-            "512": 0.0464
-          },
+          "exponents_skipped": "256->512 needs a \u00b12.91 band from its own rung noise (256 aa 65.9%, 512 aa 13.7%), wider than the ~1.4 cliff signal \u2014 an exponent gate would be a coin flip for this model",
           "exponents_measured": {
-            "256->512": 0.755,
-            "512->640": 1.412,
-            "640->768": 1.615,
-            "768->896": 1.712,
-            "896->1024": 1.959
+            "256->512": -0.634,
+            "512->640": 1.75,
+            "640->768": 1.536,
+            "768->896": 1.916,
+            "896->1024": 16.383
           }
         }
       }
     },
     "tt-galaxy-wh-l": {
-      "recorded": "2026-12-04",
+      "recorded": "2026-12-23",
       "host": "UF-EV-A4-GWH01",
-      "commit": "cb12519fe",
+      "commit": "ae16ac6faa",
       "host_threads": 2,
       "models": {
         "openbind": {
           "grid": "8x9",
-          "recorded": "2026-12-04",
+          "recorded": "2026-12-23",
           "host": "UF-EV-A4-GWH01",
-          "commit": "cb12519fe",
+          "commit": "ae16ac6faa",
           "host_threads": 2,
           "runtime_s": {
-            "256": 7.3,
-            "512": 16.5,
-            "640": 22.0,
-            "768": 30.7,
-            "896": 38.4,
-            "1024": 48.9,
-            "1280": 79.6,
-            "1536": 125.1
+            "256": 7.7,
+            "512": 13.6,
+            "640": 18.8,
+            "768": 27.4,
+            "896": 33.9,
+            "1024": 45.1,
+            "1280": 72.3,
+            "1536": 115.3
           },
           "levers": {
             "256": {
@@ -5987,14 +5910,13 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 16,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:256x256x64": 16,
-                  "l1_dest_is_faster:256x256x128": 4
+                  "l1_dest_is_faster:256x256x64": 16
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:256x256x64 x16, l1_dest_is_faster:256x256x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a]"
+                "reason": "declines all 16 calls on l1_dest_is_faster:256x256x64 x16: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -6064,7 +5986,7 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 440,
+                "served": 16,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6161,7 +6083,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -6175,7 +6097,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6211,7 +6133,7 @@
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "openfold3.confidence,openfold3.msa,openfold3.template,openfold3.trunk",
-                "served": 440,
+                "served": 16,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-dict"
@@ -6307,14 +6229,13 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 20,
+                "declined": 16,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:512x512x64": 16,
-                  "l1_dest_is_faster:512x512x128": 4
+                  "l1_dest_is_faster:512x512x64": 16
                 },
-                "reason": "declines all 20 calls on l1_dest_is_faster:512x512x64 x16, l1_dest_is_faster:512x512x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a]"
+                "reason": "declines all 16 calls on l1_dest_is_faster:512x512x64 x16: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -6384,7 +6305,7 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 440,
+                "served": 16,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6481,7 +6402,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -6495,7 +6416,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 12,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6531,7 +6452,7 @@
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "openfold3.confidence,openfold3.msa,openfold3.template,openfold3.trunk",
-                "served": 440,
+                "served": 16,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-dict"
@@ -6626,9 +6547,9 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 8,
                 "declined": 8,
-                "frac": 0.6,
+                "frac": 0.5,
                 "how": "wrap",
                 "rejects": {
                   "l1_dest_is_faster:640x640x64": 8
@@ -6637,14 +6558,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 24,
+                "declined": 16,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,1)": 16,
-                  "k_tiles=4:(4,4)": 8
+                  "k_tiles=2:(2,1)": 16
                 },
-                "reason": "declines all 24 calls on k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1282 at 640 and above, which is the pair track taking its row-blocked path [carried from p150a]"
+                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1282 at 640 and above, which is the pair track taking its row-blocked path [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -6803,7 +6723,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -6818,8 +6738,8 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 8,
-                "declined": 4,
-                "frac": 0.6666666666666666,
+                "declined": 0,
+                "frac": 1.0,
                 "how": "wrap"
               },
               "SDPA_Q_CHUNK_FITS": {
@@ -6948,7 +6868,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 20,
+                "served": 16,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6956,14 +6876,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 24,
+                "declined": 16,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,1)": 16,
-                  "k_tiles=4:(4,4)": 8
+                  "k_tiles=2:(2,1)": 16
                 },
-                "reason": "declines all 24 calls on k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path [carried from p150a]"
+                "reason": "declines all 16 calls on k_tiles=2:(2,1) x16: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7122,7 +7041,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -7137,8 +7056,8 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 8,
-                "declined": 4,
-                "frac": 0.6666666666666666,
+                "declined": 0,
+                "frac": 1.0,
                 "how": "wrap"
               },
               "SDPA_Q_CHUNK_FITS": {
@@ -7267,7 +7186,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7275,15 +7194,14 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 48,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
-                  "k_tiles=4:(4,4)": 8
+                  "k_tiles=2:(2,1)": 16
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
+                "reason": "declines all 48 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7442,7 +7360,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -7457,10 +7375,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640"
+                "reason": "declines all 8 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -7588,7 +7506,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7596,15 +7514,14 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 48,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
-                  "k_tiles=4:(4,4)": 8
+                  "k_tiles=2:(2,1)": 16
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
+                "reason": "declines all 48 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7763,7 +7680,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -7778,10 +7695,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from rung 896]"
+                "reason": "declines all 8 calls: it is a fit test, not a tuned constant, and the pair tensor stops fitting one rung earlier on this grid. PAIR_TRANSPOSE_VIA_ROW_MAJOR takes over the same calls exactly: TRANSPOSE_L1_RESIDENT serves every call at 256 and 512 and the row-major route serves none, then the two swap, and from 896 up the row-major route serves all of them. One of the pair serves at every rung, so no transpose is unoptimised at any size. The Blackhole cards make the same swap at 768; 8x9 Wormhole cores hold less L1, so the headroom test flips at 640 [carried from rung 896]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -7909,7 +7826,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7917,15 +7834,14 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 56,
+                "declined": 48,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=2:(2,2)": 32,
-                  "k_tiles=2:(2,1)": 16,
-                  "k_tiles=4:(4,4)": 8
+                  "k_tiles=2:(2,1)": 16
                 },
-                "reason": "declines all 56 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768] [carried from p150a]"
+                "reason": "declines all 48 calls on k_tiles=2:(2,2) x32, k_tiles=2:(2,1) x16: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -8080,7 +7996,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -8095,10 +8011,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical [carried from p150a]"
+                "reason": "declines all 8 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical [carried from p150a]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -8226,7 +8142,7 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 12,
+                "served": 8,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -8234,15 +8150,14 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 72,
+                "declined": 64,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=2:(2,2)": 48,
-                  "k_tiles=2:(2,1)": 16,
-                  "k_tiles=4:(4,4)": 8
+                  "k_tiles=2:(2,1)": 16
                 },
-                "reason": "declines all 72 calls on k_tiles=2:(2,2) x48, k_tiles=2:(2,1) x16, k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768] [carried from p150a]"
+                "reason": "declines all 64 calls on k_tiles=2:(2,2) x48, k_tiles=2:(2,1) x16: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from p300c] [carried from rung 768] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -8397,7 +8312,7 @@
               "APB_CONCAT_HEADS": {
                 "resolved": "False",
                 "served": 0,
-                "declined": 192,
+                "declined": 196,
                 "frac": 0.0,
                 "how": "stats"
               },
@@ -8412,10 +8327,10 @@
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
                 "served": 0,
-                "declined": 12,
+                "declined": 8,
                 "frac": 0.0,
                 "how": "wrap",
-                "reason": "declines all 12 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical [carried from p150a]"
+                "reason": "declines all 8 calls: a fit test, not a tuned constant. The pair tensor outgrows the 1.25 L1 headroom at this size and PAIR_TRANSPOSE_VIA_ROW_MAJOR serves all 440 of the same calls on this card, so no transpose is unoptimised; the DRAM permute it falls back to is bit-identical [carried from p150a]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -8457,67 +8372,85 @@
           },
           "runtime_reps_s": {
             "256": [
+              8.3,
               7.7,
-              7.3,
-              8.2,
-              7.2,
-              7.1
+              7.7,
+              7.5,
+              7.4
             ],
             "512": [
-              14.9,
-              16.5,
-              16.6,
-              16.2,
-              16.8
+              13.7,
+              14.5,
+              13.4,
+              13.6,
+              13.1
             ],
             "640": [
-              22.0
+              18.8
             ],
             "768": [
-              30.7
+              27.4
             ],
             "896": [
-              38.4
+              33.9
             ],
             "1024": [
-              48.9
+              45.1
             ],
             "1280": [
-              79.6
+              72.3
             ],
             "1536": [
-              125.1
+              115.3
             ]
           },
           "aiclk": {
             "256": {
-              "card": "7",
+              "card": "20",
               "min": 500,
               "max": 1000,
               "rep_median": [
-                1000,
-                1000,
-                1000,
+                500,
+                500,
+                500,
                 1000,
                 500
               ],
-              "n": 39
+              "n": 24
             },
             "512": {
-              "card": "7",
+              "card": "20",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000,
                 1000,
                 1000,
-                1000,
+                500,
                 1000
               ],
-              "n": 41
+              "n": 31
             },
             "640": {
-              "card": "7",
+              "card": "20",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 7
+            },
+            "768": {
+              "card": "20",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 9
+            },
+            "896": {
+              "card": "20",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -8525,107 +8458,89 @@
               ],
               "n": 10
             },
-            "768": {
-              "card": "7",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000
-              ],
-              "n": 11
-            },
-            "896": {
-              "card": "7",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000
-              ],
-              "n": 13
-            },
             "1024": {
-              "card": "7",
+              "card": "20",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 15
+              "n": 12
             },
             "1280": {
-              "card": "7",
+              "card": "20",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 21
+              "n": 17
             },
             "1536": {
-              "card": "7",
+              "card": "20",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 30
+              "n": 26
             }
           },
           "load": {
             "256": {
-              "max": 1.07,
+              "max": 0.28,
               "rep_median": [
+                0.27,
                 0.26,
-                0.25,
-                0.48,
-                0.76,
-                0.56
+                0.27,
+                0.27,
+                0.27
               ]
             },
             "512": {
-              "max": 0.42,
+              "max": 0.31,
               "rep_median": [
-                0.41,
-                0.35,
-                0.21,
-                0.14,
-                0.11
+                0.31,
+                0.3,
+                0.3,
+                0.28,
+                0.3
               ]
             },
             "640": {
-              "max": 0.09,
+              "max": 0.33,
               "rep_median": [
-                0.08
+                0.32
               ]
             },
             "768": {
-              "max": 0.06,
+              "max": 0.33,
               "rep_median": [
-                0.06
+                0.32
               ]
             },
             "896": {
-              "max": 0.07,
+              "max": 0.28,
               "rep_median": [
-                0.06
+                0.27
               ]
             },
             "1024": {
-              "max": 0.62,
+              "max": 0.32,
               "rep_median": [
-                0.47
+                0.29
               ]
             },
             "1280": {
-              "max": 0.32,
+              "max": 0.3,
               "rep_median": [
-                0.24
+                0.27
               ]
             },
             "1536": {
-              "max": 0.08,
+              "max": 0.26,
               "rep_median": [
-                0.06
+                0.25
               ]
             }
           },
@@ -8634,14 +8549,14 @@
               "file": "cdk2x2_256.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 108.6421,
-              "radius_of_gyration_A": 83.928,
-              "plddt_mean": 0.293079,
+              "ca_ca_median_A": 108.0595,
+              "radius_of_gyration_A": 83.885,
+              "plddt_mean": 0.293639,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 108.642 A outside [3.6, 4.0]",
+                "median CA-CA 108.060 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 83.9 A outside [9.0, 45.2]"
               ]
@@ -8650,32 +8565,33 @@
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0234,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 110.9569,
-              "radius_of_gyration_A": 86.836,
-              "plddt_mean": 0.281916,
+              "ca_ca_median_A": 111.4564,
+              "radius_of_gyration_A": 87.051,
+              "plddt_mean": 0.286238,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 110.957 A outside [3.6, 4.0]",
+                "median CA-CA 111.456 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 86.8 A outside [11.8, 58.9]"
+                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 87.1 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0219,
+              "clash_frac": 0.025,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.1692,
-              "radius_of_gyration_A": 86.406,
-              "plddt_mean": 0.279609,
+              "ca_ca_median_A": 106.6334,
+              "radius_of_gyration_A": 86.421,
+              "plddt_mean": 0.281268,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.169 A outside [3.6, 4.0]",
+                "median CA-CA 106.633 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.2% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "2.5% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 86.4 A outside [12.8, 64.1]"
               ]
             },
@@ -8683,50 +8599,48 @@
               "file": "cdk2x2_768.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0299,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.818,
-              "radius_of_gyration_A": 82.627,
-              "plddt_mean": 0.272995,
+              "ca_ca_median_A": 104.7723,
+              "radius_of_gyration_A": 82.736,
+              "plddt_mean": 0.273259,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.818 A outside [3.6, 4.0]",
+                "median CA-CA 104.772 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 82.6 A outside [13.7, 68.7]"
+                "radius of gyration 82.7 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0312,
+              "clash_frac": 0.0089,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 108.4676,
-              "radius_of_gyration_A": 87.24,
-              "plddt_mean": 0.271373,
+              "ca_ca_median_A": 108.9753,
+              "radius_of_gyration_A": 87.448,
+              "plddt_mean": 0.27175,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 108.468 A outside [3.6, 4.0]",
+                "median CA-CA 108.975 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 87.2 A outside [14.6, 72.8]"
+                "radius of gyration 87.4 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0332,
+              "clash_frac": 0.043,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.9745,
-              "radius_of_gyration_A": 85.085,
-              "plddt_mean": 0.281739,
+              "ca_ca_median_A": 104.8246,
+              "radius_of_gyration_A": 85.098,
+              "plddt_mean": 0.284111,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.975 A outside [3.6, 4.0]",
+                "median CA-CA 104.825 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "4.3% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 85.1 A outside [15.3, 76.6]"
               ]
             },
@@ -8734,60 +8648,60 @@
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0289,
-              "chain_break_frac": 0.9992,
-              "ca_ca_median_A": 104.4658,
-              "radius_of_gyration_A": 86.105,
-              "plddt_mean": 0.282393,
+              "clash_frac": 0.043,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 104.0724,
+              "radius_of_gyration_A": 85.948,
+              "plddt_mean": 0.283658,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.466 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "2.9% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 86.1 A outside [16.7, 83.4]"
+                "median CA-CA 104.072 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "4.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 85.9 A outside [16.7, 83.4]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0599,
+              "clash_frac": 0.043,
               "chain_break_frac": 0.9993,
-              "ca_ca_median_A": 105.2794,
-              "radius_of_gyration_A": 84.938,
-              "plddt_mean": 0.294468,
+              "ca_ca_median_A": 105.7327,
+              "radius_of_gyration_A": 84.915,
+              "plddt_mean": 0.294322,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.279 A outside [3.6, 4.0]",
+                "median CA-CA 105.733 A outside [3.6, 4.0]",
                 "99.9% of consecutive CA pairs exceed 5.0 A",
-                "6.0% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "4.3% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0468,
+          "sigma_runtime_512": 0.0382,
           "exponents": {
             "256->512": {
-              "k": 1.176,
+              "k": 0.821,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.531,
+              "k": 1.728,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0604,
-            "512": 0.0468
+            "256": 0.0452,
+            "512": 0.0382
           },
           "exponents_measured": {
-            "256->512": 1.176,
-            "512->640": 1.289,
-            "640->768": 1.828,
-            "768->896": 1.452,
-            "896->1024": 1.81,
-            "1024->1280": 2.184,
-            "1280->1536": 2.48
+            "256->512": 0.821,
+            "512->640": 1.451,
+            "640->768": 2.066,
+            "768->896": 1.381,
+            "896->1024": 2.138,
+            "1024->1280": 2.115,
+            "1280->1536": 2.56
           }
         }
       }
