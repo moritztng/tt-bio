@@ -467,10 +467,22 @@ WH_MODEL_LEVERS = {
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64),
 }
-BH_MODEL_LEVERS = {"openfold3": (
-    NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
-    | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-    FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X)}
+# OpenBind-0 Blackhole --fast promotes the graded 2x+25x stack without _OF3_BH_FAST_3X or _OF3_BH_FAST_KNOBS
+# (so triatt_ln.BIAS_B8 stays False and ending bias_heads stays bit-exact BF16). Normal stays on NORMAL_LEVERS.
+# Grades (qb1 p150a, 1350 MHz, w584bb61960, 44 paired folds each, 0 failed/non-finite):
+# S512 PASS (state/spd/grade-n25nk-g512-11of11.md): dockq -0.0029 [-0.0138, +0.0083], lddt_ca -0.0006,
+# tm +0.0142, plddt +0.0013, iptm +0.0143, docking 29/44 -> 29/44 (65.9%), median speed -33.2% (page -38.2%).
+# S11 PASS (state/spd/grade-n25nk-g1-11of11.md): dockq -0.0434 [-0.1125, +0.0015], lddt_ca -0.0004,
+# tm +0.0015, plddt -0.0044, iptm -0.0268, docking 25/44 -> 28/44 (63.6%), repro med 0.543 A, median speed -29.3%.
+BH_MODEL_LEVERS = {
+    "openfold3": (
+        NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
+        | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
+        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X),
+    "openbind": (
+        NORMAL_LEVERS,
+        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X),
+}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
