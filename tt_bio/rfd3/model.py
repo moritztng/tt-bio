@@ -564,6 +564,33 @@ _SASDPA_V4_EA = (
 )
 _SASDPA_V4_FID_ENV = os.environ.get("RFD3_SASDPA_V4_FID", "").strip().lower()
 _SASDPA_V4_LEADERS_ENV = os.environ.get("RFD3_SASDPA_V4_LEADERS", "").strip()
+# Fused tiled pack/unpack atoms (tt_bio/pack_atoms_tiled.py) and pair_swiglu_chain v2
+# (fused LN+gamma+0.5 folding, batched SiLU LUT2 pack, fast rsqrt, all-bf16 scratch, hoisted reconfig).
+# Verified on BH (qb2 chip 2, AICLK p50=1350 MHz, 200 steps, p47_ab; packtiled+pchv2 on p32 base):
+#   packtiled alone (normal s60,s61): bit-exact digests vs n_base (PAT_CACHE=3).
+#   fast 8-seed (s60..s67): bit-exact digests across 8/8 seeds (PWC_CACHE=None, PAT_CACHE=3).
+#   normal 8-seed grade (s60..s67): breaks 3/8->2/8, in_band med 0.995->1.000 (min 0.960->0.939),
+#     clashes med 44.5->56.5 max 81->87, drift_design 5.340..12.441 A (8/8 < floor 13.637..20.224 A),
+#     drift_all 2.113..5.541 A (all < floor 5.956..9.521 A), unk 0.
+#   pchv2 microbench (BH 11x10, 1x685x685x128): hifi2 5926.6 -> 4798.3 us (-19.04%, rel 2.995e-2->1.787e-2);
+#     lofi 4587.7 -> 3376.0 us (-26.41%).
+# On by default on Blackhole; RFD3_PACK_TILED=0/1 and RFD3_PAIR_CHAIN_V2=0/1 override. WH stays off until verified.
+_PACK_TILED = (
+    env_flag("RFD3_PACK_TILED", False)
+    if os.environ.get("RFD3_PACK_TILED") is not None else None
+)
+_PAIR_CHAIN_V2 = (
+    env_flag("RFD3_PAIR_CHAIN_V2", False)
+    if os.environ.get("RFD3_PAIR_CHAIN_V2") is not None else None
+)
+
+
+def _pack_tiled_on():
+    return (not is_wormhole()) if _PACK_TILED is None else _PACK_TILED
+
+
+def _pair_chain_v2_on():
+    return (not is_wormhole()) if _PAIR_CHAIN_V2 is None else _PAIR_CHAIN_V2
 _DIT_DPB_SF = (
     env_flag("RFD3_DPB_SF", False)
     if os.environ.get("RFD3_DPB_SF") is not None else None
@@ -1575,6 +1602,19 @@ class Transition(Module):
                 self._ws12 = ttnn.typecast(w12_bf16, ttnn.bfloat8_b)
                 self._ws3 = ttnn.typecast(self.fc3_w, ttnn.bfloat8_b)
         return self._ws12, self._ws3
+
+    def _ensure_ws_chain_v2(self):
+        if getattr(self, "_ws12_gh", None) is None:
+            import torch
+            w1 = ttnn.to_torch(self.fc1_w).float()
+            w2 = ttnn.to_torch(self.fc2_w).float()
+            g = ttnn.to_torch(self.norm_w).float().reshape(-1, 1)
+            w12_gh = torch.cat([w1 * (0.5 * g), w2 * g], dim=1).to(torch.bfloat16)
+            self._ws12_gh = ttnn.from_torch(
+                w12_gh, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                device=self.fc1_w.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return self._ws12_gh, self.fc3_w
 
     def _weight_stationary(self, x, resid=False, out=None, rows=None):
         """`_swiglu` through `pair_swiglu_ws`, every batch element in one program (rows are tile-aligned per
@@ -3888,6 +3928,10 @@ class CompactStreamingDecoder(Module):
 
     def _pack_atoms_device(self, q, pack_idx_dev, valid):
         batch, length, channels = q.shape
+        if _pack_tiled_on() and q.dtype == ttnn.bfloat16:
+            from .. import pack_atoms_tiled as _PAT
+            if _PAT.eligible(q, pack_idx_dev):
+                return _PAT.pack_atoms(q, pack_idx_dev, int(valid.shape[0]), int(valid.shape[1]))
         orig_dt = q.dtype
         # ttnn.embedding requires bf16; the gather is a pure reindex (exact), so round-trip
         # through bf16 only for the embedding op, then restore the compute dtype.
@@ -3909,6 +3953,10 @@ class CompactStreamingDecoder(Module):
 
     def _unpack_atoms_device(self, q, unpack_idx_dev, length):
         batch, tokens, atoms, channels = q.shape
+        if _pack_tiled_on() and q.dtype == ttnn.bfloat16:
+            from .. import pack_atoms_tiled as _PAT
+            if _PAT.eligible(q, unpack_idx_dev):
+                return _PAT.unpack_atoms(q, unpack_idx_dev, length)
         orig_dt = q.dtype
         q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
         q = ttnn.reshape(q, (batch * tokens * atoms, channels))
@@ -4351,16 +4399,21 @@ class DiffusionTokenEncoder(Module):
         slot) if a transition declines its rows; `full_z` then recomputes z0 when it holds `rows` only (_PZ_ROWS)."""
         if _pair_chain_on() and _PAIR_WS and (_PAIR_CHAIN_LOFI or not (_PAIR_WS_B8 or _PAIR_WS_LOFI)):
             from .. import pair_swiglu_chain as _PWC
+            from ..tenstorrent import is_wormhole as _is_wh
+            sp = 3 if _pair_ws_lut2_on() else _WS.SILU_POLY
+            use_v2 = _pair_chain_v2_on() and sp == 3 and not _is_wh()
             trs = (self.transition_2[0], self.transition_2[1],
                    self.pairformer_stack[0].z_transition, self.pairformer_stack[1].z_transition)
             def _st(tr):
+                if use_v2:
+                    w12, w3 = tr._ensure_ws_chain_v2()
+                    return (w12, w3, tr.norm_w)
                 w12, w3 = tr._ensure_ws()
                 if _PAIR_CHAIN_LOFI and hasattr(tr, "_ws12_bf16"):
                     w12, w3 = tr._ws12_bf16, tr._ws3_bf16
                 return (w12, w3, tr.norm_w)
             stages = tuple(_st(tr) for tr in trs)
             if _PWC.eligible(z0, stages, Z3, Z4, rows=rows):
-                sp = 3 if _pair_ws_lut2_on() else _WS.SILU_POLY
                 h2 = _pair_chain_h2_on()
                 fid = (ttnn.MathFidelity.LoFi if _PAIR_CHAIN_LOFI
                        else ttnn.MathFidelity.HiFi2 if h2
@@ -4368,7 +4421,7 @@ class DiffusionTokenEncoder(Module):
                 el_fid = (ttnn.MathFidelity.LoFi if _PAIR_CHAIN_LOFI
                           else ttnn.MathFidelity.HiFi2 if (h2 or _PAIR_CHAIN_ELH2)
                           else None)
-                _PWC.run(z0, stages, Z3, Z4, fidelity=fid, silu_poly=sp, rows=rows, el_fid=el_fid)
+                _PWC.run(z0, stages, Z3, Z4, fidelity=fid, silu_poly=sp, rows=rows, el_fid=el_fid, v2=use_v2)
                 ttnn.deallocate(z0)
                 s, _ = self.pairformer_stack[0](s, None, z_update=lambda _zt: Z3)
                 s, _ = self.pairformer_stack[1](s, None, z_update=lambda _zt: Z4)
