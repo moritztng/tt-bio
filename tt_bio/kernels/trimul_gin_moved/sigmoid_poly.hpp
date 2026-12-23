@@ -369,14 +369,15 @@ __attribute__((always_inline)) inline void _silu_lut2_rows_() {
 }
 
 #if defined(TRISC_PACK) && defined(WS_PACK_SILU)
-ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
+template <uint32_t NTILES = 1>
+ALWI void _silu_lut2_tiles_pack_nostall_(uint32_t idst0) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst0);
 #ifndef ARCH_BLACKHOLE
     math::set_addr_mod_base();
 #endif
     TTI_STALLWAIT(p_stall::STALL_SFPU, SIG_PACK_STALL);
 #pragma GCC unroll 0
-    for (int face = 0; face < 4; face++) {
+    for (uint32_t face = 0; face < 4 * NTILES; face++) {
         _silu_lut2_rows_<8>();
         math::inc_dst_addr<8>();
         math::inc_dst_addr<8>();
@@ -387,6 +388,10 @@ ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
 #endif
     math::clear_dst_reg_addr();
 }
+
+ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
+    _silu_lut2_tiles_pack_nostall_<1>(idst);
+}
 #endif
 }  // namespace sfpu
 }  // namespace ckernel
@@ -395,6 +400,10 @@ ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
 #ifdef WS_PACK_SILU
 ALWI void silu_lut2_init_pack() { PACK((ckernel::sfpu::_silu_lut2_init_())); }
 ALWI void silu_lut2_tile_pack_nostall(uint32_t idst) { PACK((ckernel::sfpu::_silu_lut2_pack_nostall_(idst))); }
+template <uint32_t NTILES = 4>
+ALWI void silu_lut2_tiles_pack_nostall(uint32_t idst0) {
+    PACK((ckernel::sfpu::_silu_lut2_tiles_pack_nostall_<NTILES>(idst0)));
+}
 ALWI void silu_lut2_tile_pack(uint32_t idst) {
     PACK((ckernel::sfpu::_silu_lut2_init_()));
     PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
