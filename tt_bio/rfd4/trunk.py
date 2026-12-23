@@ -407,9 +407,14 @@ _TOK_MIN_MM_BH_KEEPACC = {
 # fc_xg's (4, 4, 8) moves 93 MB a call and (11, 4, 12) 55 MB. K_block is unchanged, so every output tile sums K
 # in the same order and the result is bit-identical. Standalone at 336 b4 on one WH chip, AICLK 1000 MHz
 # (state/rfn/WH-TOKMM.md): fc_xg 382.5 -> 307.1 us, qkvg 229.0 -> 169.4 us. trans_dn and out keep their blocks.
+# Standalone at 336 b1 on one WH chip, AICLK 1000 MHz (s1_tok_bfp8_352_b1 / s1_tok_bf16_352_b1, max_abs=0.0):
+# qkvg bfp8 128.9 -> 112.6 us (-12.6%), trans_dn bfp8 116.4 -> 114.8 us, attn_768 bf16 84.5 -> 76.3 us (bfp8 76.0 -> 75.1 us).
 _TOK_MIN_MM_WH_EXACT = {
     (44, 24, 192): (11, 4, 12, 1, 4, True),   # fc_xg 1408 x 768 x 6144 (336 b4)
     (44, 24, 96): (11, 4, 12, 1, 4, True),    # qkvg 1408 x 768 x 3072 (336 b4)
+    (11, 24, 96): (11, 4, 6, 1, 3, True),     # qkvg 352 x 768 x 3072 (336 b1)
+    (11, 96, 24): (11, 4, 3, 1, 3, True),     # trans_dn 352 x 3072 x 768 (336 b1)
+    (11, 24, 24): (11, 4, 4, 1, 4, False),    # attn_768 352 x 768 x 768 (336 b1)
 }
 
 #: What `TT_BIO_TOK_MIN_MM_BH_KEEPACC` actually dispatches on: WH blocks plus the measured
