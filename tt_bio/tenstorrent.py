@@ -14840,11 +14840,13 @@ class TriangleAttention(Module):
             # one-program tail. Any other rung they decline to gets them sliced back (`_unpitch`).
             pitch_ok = not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE or self.subtile
                             or _triatt_bias_b8() or _triatt_b8())
-            # triatt_ln.BIAS_HEADS: the kernel writes the bias as the permute below would leave it; not where the
-            # ending bias is transposed back afterwards (unless TT_BIO_TRIATT_END_BH=1 opts in to HM + (0,1,3,2)
-            # permute instead of writing the 8x-padded plain bias).
-            bias_heads = (os.environ.get("TT_BIO_TRIATT_END_BH") == "1"
-                          or not (self.ending and not self.transpose_bias))
+            # triatt_ln.BIAS_HEADS: the kernel writes the bias as the permute below would leave it; for the
+            # ending variant, write HM + (0,1,3,2) permute instead of the 8x-padded plain bias when BIAS_B8 is
+            # off (bit-exact BF16 data movement; with BIAS_B8=True, HM unlocks hb8 quantization on ending bias,
+            # so keep that path gated behind TT_BIO_TRIATT_END_BH=1 until graded).
+            _end_bh_env = os.environ.get("TT_BIO_TRIATT_END_BH")
+            bias_heads = ((_end_bh_env == "1" if _end_bh_env is not None else not _triatt_ln.BIAS_B8)
+                          if (self.ending and not self.transpose_bias) else True)
             # triatt_ln TR: the ending variant norms x^T straight out of x, no transpose pass (x is square,
             # so x^T has x's shape and the L1-qkv test above reads the same).
             # Not after a starting `triatt_sdpa_tail`, which wrote its sum only to z^T ("zt_only"): x is stale then.
