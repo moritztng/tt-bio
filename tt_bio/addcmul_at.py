@@ -176,14 +176,13 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
     common_r = [x.buffer_address(), x_off // TILE + (x_row or 0) * rx * fx[2], y.buffer_address(),
                 y_off // TILE, z.buffer_address(), z_off // TILE + (z_row or 0) * rz * fz[2]]
     common_w = [out.buffer_address()]
-    if ADDR_WRITE_MODE == "in_place":
-        pd = entry["pd"]
-        pd.kernels[0].common_runtime_args = common_r
-        pd.kernels[1].common_runtime_args = common_w
-    else:
+    from . import mm_generic as _MMG
+    addrs = tuple(common_r) + tuple(common_w)
+    mpd = _MMG.bound_mpd(entry, device, addrs)
+    if mpd is None:
         reader, writer, compute = entry["kernels"]
         reader.common_runtime_args = common_r
         writer.common_runtime_args = common_w
-        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[],
-                                                  cbs=entry["cbs"])
-    return ttnn.generic_op([x, y, z, out], pd)
+        pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+        mpd = _MMG.remember_bound_mpd(entry, device, addrs, pd)
+    return ttnn.generic_op([x, y, z, out], mpd)

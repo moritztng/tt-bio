@@ -115,11 +115,22 @@ def dit_pair_bias(z, wt, mask, scale, fidelity=ttnn.MathFidelity.HiFi4, raw=Fals
     if key not in _CACHE:
         _CACHE[key] = _build(z, wt, mask, outs[0], device, B * nt * nt, kt, ht, nt, rows, cols, mb, float(scale),
                              fidelity, raw, k1, n_out)
-    kernels, cbs = _CACHE[key]
-    kernels[0].common_runtime_args = [z.buffer_address(), wt.buffer_address(), mask.buffer_address()]
-    kernels[1].common_runtime_args = [o.buffer_address() for o in outs]
-    pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    ttnn.generic_op([z, wt, mask, *outs], pd)
+    ent = _CACHE[key]
+    if isinstance(ent, tuple):
+        kernels, cbs = ent
+        ent = _CACHE[key] = {"kernels": kernels, "cbs": cbs}
+    ra = [z.buffer_address(), wt.buffer_address(), mask.buffer_address()]
+    wa = [o.buffer_address() for o in outs]
+    from . import mm_generic as _MMG
+    addrs = tuple(ra) + tuple(wa)
+    mpd = _MMG.bound_mpd(ent, device, addrs)
+    if mpd is None:
+        kernels = ent["kernels"]
+        kernels[0].common_runtime_args = ra
+        kernels[1].common_runtime_args = wa
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=ent["cbs"])
+        mpd = _MMG.remember_bound_mpd(ent, device, addrs, pd)
+    ttnn.generic_op([z, wt, mask, *outs], mpd)
     return outs if n_out > 1 else outs[0]
 
 
@@ -215,8 +226,20 @@ def rms_pair_bias(z, wt, eps, heads, n_out=1, fidelity=ttnn.MathFidelity.HiFi4):
             defines=[("PB_Z8", "1")] if z8 else [],
             config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True))
         _CACHE[key] = [reader, writer, compute], cbs
-    kernels, cbs = _CACHE[key]
-    kernels[0].common_runtime_args = [z.buffer_address(), wt.buffer_address()]
-    kernels[1].common_runtime_args = [o.buffer_address() for o in outs]
-    ttnn.generic_op([z, wt, *outs], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    ent = _CACHE[key]
+    if isinstance(ent, tuple):
+        kernels, cbs = ent
+        ent = _CACHE[key] = {"kernels": kernels, "cbs": cbs}
+    ra = [z.buffer_address(), wt.buffer_address()]
+    wa = [o.buffer_address() for o in outs]
+    from . import mm_generic as _MMG
+    addrs = tuple(ra) + tuple(wa)
+    mpd = _MMG.bound_mpd(ent, device, addrs)
+    if mpd is None:
+        kernels = ent["kernels"]
+        kernels[0].common_runtime_args = ra
+        kernels[1].common_runtime_args = wa
+        pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=ent["cbs"])
+        mpd = _MMG.remember_bound_mpd(ent, device, addrs, pd)
+    ttnn.generic_op([z, wt, *outs], mpd)
     return outs
