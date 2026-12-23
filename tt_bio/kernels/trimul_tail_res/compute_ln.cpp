@@ -133,12 +133,12 @@ static_assert(PSIG && !GATE && !FOLD && !MOVED && !EXTRA && !T2STATS && T2_LN_NO
 #if !(defined(T2_RT_ALIAS) && T2_RT_ALIAS)
 static_assert(false, "T2_XC_P_ALIAS requires T2_RT_ALIAS");
 #endif
+#endif
 #ifndef T2_RT_WRAP_PAD
 #define T2_RT_WRAP_PAD 0
 #endif
 #ifndef T2_XC_WRAP_PAD
 #define T2_XC_WRAP_PAD 0
-#endif
 #endif
 #ifdef T2_LN_BATCH
 constexpr bool LN_BATCH = true;
@@ -363,7 +363,7 @@ ALWI void retile_unit(uint32_t row0 = 0, uint32_t nrows = 32) {
         }
         cb_pop_front(cb_tz, 32);
 #endif
-#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS && (T2_RT_WRAP_PAD > 0)
+#if ((defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS) || (defined(T2_RT_ALIAS) && T2_RT_ALIAS)) && (T2_RT_WRAP_PAD > 0)
         cb_reserve_back(cb_rm, T2_RT_WRAP_PAD);
         cb_push_back(cb_rm, T2_RT_WRAP_PAD);
         cb_wait_front(cb_rm, T2_RT_WRAP_PAD);
@@ -445,7 +445,7 @@ ALWI void layer_norm_row() {
         cb_pop_front(cb_x, Kt);
     } else {
         ln_prologue::layer_norm_row<LnCbs>(cb_ln, [](uint32_t) { pack_tile(0, cb_ln); });
-#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS && (T2_XC_WRAP_PAD > 0)
+#if ((defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS) || (defined(T2_RT_ALIAS) && T2_RT_ALIAS)) && (T2_XC_WRAP_PAD > 0)
         cb_reserve_back(cb_xc, T2_XC_WRAP_PAD);
         cb_push_back(cb_xc, T2_XC_WRAP_PAD);
         cb_wait_front(cb_xc, T2_XC_WRAP_PAD);
@@ -796,12 +796,6 @@ ALWI void layer_norm_block_batched() {
     cb_push_back(cb_ln, MK);
     cb_pop_front(cb_xc, MK);
     cb_pop_front(cb_rstd, Mb);
-#if defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS && (T2_XC_WRAP_PAD > 0)
-    cb_reserve_back(cb_xc, T2_XC_WRAP_PAD);
-    cb_push_back(cb_xc, T2_XC_WRAP_PAD);
-    cb_wait_front(cb_xc, T2_XC_WRAP_PAD);
-    cb_pop_front(cb_xc, T2_XC_WRAP_PAD);
-#endif
 #elif defined(T2_LN_FUSED) && (T2_LN_FUSED & 2)
     pack_reconfig_data_format(cb_ln);
     for (uint32_t mi = 0; mi < Mb; ++mi) {
@@ -868,6 +862,12 @@ ALWI void layer_norm_block_batched() {
     cb_push_back(cb_tmp, MK);
     cb_pop_front(cb_xc, MK);
     cb_pop_front(cb_rstd, Mb);
+#if ((defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS) || (defined(T2_RT_ALIAS) && T2_RT_ALIAS)) && (T2_XC_WRAP_PAD > 0)
+    cb_reserve_back(cb_xc, T2_XC_WRAP_PAD);
+    cb_push_back(cb_xc, T2_XC_WRAP_PAD);
+    cb_wait_front(cb_xc, T2_XC_WRAP_PAD);
+    cb_pop_front(cb_xc, T2_XC_WRAP_PAD);
+#endif
 
     cb_wait_front(cb_tmp, MK);
     reconfig_data_format(cb_tmp, cb_gamma);
@@ -907,6 +907,12 @@ ALWI void layer_norm_block_batched() {
     }
     cb_push_back(cb_ln, MK);
     cb_pop_front(cb_xc, MK);
+#endif
+#if ((defined(T2_XC_P_ALIAS) && T2_XC_P_ALIAS) || (defined(T2_RT_ALIAS) && T2_RT_ALIAS)) && (T2_XC_WRAP_PAD > 0)
+    cb_reserve_back(cb_xc, T2_XC_WRAP_PAD);
+    cb_push_back(cb_xc, T2_XC_WRAP_PAD);
+    cb_wait_front(cb_xc, T2_XC_WRAP_PAD);
+    cb_pop_front(cb_xc, T2_XC_WRAP_PAD);
 #endif
 }
 #endif
