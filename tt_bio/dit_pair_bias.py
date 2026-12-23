@@ -52,7 +52,7 @@ def eligible(z, wt, mask) -> bool:
 
 
 def _build(z, wt, mask, out, device, units, kt, ht, nt, rows, cols, mb, scale, fidelity, raw=False, k1=True,
-           n_out=1):
+           n_out=1, scale_folded=False):
     g = device.compute_with_storage_grid_size()
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, units, 0)
 
@@ -80,6 +80,8 @@ def _build(z, wt, mask, out, device, units, kt, ht, nt, rows, cols, mb, scale, f
     defines = [("DPB_K1", "1")] if device.arch() == ttnn.Arch.WORMHOLE_B0 and kt <= 4 and k1 else []
     if raw:
         defines.append(("DPB_RAW", "1"))
+    if scale_folded:
+        defines.append(("DPB_SCALE_FOLDED", "1"))
     src = lambda n: str(KERNEL_DIR / n)  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(kernel_source=src("reader.cpp"), source_type=path, core_ranges=grid,
@@ -95,12 +97,14 @@ def _build(z, wt, mask, out, device, units, kt, ht, nt, rows, cols, mb, scale, f
     return [reader, writer, compute], cbs
 
 
-def dit_pair_bias(z, wt, mask, scale, fidelity=ttnn.MathFidelity.HiFi4, raw=False, k1=True, n_out=1):
+def dit_pair_bias(z, wt, mask, scale, fidelity=ttnn.MathFidelity.HiFi4, raw=False, k1=True, n_out=1,
+                  scale_folded=False):
     """[B, H, n, n] bf16 = (z @ W) * scale + mask, head-first, for z [B, I, n, C], wt = W^T as [1, 1, H, C] and
     mask [1 or B, 1, n, n] already padded (rows i >= I take the mask alone). With `n_out` > 1 the heads come back
     as a list of n_out tensors [B, H / n_out, n, n], one per consumer, written in place of slicing the stack.
     `raw` (bench only) skips the scale and the mask: the head-first projection with zero padding. `k1=False`
-    (bench only) keeps the K sum in the FPU on Wormhole too."""
+    (bench only) keeps the K sum in the FPU on Wormhole too. `scale_folded=True` assumes `scale` was folded into
+    `wt` and uses the FPU `add_tiles` SW=4 mask add."""
     device = z.device()
     zs = [int(d) for d in z.padded_shape]
     B, rows, n, c = zs
@@ -111,10 +115,10 @@ def dit_pair_bias(z, wt, mask, scale, fidelity=ttnn.MathFidelity.HiFi4, raw=Fals
     assert h % n_out == 0, (h, n_out)
     outs = [ttnn.allocate_tensor_on_device(ttnn.Shape([B, h // n_out, n, n]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
                                            device, ttnn.DRAM_MEMORY_CONFIG) for _ in range(n_out)]
-    key = (device.id(), tuple(zs), cols, h, mb, float(scale), fidelity, raw, k1, n_out)
+    key = (device.id(), tuple(zs), cols, h, mb, float(scale), fidelity, raw, k1, n_out, bool(scale_folded))
     if key not in _CACHE:
         _CACHE[key] = _build(z, wt, mask, outs[0], device, B * nt * nt, kt, ht, nt, rows, cols, mb, float(scale),
-                             fidelity, raw, k1, n_out)
+                             fidelity, raw, k1, n_out, scale_folded=scale_folded)
     ent = _CACHE[key]
     if isinstance(ent, tuple):
         kernels, cbs = ent

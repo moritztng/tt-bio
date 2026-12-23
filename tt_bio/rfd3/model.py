@@ -546,6 +546,53 @@ DIT_MCAST_T_CALLS = [0, 0]
 _DIT_MCAST_O = env_flag("RFD3_DIT_MCAST_O", False)
 DIT_MCAST_O_CALLS = [0, 0]
 _ATOM_SDPA_MP = env_flag("RFD3_ATOM_SDPA_MP", False)
+# Fused interleaved 128B [K_j|V_j] sparse atom SDPA v4 + DPB scale-folded FPU mask add.
+# Verified on BH (qb2 chip 0, AICLK p50=1350 MHz, ge1200=292-298/296-300, 200 steps, p46d_grade_solo):
+#   normal 8-seed (s60..s67): 14.143 -> 13.577 s (-0.567 s, -4.01%, zero seed overlap);
+#     in_band min 0.960->0.970 med 0.995->1.000, breaks 3->3, clashes med 44.5->50.0 max 81->71,
+#     drift_design 3.443..12.223 A (8/8 < floor 13.637..20.224 A), drift_all 1.440..5.298 A, unk 0.
+#   fast 8-seed grade: breaks 4->4, drift_design 4.259..12.394 A (8/8 < floor 13.229..19.137 A), unk 0.
+#     uncontended fast seeds: 13.940 -> 13.280..13.429 s (~-0.60 s, -4.3%).
+# On by default on Blackhole (lofi, exp_approx=True, n_leaders=4); env overrides supported. WH stays off until verified.
+_SPARSE_ATOM_SDPA_V4 = (
+    env_flag("RFD3_SPARSE_ATOM_SDPA_V4", False)
+    if os.environ.get("RFD3_SPARSE_ATOM_SDPA_V4") is not None else None
+)
+_SASDPA_V4_EA = (
+    env_flag("RFD3_SASDPA_V4_EA", False)
+    if os.environ.get("RFD3_SASDPA_V4_EA") is not None else None
+)
+_SASDPA_V4_FID_ENV = os.environ.get("RFD3_SASDPA_V4_FID", "").strip().lower()
+_SASDPA_V4_LEADERS_ENV = os.environ.get("RFD3_SASDPA_V4_LEADERS", "").strip()
+_DIT_DPB_SF = (
+    env_flag("RFD3_DPB_SF", False)
+    if os.environ.get("RFD3_DPB_SF") is not None else None
+)
+SPARSE_ATOM_SDPA_V4_CALLS = [0]
+
+
+def _sparse_atom_sdpa_v4_on():
+    return (not is_wormhole()) if _SPARSE_ATOM_SDPA_V4 is None else _SPARSE_ATOM_SDPA_V4
+
+
+def _sasdpa_v4_ea_on():
+    return (not is_wormhole()) if _SASDPA_V4_EA is None else _SASDPA_V4_EA
+
+
+def _sasdpa_v4_fid():
+    if _SASDPA_V4_FID_ENV:
+        return _SASDPA_V4_FID_ENV
+    return "" if is_wormhole() else "lofi"
+
+
+def _sasdpa_v4_leaders():
+    if _SASDPA_V4_LEADERS_ENV:
+        return int(_SASDPA_V4_LEADERS_ENV)
+    return 0 if is_wormhole() else 4
+
+
+def _dit_dpb_sf_on():
+    return (not is_wormhole()) if _DIT_DPB_SF is None else _DIT_DPB_SF
 
 
 def _dit_sdpa_gen_on():
@@ -3385,6 +3432,28 @@ class RFD3AtomBlock(Module):
             pb = pad_axis(pb, nb * q_block, 2, -1e4)
             bs_out = _BS.attention(qq, kk, vv, pb, pos_rm, gather_dev, nb, q_block, u_width,
                                    self.head_dim**-0.5, dt, ckc)
+        if (bs_out is None and _sparse_atom_sdpa_v4_on() and batch == 1
+                and sparse_qk is not None and sparse_qk[2] is None and dt == ttnn.bfloat16
+                and not (self._pb_primed is not None and self._pb_primed[0] is p
+                         and len(self._pb_primed) == 3 and self._pb_primed[2])):
+            from .. import sparse_atom_sdpa_v4 as _SASDPA4
+            idx_rm = sparse_qk[1]
+            pb_t = self._sparse_pair_bias(p, bias_cache)
+            qq_p = pad_axis(qq, n_key, 2, 0.0)
+            if _SASDPA4.eligible(qq_p, kk, vv, pb_t, idx_rm, length):
+                _fid_map = {
+                    "hifi4": ttnn.MathFidelity.HiFi4,
+                    "hifi2": ttnn.MathFidelity.HiFi2,
+                    "lofi": ttnn.MathFidelity.LoFi,
+                }
+                _fid = _fid_map.get(_sasdpa_v4_fid(), ckc.math_fidelity)
+                bs_out = _SASDPA4.sdpa(qq_p, kk, vv, pb_t, idx_rm, length,
+                                       self.head_dim**-0.5, fidelity=_fid,
+                                       exp_approx=_sasdpa_v4_ea_on(),
+                                       n_leaders=_sasdpa_v4_leaders())
+                SPARSE_ATOM_SDPA_V4_CALLS[0] += 1
+            if qq_p is not qq:
+                ttnn.deallocate(qq_p)
         if (bs_out is None and _ATOM_SDPA and sparse_qk is not None and sparse_qk[2] is None
                 and rfd3_bias.fused_enabled() and dt == ttnn.bfloat16
                 and 2 * self.n_head * n_key * n_key <= _ATOM_SDPA_MAX_MASK_BYTES):
@@ -3687,7 +3756,7 @@ def _prime_atom_pair_bias(owner, blocks, p, cache=None):
         hit = cache.get((id(blocks[0]), "sdpa")) or cache.get((id(blocks[0]), "pb"))
         if hit is not None and hit[1] is p:
             return ()
-    scale_pb = _atom_pb_scale_on() and _ATOM_SDPA and rfd3_bias.fused_enabled()
+    scale_pb = _atom_pb_scale_on() and _ATOM_SDPA and rfd3_bias.fused_enabled() and not _sparse_atom_sdpa_v4_on()
     attr = "_atom_b_w_scaled" if scale_pb else "_atom_b_w"
     w = getattr(owner, attr, None)
     if w is None:
@@ -4477,15 +4546,23 @@ class LocalTokenTransformer(Module):
             self._b_w_packed = ttnn.from_torch(cols, layout=ttnn.TILE_LAYOUT, device=self.device,
                                                dtype=self.dtype)
         if _DIT_DPB:
-            if getattr(self, "_b_wt_packed", None) is None:
+            scale = self.blocks[0].head_dim ** 0.5
+            dpb_sf = _dit_dpb_sf_on()
+            attr = "_b_wt_packed_sf" if dpb_sf else "_b_wt_packed"
+            wt_packed = getattr(self, attr, None)
+            if wt_packed is None:
                 wt = torch.cat([self.weights[f"blocks.{i}.attention_pair_bias.to_b.weight"].float()
                                 for i in range(len(self.blocks))], dim=0)
-                self._b_wt_packed = ttnn.from_torch(wt.reshape(1, 1, *wt.shape), layout=ttnn.TILE_LAYOUT,
-                                                    device=self.device, dtype=self.dtype)
+                if dpb_sf:
+                    wt = wt * scale
+                wt_packed = ttnn.from_torch(wt.reshape(1, 1, *wt.shape), layout=ttnn.TILE_LAYOUT,
+                                            device=self.device, dtype=self.dtype)
+                setattr(self, attr, wt_packed)
             mask = pad_axis(pad_axis(additive_mask, n_key, 3, -1e4), n_key, 2, -1e4)
-            if _DPB.eligible(z, self._b_wt_packed, mask):
-                out = _DPB.dit_pair_bias(z, self._b_wt_packed, mask, self.blocks[0].head_dim ** 0.5,
-                                         self.compute_kernel_config.math_fidelity, n_out=len(self.blocks))
+            if _DPB.eligible(z, wt_packed, mask):
+                out = _DPB.dit_pair_bias(z, wt_packed, mask, scale,
+                                         self.compute_kernel_config.math_fidelity, n_out=len(self.blocks),
+                                         scale_folded=dpb_sf)
             else:
                 out = None
             if mask is not additive_mask:
