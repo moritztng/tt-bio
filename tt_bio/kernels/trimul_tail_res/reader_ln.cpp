@@ -161,6 +161,17 @@ void kernel_main() {
 #elif defined(T2_LN_FOLD_BIAS)
     cb_push_back(beta_cb, Nt);
 #endif
+#if defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS
+#ifdef T2_ZW
+#error "T2_OUT_Z_ALIAS conflicts with T2_ZW"
+#endif
+#ifdef T2_RES32
+#error "T2_OUT_Z_ALIAS conflicts with T2_RES32"
+#endif
+    static_assert(!T2STATS, "T2_OUT_Z_ALIAS conflicts with T2STATS");
+    volatile tt_l1_ptr uint32_t* z_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    uint32_t z_blk_idx = 0;
+#endif
 
 #ifdef T2_RETILE
     // T2_RETILE (= St, compute_ln.cpp): x is the einsum's channel-major [B, Kt * 32, N, N] and m0 the first unit
@@ -225,7 +236,12 @@ void kernel_main() {
 #endif
         }
 #ifndef T2_ZW
-#if defined(T2_GPACE) && T2_GPACE > 0
+#if defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS
+        noc_async_read_barrier();
+        cb_push_back(g_cb, Mb * gt);
+        if (z_blk_idx > 0) noc_semaphore_wait_min(z_sem, z_blk_idx);
+        ++z_blk_idx;
+#elif defined(T2_GPACE) && T2_GPACE > 0
         if constexpr (!NOREAD) noc_async_read_barrier();
 #endif
         cb_reserve_back(z_cb, Mb * Nt);
@@ -239,7 +255,9 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#if !(defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS)
         cb_push_back(g_cb, Mb * gt);
+#endif
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
 #endif
@@ -281,7 +299,12 @@ void kernel_main() {
 #endif
         }
 #ifndef T2_ZW
-#if defined(T2_GPACE) && T2_GPACE > 0
+#if defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS
+        noc_async_read_barrier();
+        cb_push_back(g_cb, Mb * gt);
+        if (z_blk_idx > 0) noc_semaphore_wait_min(z_sem, z_blk_idx);
+        ++z_blk_idx;
+#elif defined(T2_GPACE) && T2_GPACE > 0
         if constexpr (!NOREAD) noc_async_read_barrier();
 #endif
         cb_reserve_back(z_cb, Mb * Nt);
@@ -295,7 +318,9 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#if !(defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS)
         cb_push_back(g_cb, Mb * gt);
+#endif
 #ifndef T2_ZW
         cb_push_back(z_cb, Mb * Nt);
 #endif

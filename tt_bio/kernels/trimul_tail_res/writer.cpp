@@ -45,6 +45,12 @@ void kernel_main() {
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     const uint32_t tb = get_tile_size(out_cb);
+#if defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS
+    static_assert(SPLIT == 1, "T2_OUT_Z_ALIAS requires SPLIT == 1");
+    static_assert(!T2STATS, "T2_OUT_Z_ALIAS conflicts with T2STATS");
+    volatile tt_l1_ptr uint32_t* z_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    uint32_t z_blk_idx = 0;
+#endif
     // Block b's first row tile and the step between its Mb rows. T2_RETILE (= St, compute_ln.cpp): arg 0 is the
     // first unit (b, it, jt) and a unit is 32 / Mb blocks of the pair rows it * 32 + i of column tile jt, St apart.
 #ifdef T2_RETILE
@@ -149,6 +155,9 @@ void kernel_main() {
 #endif
         noc_async_writes_flushed();
         cb_pop_front(out_cb, Mb * Nt);
+#if defined(T2_OUT_Z_ALIAS) && T2_OUT_Z_ALIAS
+        noc_semaphore_set(z_sem, ++z_blk_idx);
+#endif
 #if T2STATS
         for (uint32_t i = 0; i < Mb; ++i) {
             cb_wait_front(cb_st, 2);
