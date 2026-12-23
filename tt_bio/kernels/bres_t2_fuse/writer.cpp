@@ -114,9 +114,13 @@ void kernel_main() {
                 const uint32_t y1 = get_common_arg_val<uint32_t>(3 + NCORES + 3);
                 const uint64_t m = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0)
                                                   : get_noc_multicast_addr(x1, y1, x0, y0, 0);
-                *p1_sems[0] = NCORES;
-                noc_semaphore_set_multicast(p1_sem_addrs[0], m | p1_sem_addrs[0], NCORES - 1);
+                // Stage NCORES in core 0's private gather semaphore (NoC-visible L1) so BRISC
+                // cannot clear p1_sems[0] mid-DMA before multicast reads it.
+                *g_sems[0] = NCORES;
+                noc_semaphore_set_multicast(g_sem_addrs[0], m | p1_sem_addrs[0], NCORES - 1);
                 noc_async_write_barrier();
+                *g_sems[0] = 0;
+                *p1_sems[0] = NCORES;
             } else {
                 for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
                     uint32_t dx = 0, dy = 0;
@@ -165,9 +169,11 @@ void kernel_main() {
                     const uint32_t y1 = get_common_arg_val<uint32_t>(3 + NCORES + 3);
                     const uint64_t m = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0)
                                                       : get_noc_multicast_addr(x1, y1, x0, y0, 0);
-                    *p1_sems[1] = NCORES;
-                    noc_semaphore_set_multicast(p1_sem_addrs[1], m | p1_sem_addrs[1], NCORES - 1);
+                    *g_sems[1] = NCORES;
+                    noc_semaphore_set_multicast(g_sem_addrs[1], m | p1_sem_addrs[1], NCORES - 1);
                     noc_async_write_barrier();
+                    *g_sems[1] = 0;
+                    *p1_sems[1] = NCORES;
                 } else {
                     for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
                         uint32_t dx = 0, dy = 0;
