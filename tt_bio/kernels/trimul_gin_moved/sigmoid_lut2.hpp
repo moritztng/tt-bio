@@ -12,7 +12,7 @@
 
 #include "sigmoid_poly.hpp"
 
-#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG) || defined(GATE_LUT2)))
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG) || (defined(GATE_LUT2) && defined(GATE_PACK_THREAD))))
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #include "sfpi.h"
 
@@ -202,7 +202,7 @@ __attribute__((always_inline)) inline void _gate_lut2z_tanh_rows_() {
     TTI_SFPSTORE(p_sfpu::LREG7, 0, SIG_LUT2_AMOD, 14);
 }
 
-#if defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG) || defined(GATE_LUT2))
+#if defined(TRISC_PACK) && (defined(T1_PSIG) || defined(T2_PSIG) || (defined(GATE_LUT2) && defined(GATE_PACK_THREAD)))
 template <uint32_t NTILES = 1>
 ALWI void _sig_lut2_tiles_pack_nostall_(uint32_t idst0) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst0);
@@ -275,7 +275,7 @@ ALWI void gate_lut2z_tile(uint32_t idst) {
         idst, (int)VectorMode::RC)));
 }
 
-#if defined(T1_PSIG) || defined(T2_PSIG) || defined(GATE_LUT2)
+#if defined(T1_PSIG) || defined(T2_PSIG) || (defined(GATE_LUT2) && defined(GATE_PACK_THREAD))
 ALWI void sigmoid_lut2_init_pack() {
     PACK((ckernel::sfpu::_sig_lut2_init_()));
 }
