@@ -469,7 +469,7 @@ _OF3_WH_FAST_W2 = frozenset({
 })
 # OpenFold3 Wormhole --fast promotes the graded b2o + pair_bfp8z + bit-exact EDM/DC_WS/DiT stack
 # (wh_of3_b2o_g1 S11 + wh_of3_b2o_g512 S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed/non-finite,
-# .103 UF-EV-A2-GWH01 1000 MHz, w43b0385210; OpenBind-0 stays on W2 until its own S11+S512 grade completes):
+# .103 UF-EV-A2-GWH01 1000 MHz, w43b0385210):
 # S512 PASS (grade-wh_of3_b2o-g512.md): DockQ -0.0110 [-0.0375, +0.0219], lDDT-CA -0.0011, TM -0.0027,
 #       pLDDT -0.0074 [-0.0124, -0.0017], ipTM -0.0097, docking 23 -> 24/44 (54.5%); speed 11/11 faster (-0.59% med, 5 samples).
 # S11 PASS (grade-wh_of3_b2o-g1.md): DockQ -0.0389 [-0.1362, +0.0210], lDDT-CA -0.0048, TM -0.0118,
@@ -494,13 +494,24 @@ _OF3_WH_FAST_B2O_KNOBS = (
     ("openfold3_sample_diffusion", "EDM_FUSED", True),
     ("openfold3_sample_diffusion", "EDM_BULK", True),
 )
+# OpenBind-0 Wormhole --fast promotes the same graded b2o + pair_bfp8z + bit-exact EDM/DC_WS/DiT stack
+# (wh_ob_b2o_g1 S11 + wh_ob_b2o_g512 S512 wormhole_b0 PASS, 44/44 paired folds each, 0 failed/non-finite,
+# .103 UF-EV-A2-GWH01 1000 MHz, w43b0385210):
+# S512 PASS (grade-wh_ob_b2o-g512.md): DockQ -0.0196 [-0.0734, +0.0197], lDDT-CA +0.0001, TM -0.0232 [-0.0510, -0.0004],
+#       pLDDT +0.0030 [-0.0028, +0.0092], ipTM +0.0196, docking 30 -> 29/44 (65.9%), repro (5/11) med 0.563 A;
+#       speed 10/11 faster (-0.66% med, 5 samples). Watch: 9W8A_512 DockQ -0.250 (pLDDT +0.026).
+# S11 PASS (grade-wh_ob_b2o-g1.md): DockQ -0.0056 [-0.0679, +0.0511], lDDT-CA -0.0014, TM -0.0116,
+#       lRMSD -3.5624 [-7.2623, -0.1975], pLDDT -0.0067 [-0.0151, -0.0008], ipTM -0.0218,
+#       docking 25 -> 27/44 (61.4%); speed 11/11 faster (-1.59% med, 5 samples).
+#       Watch: 9LV4 pLDDT -0.043, 9HL2 DockQ -0.260, repro subset (3/11: 9HL2, 9LLG, 9LV4) med 1.826 A max 3.517 A.
+# cdk2x2_512 (.103, 1000 MHz, n=4): wh_of3_b2o_w6_ab ob_b2o_full 9.631 -> 9.340 s (-0.291 s, -3.02%, below 9.57 s GREEN).
 WH_MODEL_LEVERS = {
     "openfold3": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openfold3"],
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS),
     "openbind": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
-        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2),
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS),
 }
 # OpenBind-0 Blackhole --fast promotes the graded 2x+25x stack without _OF3_BH_FAST_3X or _OF3_BH_FAST_KNOBS
 # (so triatt_ln.BIAS_B8 stays False and ending bias_heads stays bit-exact BF16). Normal stays on NORMAL_LEVERS.
@@ -1092,7 +1103,7 @@ class OpenFold3(Module):
             nb_upd = _OF3_T1_NB_8
         elif getattr(self, "_wh_fast_knobs", False):
             knobs = _OF3_WH_FAST_KNOBS
-            if self._model == "openfold3" and _OF3_WH_FAST_B2O_LEVERS <= self._levers:
+            if _OF3_WH_FAST_B2O_LEVERS <= self._levers:
                 knobs = knobs + _OF3_WH_FAST_B2O_KNOBS
             # Promoted default-on for WH --fast: S512 44/44 + S11 220/220 bit-identical
             # (0.000 A max dev); ab49a75053 WH 512 -4.4% (9.957 vs 10.417 s), 768 -8.3% (22.218 s).
