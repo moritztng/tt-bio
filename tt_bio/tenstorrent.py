@@ -16322,10 +16322,10 @@ class AttentionPairBias(Module):
                         s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True)
-                _qg_sig = lever("dit_qkvg_sig") if not is_wormhole() else False
+                _qg_sig = lever("dit_qkvg_sig")
                 _res_qg = (dit_mcast.qkvg_8x8 if is_wormhole() else dit_mcast.qkvg_104)(
                     s, self._qkv_w(), self.qkv_bias, cat_w[0], _qg_ckc,
-                    **({"sig_gate": _qg_sig} if not is_wormhole() else {}),
+                    sig_gate=_qg_sig,
                     **({} if is_wormhole() else {"memory_config": ttnn.L1_MEMORY_CONFIG if _qkvg_l1_fits else ttnn.DRAM_MEMORY_CONFIG}),
                 )
                 if _res_qg is not None:

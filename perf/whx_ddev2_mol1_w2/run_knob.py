@@ -18,6 +18,23 @@ def _parse_val(s: str):
         return s
 
 
+def _split_top_level(s: str, sep: str = ",") -> list[str]:
+    parts, buf, depth = [], [], 0
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
 def _apply_mod_attrs(spec: str) -> None:
     for entry in spec.split(";"):
         entry = entry.strip()
@@ -25,7 +42,7 @@ def _apply_mod_attrs(spec: str) -> None:
             continue
         mod_name, rest = entry.split(":", 1)
         mod = importlib.import_module(mod_name.strip())
-        for assign in rest.split(","):
+        for assign in _split_top_level(rest, ","):
             assign = assign.strip()
             if not assign:
                 continue
@@ -44,13 +61,20 @@ def _apply_mod_attrs(spec: str) -> None:
 
 
 def _dump_stats() -> None:
-    try:
-        import tt_bio.tenstorrent as _tt
-        st = getattr(_tt, "BRES_T2_FUSE_STATS", None)
-        if st and (st[0] or st[1]):
-            print(f"[stats] BRES_T2_FUSE_STATS hits={st[0]} declines={st[1]}", flush=True)
-    except Exception:
-        pass
+    for mod_name, attr in (
+        ("tt_bio.tenstorrent", "BRES_T2_FUSE_STATS"),
+        ("tt_bio.triatt_ln", "STATS"),
+        ("tt_bio.triatt_sdpa_tail", "STATS"),
+        ("tt_bio.dit_mcast", "STATS_QKVG"),
+        ("tt_bio.dit_mcast", "STATS_FUSED"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            st = getattr(mod, attr, None)
+            if st and any(st):
+                print(f"[stats] {mod_name}.{attr} = {st}", flush=True)
+        except Exception:
+            pass
 
 
 def main() -> None:
