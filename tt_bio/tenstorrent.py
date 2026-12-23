@@ -1223,7 +1223,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ef2_bh_knobs", "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm", "ef2_atom_sparse_bmm", "ef2_atom_a2t_relu",
            "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
            "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all",
-           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "ae_fast_decoder", "cond_b1", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram",
+           "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_or", "rfd4_pair_init", "ae_fast_decoder", "cond_b1", "opm_fused", "opm_fused_chunked", "opm_prologue", "atom_dit_fuse", "atom_sdpa_frame", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "trimul_bres_t2_fuse",
                "dit_gres_64", "dit_gres_10x12", "dit_fc12g_b2a_120", "dit_fc12g_b2a_64", "dit_qkvg_64", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns", "tok_mmgate_lofi_b8", "tok_mmgres_bh_opt", "tok_qkvg_bh_opt", "tok_adaln_b8", "triatt_tail_wh_noc", "triatt_tail_wh_seed", "triatt_tail_wh_gpt")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -1247,7 +1247,7 @@ UNGRADED_LEVERS = frozenset({"trimul_t2pk", "trimul_ln_fused", "trimul_skip_ones
                              "ef2_bh_knobs", "ef2_diff_fuse", "ef2_atom_rms_adaln", "ef2_fast_edm",
                              "ef2_rope_lofi", "ef2_atom_gather_emb", "ef2_swa_mmgate", "ef2_step_rm",
                              "ef2_dit_trans_lofi", "ef2_dit_attn_lofi", "ef2_atom_lofi", "ef2_persist_trace", "ef2_edm_device", "ef2_atom_qkvg", "ef2_atom_qknorm_rope", "ef2_shoist_fast", "ef2_atom_ffn_fused", "ef2_atom_out_res", "ef2_swa_bias_b8", "ef2_adaln_g1_fast", "ef2_adaln_fsig", "ef2_adaln_lofi", "ef2_sc_in_hoist", "ef2_g_in_hoist", "ef2_shoist_b8out", "ef2_disto_lane", "ef2_qkvg_l1", "ef2_atom_l1", "ef2_swa_lofi", "ef2_lm6_lofi", "ef2_conf_exp_bf16", "ef2_cond_pair_ws", "ef2_coda2_b8",
-                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "ae_fast_decoder", "cond_b1", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns",
+                             "trimul_bres_lofi", "trimul_t2_lofi", "t2_lofi", "t2_ln_nogb", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8", "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "trimul_bres_t2_fuse", "rfd4_pair_init", "ae_fast_decoder", "cond_b1", "atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse", "ef2_edm_fused", "ef2_atom_adaln_qkv_rope", "t2_ln_fold_gb", "t2_sig_lut2", "t2_wh_h3_m4", "t1_lut2z_ns",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -7947,6 +7947,7 @@ _TRIMUL_MM_TRANSPOSE = env_flag("TT_BIO_TRIMUL_MM_TRANSPOSE", TRIMUL_MM_TRANSPOS
 # `perf/util_op_deletes/why_kept.py`; it is what showed the deferral already reaches every call at
 # 512 aa and, before the split path below asked for it, none at 298 aa.
 TRIMUL_MM_TRANSPOSE_STATS: dict = {}
+BRES_T2_FUSE_STATS: list[int] = [0, 0]  # [hits, declines] for opt-in trimul_bres_t2_fuse
 
 
 def _mm_transpose_deferred(program_config) -> bool:
@@ -13316,6 +13317,34 @@ class TriangleMultiplication(Module):
                                         or not x8(out_mc) or not self._x8t_out(add_to_input, stream32)):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
+                    # `trimul_bres_t2_fuse` (opt-in): fuse bmm_res -> L1 scatter -> retile -> t2pk.
+                    # On WH 8x8, b_depth=1 fits 512x512 c_x=128 c_z=320/384/448 under WH_L1_CAP_85.
+                    if (lever("trimul_bres_t2_fuse")
+                            and c_done == 0 and int(a_chunk.shape[1]) == self._hidden and n_pairs // group == 1
+                            and stream32 is x_in and g_out_fused is not None
+                            and not x_normed and not add_to_input
+                            and self.p_out_bias is None and not ops.taping() and stats_out is None
+                            and not rows_tail_now()
+                            and self._t2_zero_ln_b
+                            and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
+                            and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
+                            and self.out_p_weight.dtype == ttnn.bfloat16):
+                        from . import bres_t2_fuse as _bres_t2_fuse
+                        t2_wp = self._t2_weight_nogb()
+                        fused_z = _bres_t2_fuse.fused_bres_t2(
+                            a_chunk, b_chunk, t2_wp, g_out_fused, x_in,
+                            transpose_a=defer_a, transpose_b=defer_b,
+                            eps=1e-5, grid=tuple(COMPUTE_GRID_MAIN),
+                        )
+                        if fused_z is not None:
+                            ttnn.deallocate(a_chunk)
+                            ttnn.deallocate(b_chunk)
+                            ttnn.deallocate(g_out_fused)
+                            BRES_T2_FUSE_STATS[0] += 1
+                            self.took_residual = True
+                            self.stats_written = False
+                            return fused_z
+                        BRES_T2_FUSE_STATS[1] += 1
                     use_bres = bool(bres_split and branch == "t1" and (
                         bres_split != "auto_l1"
                         or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
