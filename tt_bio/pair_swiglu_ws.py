@@ -85,6 +85,10 @@ HS_PIPE = 0
 HS_LN_FAST = False  # opt-in: LN_FAST_MEAN + LN_FAST_VAR + LN_FUSE_RSTD (-0.192 ms/call, PCC=0.999987)  # opt-in: pre-post P_READY before X_VALID/relay + stream WS_HS_LAST writes
 WS_ACT8 = False
 WS_OPT = True  # BH I/O + scheduling opts (nostall/stagger/merge_rd/rd_pace); False for A/B
+WH_PSILU_NOSTALL = False  # opt-in WH B0 test of WS_PSILU_NOSTALL
+WH_STAGGER = False        # opt-in WH B0 test of WS_STAGGER
+WH_MERGE_RD = False       # opt-in WH B0 test of WS_MERGE_RD
+WH_RD_PACE = 0            # opt-in WH B0 test of WS_RD_PACE (e.g. 2)
 
 
 SILU_POLY = 2  # ws5 on WH 1000 MHz: c_z 128 fast 5.64 -> 4.77 ms, c_z 256 13.08 -> 11.28, rel_rms to float64 unchanged
@@ -472,12 +476,16 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
     if pack_silu and silu_poly in (1, 2, 3):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
-        if ws_opt:
+        if ws_opt or (wh and WH_PSILU_NOSTALL):
             defines = defines + (("WS_PSILU_NOSTALL", "1"),)
-    if ws_opt and rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
+    if (ws_opt or (wh and WH_STAGGER)) and rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
         defines = tuple(defines) + (("WS_STAGGER", "1"),)
-    if ws_opt and resid is not None:
-        defines = tuple(defines) + (("WS_MERGE_RD", "1"), ("WS_RD_PACE", "2"))
+    if resid is not None and (ws_opt or (wh and (WH_MERGE_RD or WH_RD_PACE > 0))):
+        if ws_opt or (wh and WH_MERGE_RD):
+            defines = tuple(defines) + (("WS_MERGE_RD", "1"),)
+        pace = 2 if ws_opt else int(WH_RD_PACE)
+        if pace > 0:
+            defines = tuple(defines) + (("WS_RD_PACE", str(pace)),)
     if WFL:
         defines = tuple(defines) + (("WS_WFL", "1"),)
     if l1acc:

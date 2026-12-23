@@ -43,7 +43,19 @@ def _apply_mod_attrs(spec: str) -> None:
                 print(f"[mod_attrs] {mod_name}.{lhs} = {val!r}", flush=True)
 
 
+def _dump_stats() -> None:
+    try:
+        import tt_bio.tenstorrent as _tt
+        st = getattr(_tt, "BRES_T2_FUSE_STATS", None)
+        if st and (st[0] or st[1]):
+            print(f"[stats] BRES_T2_FUSE_STATS hits={st[0]} declines={st[1]}", flush=True)
+    except Exception:
+        pass
+
+
 def main() -> None:
+    import atexit
+    atexit.register(_dump_stats)
     spec = os.environ.get("TT_BIO_MOD_ATTRS", "")
     if spec:
         _apply_mod_attrs(spec)

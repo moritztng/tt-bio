@@ -11870,12 +11870,22 @@ class TriangleMultiplication(Module):
         self.g_out_bias = (self.torch_to_tt("g_out.bias")
                            if "g_out.bias" in scope else None)
 
-    def _t2_weight_nogb(self) -> ttnn.Tensor:
-        if self._t2_w_nogb is None:
+    def _t2_weight_nogb(self, dtype=None) -> ttnn.Tensor:
+        if dtype is None or dtype == self.out_p_weight.dtype:
+            if self._t2_w_nogb is None:
+                wt = _trimul_tail.t2_host_weights(self.weights["p_out.weight"].detach().t(), self.weights["norm_out.weight"])
+                self._t2_w_nogb = ttnn.from_torch(
+                    wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
+            return self._t2_w_nogb
+        cache = getattr(self, "_t2_w_nogb_dt", None)
+        if cache is None:
+            cache = self._t2_w_nogb_dt = {}
+        w_tt = cache.get(dtype)
+        if w_tt is None:
             wt = _trimul_tail.t2_host_weights(self.weights["p_out.weight"].detach().t(), self.weights["norm_out.weight"])
-            self._t2_w_nogb = ttnn.from_torch(
-                wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
-        return self._t2_w_nogb
+            w_tt = cache[dtype] = ttnn.from_torch(
+                wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dtype)
+        return w_tt
 
     def _t2_wp(self, base_wp):
         if base_wp is None or not lever("trimul_t2_w8") or base_wp.dtype != ttnn.bfloat16:
@@ -11903,17 +11913,32 @@ class TriangleMultiplication(Module):
             self._t2_wb_fold = (w_tt, b_tt)
         return self._t2_wb_fold
 
-    def _t2_wb_folded_row32(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        cache = getattr(self, "_t2_wb_fold_r32", None)
-        if cache is None:
-            w_tt, _ = self._t2_wb_folded()
+    def _t2_wb_folded_row32(self, dtype=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        want_dt = self.out_p_weight.dtype if dtype is None else dtype
+        if want_dt == self.out_p_weight.dtype:
+            cache = getattr(self, "_t2_wb_fold_r32", None)
+            if cache is None:
+                w_tt, _ = self._t2_wb_folded()
+                wp_host = self.weights["p_out.weight"].detach().t()
+                bt = _trimul_tail.t2_host_bias(wp_host, self.weights["norm_out.bias"])
+                bt32 = bt.expand(1, 1, 32, -1).contiguous()
+                b_tt = ttnn.from_torch(
+                    bt32, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+                cache = self._t2_wb_fold_r32 = (w_tt, b_tt)
+            return cache
+        dcache = getattr(self, "_t2_wb_fold_r32_dt", None)
+        if dcache is None:
+            dcache = self._t2_wb_fold_r32_dt = {}
+        entry = dcache.get(want_dt)
+        if entry is None:
             wp_host = self.weights["p_out.weight"].detach().t()
+            wt = _trimul_tail.t2_host_weights(wp_host, self.weights["norm_out.weight"])
             bt = _trimul_tail.t2_host_bias(wp_host, self.weights["norm_out.bias"])
             bt32 = bt.expand(1, 1, 32, -1).contiguous()
-            b_tt = ttnn.from_torch(
-                bt32, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
-            cache = self._t2_wb_fold_r32 = (w_tt, b_tt)
-        return cache
+            w_tt = ttnn.from_torch(wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=want_dt)
+            b_tt = ttnn.from_torch(bt32, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+            entry = dcache[want_dt] = (w_tt, b_tt)
+        return entry
 
     def train_in_proj(self) -> None:
         """Hold the fused in-projection's two sources as device tensors a training walk can register.
@@ -13340,12 +13365,12 @@ class TriangleMultiplication(Module):
                             and not rows_tail_now()
                             and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
                             and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
-                            and self.out_p_weight.dtype == ttnn.bfloat16):
+                            and self.out_p_weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)):
                         from . import bres_t2_fuse as _bres_t2_fuse
                         if self._t2_zero_ln_b:
-                            t2_wp, t2_b = self._t2_weight_nogb(), None
+                            t2_wp, t2_b = self._t2_weight_nogb(dtype=ttnn.bfloat16), None
                         else:
-                            t2_wp, t2_b = self._t2_wb_folded_row32()
+                            t2_wp, t2_b = self._t2_wb_folded_row32(dtype=ttnn.bfloat16)
                         fused_z = _bres_t2_fuse.fused_bres_t2(
                             a_chunk, b_chunk, t2_wp, g_out_fused, x_in,
                             bias=t2_b,

@@ -107,6 +107,7 @@ WH_ZIN_EARLY = False
 WH_READ_PACE = 0
 WH_QK_SEED_SRCB = False
 WH_GATE_PACK_THREAD = False
+WH_KV_TRID = False
 
 
 def max_s() -> int:
@@ -354,7 +355,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zin_early = bool(ZIN_EARLY) and (not wh or wh_noc or WH_ZIN_EARLY)
-    kv_trid = bool(KV_TRID) and (not wh)
+    kv_trid = bool(KV_TRID) and (not wh or WH_KV_TRID)
     read_pace = (int(WH_READ_PACE) if WH_READ_PACE else (int(READ_PACE) if wh_noc else 0)) if wh else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not wh or wh_noc or WH_ZIN_PREFETCH)
     q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
@@ -743,7 +744,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            bool(EXP_CONT), int(FAST_RECIP), bool(GATE_LUT2), bool(PACK_ODD_EDGE), bool(PACK_H14_EXTRA), bool(WO_B8),
            wh_noc, wh_seed, wh_gpt,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
-           bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
+           bool(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD), bool(WH_KV_TRID),
            struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
