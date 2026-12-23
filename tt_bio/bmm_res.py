@@ -327,13 +327,44 @@ def _wh_dram_512_b1(transpose_a: bool, transpose_b: bool) -> dict:
     }
 
 
-#: Wormhole 1280 b1 ([1, 256, 1280, 1280] bfp8 HiFi3, 8x9=72 cores) tail-split configs from
-#: w69c + w69e-bmm1280-v4 (`.108`, AICLK 1000 MHz, max_abs=0.0 vs tail_split=1):
-#:   tri_out (ta=False, tb=True): 15.7922 -> 13.5695 ms (-14.1%, min 13.4262, ts=16, b_pace=16)
-#:   tri_in  (ta=True,  tb=True): 16.5505 -> 15.1384 ms (-8.5%,  min 14.6112, ts=8)
-def _wh_dram_1280_b1(transpose_a: bool, transpose_b: bool) -> dict:
-    if not transpose_a and transpose_b:
-        return {"tail_split": 16, "b_pace": 16}
+#: Wormhole 1024 b1 ([1, 256, 1024, 1024] bfp8 HiFi3, 8x9=72 cores) 4-way a-sibling-mcast configs
+#: from w80a-mc4d2-1280 (`.112`, AICLK 1000 MHz, max_abs=0.0, fin=True):
+#:   tri_in  (ta=True,  tb=False): 8.883 -> 8.027 ms (-0.856 ms, -9.6%, mc4_d2_ta32_ad4_bp0)
+#:   tri_out (ta=False, tb=True):  7.573 -> 6.795 ms (-0.778 ms, -10.3%, mc4_d2_ad4_bp0)
+def _wh_dram_1024_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a:
+        return {"a_mcast": True, "split": 4, "depth": 2, "ta_ag": 32, "a_depth": 4, "b_pace": 0}
+    if transpose_b:
+        return {"a_mcast": True, "split": 4, "depth": 2, "a_depth": 4, "b_pace": 0}
+    return {"tail_split": 4}
+
+
+#: Wormhole 1152 b1 ([1, 256, 1152, 1152] bfp8 HiFi3, 8x9=72 cores) 4-way a-sibling-mcast configs
+#: from w80a-mc4d2-1280 (`.112`, AICLK 1000 MHz, max_abs=0.0, fin=True):
+#:   tri_in  (ta=True,  tb=False): 12.902 -> 11.783 ms (-1.119 ms, -8.7%, mc4_d2_ta36_ad4_bp0)
+#:   tri_out (ta=False, tb=True):  10.770 ->  9.516 ms (-1.254 ms, -11.6%, mc4_d2_ad4_bp0)
+def _wh_dram_1152_b1(transpose_a: bool, transpose_b: bool) -> dict:
+    if transpose_a:
+        return {"a_mcast": True, "split": 4, "depth": 2, "ta_ag": 36, "a_depth": 4, "b_pace": 0}
+    if transpose_b:
+        return {"a_mcast": True, "split": 4, "depth": 2, "a_depth": 4, "b_pace": 0}
+    return {"tail_split": 8}
+
+
+#: Wormhole 1280 b1 ([1, 256, 1280, 1280] bfp8 HiFi3, 8x9=72 cores) 4-way a-sibling-mcast configs
+#: from w80a-mc4d2-1280 (`.112`, AICLK 1000 MHz, max_abs=0.0, fin=True):
+#:   tri_in  b8o   (ta=True,  tb=False): 15.095 -> 14.294 ms (-0.801 ms, -5.3%, mc4_d2_ta40_ad2_bp0)
+#:   tri_in  bf16o (ta=True,  tb=False): 15.296 -> 14.260 ms (-1.036 ms, -6.8%, mc4_d2_ta40_ad4_bp0)
+#:   tri_out b8o   (ta=False, tb=True):  14.478 -> 12.769 ms (-1.709 ms, -11.8%, mc4_d2_ad6_bp0; ad4_bp0 12.792 ms)
+#:   tri_out bf16o (ta=False, tb=True):  14.494 -> 12.767 ms (-1.727 ms, -11.9%, mc4_d2_ad4_bp16_norr; ad4_bp0 12.873 ms)
+def _wh_dram_1280_b1(transpose_a: bool, transpose_b: bool, out_dtype=None) -> dict:
+    if transpose_a:
+        ad = 2 if out_dtype == ttnn.bfloat8_b else 4
+        return {"a_mcast": True, "split": 4, "depth": 2, "ta_ag": 40, "a_depth": ad, "b_pace": 0}
+    if transpose_b:
+        if out_dtype == ttnn.bfloat8_b:
+            return {"a_mcast": True, "split": 4, "depth": 2, "a_depth": 6, "b_pace": 0}
+        return {"a_mcast": True, "split": 4, "depth": 2, "a_depth": 4, "b_pace": 16, "read_rot": False}
     return {"tail_split": 8}
 
 
@@ -341,6 +372,8 @@ def _wh_dram_1280_b1(transpose_a: bool, transpose_b: bool) -> dict:
 WH_DRAM_CFG: dict = {
     (4, 256, 352, 352): _wh_dram_352_b4,
     (1, 256, 512, 512): _wh_dram_512_b1,
+    (1, 256, 1024, 1024): _wh_dram_1024_b1,
+    (1, 256, 1152, 1152): _wh_dram_1152_b1,
     (1, 256, 1280, 1280): _wh_dram_1280_b1,
 }
 
