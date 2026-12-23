@@ -1043,8 +1043,9 @@ class OpenFold3(Module):
         )
         _wh_k_env = os.environ.get("TT_BIO_OF3_WH_KNOBS")
         self._wh_fast_knobs = (
-            _T.is_wormhole() and model == "openfold3"
-            and (_wh_k_env == "1" if _wh_k_env is not None else _OF3_WH_FAST_DIT64 <= self._levers)
+            _T.is_wormhole()
+            and (_wh_k_env == "1" if (model in ("openfold3", "openbind") and _wh_k_env is not None)
+                 else (model == "openfold3" and _OF3_WH_FAST_DIT64 <= self._levers))
         )
         with _T.lever_scope(self._levers), self.bh_fast_scope():
             self._build(sd, compute_kernel_config, num_cycles)
