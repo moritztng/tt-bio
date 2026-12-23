@@ -1060,6 +1060,7 @@ class OpenFold3(Module):
     @contextlib.contextmanager
     def bh_fast_scope(self):
         """Apply verified OF3 Blackhole --fast (or opt-in WH) module knobs for the duration of a build/fold."""
+        ptpb_mode = os.environ.get("TT_BIO_OF3_WH_PTPB", "") if _T.is_wormhole() else ""
         if getattr(self, "_bh_fast_knobs", False):
             knobs = _OF3_BH_FAST_KNOBS
             nb_upd = _OF3_T1_NB_8
@@ -1068,9 +1069,52 @@ class OpenFold3(Module):
             # Promoted default-on for WH --fast: S512 44/44 + S11 220/220 bit-identical
             # (0.000 A max dev); ab49a75053 WH 512 -4.4% (9.957 vs 10.417 s), 768 -8.3% (22.218 s).
             nb_upd = _OF3_T1_NB_8 if env_flag("TT_BIO_OF3_WH_NB8", True) else None
+        elif ptpb_mode:
+            knobs = ()
+            nb_upd = None
         else:
             yield
             return
+        if ptpb_mode in ("b2", "b2o"):
+            knobs = tuple(knobs) + (
+                ("pair_trans_pb", "B_MODE", 1),
+                ("pair_trans_pb", "FC3_SEP", 0),
+                ("pair_trans_pb", "R_PACE", 2),
+                ("pair_trans_pb", "HM_B8", True),
+                ("pair_trans_pb", "HM_Z8", True),
+                ("pair_trans_pb", "OUT_Z8", ptpb_mode == "b2o"),
+                ("pair_trans_pb", "W8", True),
+                ("pair_trans_pb", "ACT8", 3),
+                ("pair_trans_pb", "INTER_BF16", 1),
+                ("pair_trans_pb", "ALL_BF16", 0),
+            )
+        elif ptpb_mode == "ib2":
+            knobs = tuple(knobs) + (
+                ("pair_trans_pb", "B_MODE", 0),
+                ("pair_trans_pb", "FC3_SEP", 0),
+                ("pair_trans_pb", "R_PACE", 2),
+                ("pair_trans_pb", "LN1P", 4),
+                ("pair_trans_pb", "SQ_BF16", 1),
+                ("pair_trans_pb", "W_MCAST", True),
+                ("pair_trans_pb", "HM_B8", True),
+                ("pair_trans_pb", "HM_Z8", True),
+                ("pair_trans_pb", "OUT_Z8", False),
+                ("pair_trans_pb", "W8", True),
+                ("pair_trans_pb", "ACT8", 0),
+                ("pair_trans_pb", "INTER_BF16", 2),
+                ("pair_trans_pb", "ALL_BF16", 0),
+                ("pair_trans_pb", "BFP8_PRECISE", True),
+                ("pair_trans_pb", "GATE_FID", "HiFi2"),
+                ("pair_trans_pb", "FC1_FID", "HiFi2"),
+                ("pair_trans_pb", "FC2_FID", "HiFi2"),
+                ("pair_trans_pb", "FC3_FID", "HiFi2"),
+                ("pair_trans_pb", "LN_FIDELITY", "HiFi4"),
+                ("pair_trans_pb", "LN_RFID", "HiFi4"),
+                ("pair_trans_pb", "LN_QFID", "HiFi4"),
+                ("pair_trans_pb", "LN_CFID", "HiFi4"),
+                ("pair_trans_pb", "LN_GFID", "HiFi4"),
+                ("pair_trans_pb", "MEAN_FID", "HiFi4"),
+            )
         saved = []
         for mod_name, attr, value in knobs:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
