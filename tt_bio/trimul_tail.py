@@ -1218,6 +1218,7 @@ T2_LN_NO_GB = 0             # bench knob / lever t2_ln_nogb: 1 = fold LN gamma i
 T2_RETILE_BATCH = 0         # bench knob / lever t2_retile_batch: 1 = batched retile_unit CB ops & 4-tile tilize
 T2_RT_ALIAS = 0             # bench knob: 1 = alias T2PK c_28 (64 bf16 tiles: rm 0..31, tz 32..63) onto c_16
 T2_RT_ALIAS_SPLIT = 0       # bench knob / TT_BIO_T2_RT_ALIAS_SPLIT=1: alias c_28 (32 bf16) -> c_16 & c_29 (32 bf16) -> c_17
+T2_Z_SINGLE = 0             # bench knob / TT_BIO_T2_Z_SINGLE=1: 1x buffer c_2 (out) & c_7 (z) when !T2_ZW & !res32
 T2_DROP_VAR = 0             # bench knob: 1 = omit unused c_13 (cb_var) when ln_batch && (ln_fused & 1) && !stats
 T2_Z8_FP32 = None           # tri-state bench knob: None = auto (ON on BH, OFF on WH), 0 = force OFF, 1 = force ON
 T2_PK_PIPE = 1              # bench knob: ct blocks (32 tiles each) batched per reader barrier in T2_RETILE
@@ -1501,7 +1502,7 @@ def _t2_stats_tiles(kt, nt, Mb):
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
               copy=None, stats=None, ln_batch=False, pace=(0, 0, 0), retile=None, retile_in=None, ln_fused=0, ln_blk=1,
               no_gb=False, fold_bias=False, retile_batch=False, rt_alias=False, drop_var=False,
-              mr_alias=False, xc_p_alias=False, rt_alias_split=False, z8_fp32=None, pk_pipe=1, pk_prefetch=0):
+              mr_alias=False, xc_p_alias=False, rt_alias_split=False, z_single=False, z8_fp32=None, pk_pipe=1, pk_prefetch=0):
     """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`.
     `retile` (T2PK): the channel-major x the reader reads and compute re-tiles; `x` gives the moved shape and format.
     `ex` (moved only) = (bp, bg, mask, out), see `fused_tail_ln_cm`. `fold`: T2_FOLD, `wp` and `ln_b`
@@ -1734,9 +1735,11 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         # computed as the incumbent projection computes it; the LN multiplies share it.
         config=ccfg)
     x_tiles = kt if moved is not None else (TILE * kt if retile is not None else 2 * Mb * kt)
+    zw_on = _t2_zw(kt, nt, x, resid=resid, retile=retile) and moved is None
+    z_depth = 1 if (z_single and not zw_on and not res32 and moved is None) else 2
     cbs = [_cb_fmt(0, core_grid, x_tiles, ttnn.bfloat16 if moved is not None else x.dtype),
            _cb_fmt(1, core_grid, (1 + gate) * kt * nt, wp.dtype),
-           _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt)]
+           _cb_fmt(2, core_grid, z_depth * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt)]
     f32_b = MG.tile_bytes(f32)
     if xc_p_alias:
         cbs.append(ttnn.CBDescriptor(
@@ -1750,7 +1753,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     else:
         cbs.append(_cb(4, core_grid, blk))
     cbs += [_cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
-            _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype)]
+            _cb_fmt(7, core_grid, z_depth * blk, f32 if res32 else resid.dtype)]
     if not no_gb:
         cbs += [_cb(8, core_grid, kt), _cb(9, core_grid, kt)]
     elif fold_bias:
@@ -1962,6 +1965,8 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     bh_t2_ok = _t2_bh_retile_ok(pk_retile)
     wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=xcm)
     rt_alias_split = bool(T2_RT_ALIAS_SPLIT or env_flag("TT_BIO_T2_RT_ALIAS_SPLIT", False))
+    z_single = (bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False))
+                and moved is None and copy is None and not _t2_zw(kt, nt, x, resid=resid, retile=xcm))
     rt_alias = bool(T2_RT_ALIAS or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok)) and not rt_alias_split
     drop_var = bool(T2_DROP_VAR or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok))
     mr_alias = bool(T2_MR_ALIAS or wh_h3_m4)
@@ -2004,7 +2009,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=False,
                                       stats=stats is not None, pk_in=rin, no_gb=no_gb, rt_alias=rt_alias,
                                       fold_bias=fold_bias, mr_alias=mr_alias, xc_p_alias=xc_p_alias,
-                                      rt_alias_split=rt_alias_split, wdt=wp.dtype)
+                                      rt_alias_split=rt_alias_split, z_single=z_single, wdt=wp.dtype)
                 if cb_b <= pk_limit:
                     picked = (mb, rin, cb_b)
                     break
@@ -2056,12 +2061,12 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                        stats=stats is not None, pk_in=retile_in, no_gb=no_gb,
                                        ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var,
                                        fold_bias=fold_bias, mr_alias=mr_alias, xc_p_alias=xc_p_alias,
-                                       rt_alias_split=rt_alias_split, wdt=wp.dtype) > pk_limit:
+                                       rt_alias_split=rt_alias_split, z_single=z_single, wdt=wp.dtype) > pk_limit:
             if retile_in > 1 and _t2pk_cb_bytes(kt, nt, block[0], x.dtype, g.dtype, resid.dtype, psig=psig,
                                                 ln_batch=True, stats=stats is not None, pk_in=1, no_gb=no_gb,
                                                 ln_fused=ln_fused_cand, rt_alias=rt_alias, drop_var=drop_var,
                                                 fold_bias=fold_bias, mr_alias=mr_alias, xc_p_alias=xc_p_alias,
-                                                rt_alias_split=rt_alias_split, wdt=wp.dtype) <= pk_limit:
+                                                rt_alias_split=rt_alias_split, z_single=z_single, wdt=wp.dtype) <= pk_limit:
                 retile_in = 1
             else:
                 ln_batch = False
@@ -2112,7 +2117,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
            None if xcm is None else (spec(xcm), retile_in, retile_batch, rt_alias, pk_pipe, pk_prefetch, bool(rot),
                                     _t2pk_tail_split(int(xcm.shape[0]) * (int(xcm.shape[2]) // TILE) ** 2,
                                                      grid[0] * grid[1], block[0])[0]),
-           bool(no_gb), bool(fold_bias), bool(drop_var), bool(mr_alias), bool(xc_p_alias), bool(rt_alias_split),
+           bool(no_gb), bool(fold_bias), bool(drop_var), bool(mr_alias), bool(xc_p_alias), bool(rt_alias_split), bool(z_single),
            bool(T2_LN_FAST), bool(T2_WOVERLAP), bool(T2_STAGE_DBL), int(T2_RD_GZ),
            None if z8_fp32_opt is None else bool(z8_fp32_opt),
            env_flag("TT_BIO_WH_T2_RNE", False),
@@ -2125,6 +2130,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                                         ln_fused=ln_fused, ln_blk=ln_blk, no_gb=no_gb, fold_bias=fold_bias,
                                         retile_batch=retile_batch, rt_alias=rt_alias, drop_var=drop_var,
                                         mr_alias=mr_alias, xc_p_alias=xc_p_alias, rt_alias_split=rt_alias_split,
+                                        z_single=z_single,
                                         rot=bool(rot) if xcm is not None else False,
                                         z8_fp32=z8_fp32_opt, pk_pipe=pk_pipe, pk_prefetch=pk_prefetch)
     wg_ = wg if wg is not None else wp
@@ -2238,6 +2244,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else _t2pk_ins(bh_t2_ok, retile))
     psig = _t2_psig(False, False, False, 0)
     rt_alias_split = bool(T2_RT_ALIAS_SPLIT or env_flag("TT_BIO_T2_RT_ALIAS_SPLIT", False))
+    z_single = bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False)) and not _t2_zw(kt, nt, resid, resid=resid)
     rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok)) and not rt_alias_split
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
@@ -2247,7 +2254,8 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
                and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
                                   psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                  rt_alias=rt_alias, rt_alias_split=rt_alias_split, fold_bias=fold_bias, wdt=wdt) <= cap
+                                  rt_alias=rt_alias, rt_alias_split=rt_alias_split, z_single=z_single,
+                                  fold_bias=fold_bias, wdt=wdt) <= cap
                for mb in mbs for rin in ins)
 
 
@@ -2265,7 +2273,7 @@ def _t2pk_xc_p_alias_ok(kt, nt, Mb, psig, ln_batch, ln_fused, stats, no_gb, rt_a
 
 def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=False, pk_in=None, no_gb=False,
                    ln_fused=0, rt_alias=False, drop_var=False, fold_bias=False, mr_alias=False, xc_p_alias=False,
-                   rt_alias_split=False, wdt=ttnn.bfloat16):
+                   rt_alias_split=False, z_single=False, wdt=ttnn.bfloat16):
     """Exact CB bytes per core for T2PK (plain stream16 form with T2_RETILE)."""
     pk_in = T2PK_IN if pk_in is None else pk_in
     b16, f32 = MG.tile_bytes(ttnn.bfloat16), MG.tile_bytes(ttnn.float32)
@@ -2290,8 +2298,9 @@ def _t2pk_cb_bytes(kt, nt, Mb, xdt, gdt, zdt, psig=0, ln_batch=False, stats=Fals
     else:
         xc_rt_bytes = ln_k * f32 + 2 * TILE * b16
         tmp_bytes = tmp_k * f32
-    tot = (TILE * kt * xb + kt * nt * wb + 2 * blk * zb + Mb * kt * b16 + blk * b16
-           + 2 * blk * gb + 2 * blk * zb + (gb_tiles + 1) * b16
+    z_depth = 1 if z_single else 2
+    tot = (TILE * kt * xb + kt * nt * wb + z_depth * blk * zb + Mb * kt * b16 + blk * b16
+           + 2 * blk * gb + z_depth * blk * zb + (gb_tiles + 1) * b16
            + (1 + (ln_s if mr_on else 2 * ln_s) + var_tiles) * f32 + tmp_bytes + xc_rt_bytes + TILE * pk_in * xb)
     if psig:
         tot += blk * (b16 if psig == 2 else f32)
@@ -2359,6 +2368,8 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                 res_b += -(-_tiles // ncores) * MG.tile_bytes(_t.dtype)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes()) - res_b
         _rt_split = bool(T2_RT_ALIAS_SPLIT or env_flag("TT_BIO_T2_RT_ALIAS_SPLIT", False))
+        _z_single = (bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False))
+                     and copy is None and not _t2_zw(kt, nt, x, resid=resid, retile=xcm))
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
                    and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
@@ -2367,6 +2378,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                                       mr_alias=bool(T2_MR_ALIAS or wh_h3_m4),
                                       xc_p_alias=bool(T2_XC_P_ALIAS or wh_h3_m4) and not _rt_split,
                                       rt_alias_split=_rt_split,
+                                      z_single=_z_single,
                                       fold_bias=fold_bias,
                                       wdt=wdt) <= cap
                    for mb in mbs for rin in ins):
