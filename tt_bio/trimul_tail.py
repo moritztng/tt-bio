@@ -1542,6 +1542,13 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     ncores = gx * gy
     mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
+    zw_on = _t2_zw(kt, nt, x, resid=resid, retile=retile) and moved is None
+    out_z_alias = bool(out_z_alias) and not zw_on and not res32 and moved is None and stats is None
+    z_depth = 1 if ((z_single or out_z_alias) and not zw_on and not res32 and moved is None) else 2
+    if out_z_alias:
+        defines.append(("T2_OUT_Z_ALIAS", "1"))
+        sems = list(sems) + [ttnn.SemaphoreDescriptor(id=2, core_ranges=ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))]), initial_value=0)]
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
     stage_dbl = (moved is not None and T2_STAGE_DBL and not T2_SBIG
@@ -1736,12 +1743,6 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         # computed as the incumbent projection computes it; the LN multiplies share it.
         config=ccfg)
     x_tiles = kt if moved is not None else (TILE * kt if retile is not None else 2 * Mb * kt)
-    zw_on = _t2_zw(kt, nt, x, resid=resid, retile=retile) and moved is None
-    out_z_alias = bool(out_z_alias) and not zw_on and not res32 and moved is None and stats is None
-    z_depth = 1 if ((z_single or out_z_alias) and not zw_on and not res32 and moved is None) else 2
-    if out_z_alias:
-        defines = defines + [("T2_OUT_Z_ALIAS", "1")]
-        sems = list(sems) + [ttnn.SemaphoreDescriptor(id=2, core_ranges=core_grid, initial_value=0)]
     _z_fmt = f32 if res32 else resid.dtype
     _z_b = MG.tile_bytes(_z_fmt)
     cbs = [_cb_fmt(0, core_grid, x_tiles, ttnn.bfloat16 if moved is not None else x.dtype),
