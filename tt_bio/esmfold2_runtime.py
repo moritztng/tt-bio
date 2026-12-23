@@ -2207,18 +2207,24 @@ _WH_NORMAL_EXTRA = (
     "+ef2_atom_out_res+ef2_atom_ffn_fused+ef2_disto_lane+ef2_cond_pair_ws"
 )
 # Full ESMFold2 (model.msa_encoder is not None) WH normal only; ESMFold2-Fast stays on
-# _WH_NORMAL_EXTRA because trimul_sig6 failed its normal bar (iptm CI).
-# pair_trans_pb is excluded here too: w80g-esmffull-ptpb failed 4 metrics (dockq, lddt_ca, lrmsd, irmsd),
-# and ef2f512/ef2ffull-ptpb failed iptm CI (3/4 normal-bar sets FAIL).
+# _WH_NORMAL_EXTRA because trimul_sig6 failed its normal bar (iptm CI) and pair_trans_pb_wh_norm
+# (C256_WH_NORM_CFG: fc3_fid=HiFi3, r_pace=1, inter_bf16=0, bfp8_precise=True, HiFi4 LN/mean, b_mode=1)
+# dropped esmfold2-fast pLDDT (-0.0028 in w83g/w89g).
 # Graded PASS on both normal-bar sets in w76g on ea7c85ce2d (11 complexes x 4 seeds x 5 samples,
 # 0 non-finite, 0/11 complexes exceeding own A/A pose floor on both sets):
 #   esmf_512 (44f):  PASS (dockq +0.0029, lddt +0.0011, tm +0.0005, plddt +0.0019, iptm +0.0134,
 #                          docking 32->32/44, med 36.492 -> 32.596 s -10.68%, mean -10.01%)
 #   esmf_full (44f): PASS (dockq -0.0135, lddt -0.0010, tm -0.0043, plddt -0.0006, iptm -0.0217,
 #                          docking 34->33/44, med 51.591 -> 48.337 s -6.31%, mean -7.49%)
+# pair_trans_pb + pair_trans_pb_wh_norm graded PASS on top in w89g (vs sig6 and vs exact, 44f each, 0 non-finite):
+#   esmf_512 (44f vs sig6):  PASS (dockq -0.0152, lddt -0.0021, plddt +0.0013, 0/11 > A/A floor, docking 32->31/44)
+#   esmf_full (44f vs sig6): PASS (dockq -0.0003, lddt +0.0005, plddt -0.0001, pose 0.577 A, docking 33->33/44,
+#                                  med 49.852 -> 48.493 s -2.73%, mean 51.818 -> 50.635 s -2.28%)
+#   w89b clean ABBA (1000 MHz WH): esmf512 15.353 -> 15.016 s (-2.20%).
 _WH_FULL_NORMAL_EXTRA = (
     "+trimul_t1_or+trimul_t1_wstream+trimul_t1_il4+trimul_t1_fgate"
     "+trimul_t1b8+trimul_t1b8_il16+trimul_sig6"
+    "+pair_trans_pb+pair_trans_pb_wh_norm"
 )
 # lm_gate_ng keeps the 6B's SwiGLU gate on binary_ng in both modes (esmc._lm_gate_legacy, on for Wormhole elsewhere):
 # the legacy multiply is graded on ESMC's embeddings (6B pcc vs fp32 -0.00002 / +0.00001), not yet on a fold.

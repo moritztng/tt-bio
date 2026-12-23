@@ -1781,10 +1781,11 @@ class SwiGLUFFN(_MMLin, Module):
             )
         w12_pb, w3_pb = self._ptpb
         if wh:
+            wh_cfg = PTPB.C256_WH_NORM_CFG if T.lever("pair_trans_pb_wh_norm") else PTPB.C256_WH_CFG
             return PTPB.pair_trans_pb(
                 x, w12_pb, w3_pb, self.norm_weight, self.norm_bias, tuple(T.COMPUTE_GRID_MAIN),
                 fidelity=ttnn.MathFidelity.HiFi2, eps=1e-5, resid=True, pb=None, lofi=False,
-                **PTPB.C256_WH_CFG,
+                **wh_cfg,
             )
         cfg = dict(PTPB.C256_B8_CFG)
         if T.lever("pair_trans_pb_lofi"):

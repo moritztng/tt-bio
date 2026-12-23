@@ -79,6 +79,21 @@ C256_B8_CFG = dict(
 # centered variance, act8=0 bf16 activations, b_mode=0, j_chunk=16, fc3_sep=0, r_pace=4, bfp8_precise=False).
 # Promoted after w70i/w70m/w70k/w70n: 4/4 fast-bar PASS (11x5=55 pairs each, 0 non-finite); 1000 MHz WH ABBA
 # ef2f-512 7.851->7.739 s (-1.43%), ef2f-1280 47.856->46.950 s (-1.89%), esmf-512 13.028->12.923 s (-0.81%).
+# Verified Wormhole normal-mode C_Z=256 C_H=1024 bfp8-weights config (w89g/w89b fc3h3, r_pace=1):
+# fp32 intermediates (inter_bf16=0), bfp8_precise=True, HiFi4 LN/mean, HiFi2 fc1/fc2/gate, HiFi3 fc3,
+# b_mode=1, mb=2. Graded PASS on full esmfold2 normal mode only (esmfold2-fast stays excluded):
+#   w89g-esmf512-fc3h3 vs sig6 (44f): PASS (dockq -0.0152, lddt -0.0021, plddt +0.0013, 0/11 > A/A floor, docking 32->31/44)
+#   w89g-esmffull-fc3h3 vs sig6 (44f): PASS (dockq -0.0003, lddt +0.0005, plddt -0.0001, pose 0.577 A, docking 33->33/44, med 49.852->48.493 s -2.73%)
+#   w89b clean ABBA (1000 MHz WH): esmf512 15.353->15.016 s (-2.20%), ef2f512 10.677->10.452 s (-2.11%), ef2f1280 65.659->64.823 s (-1.27%).
+C256_WH_NORM_CFG = dict(
+    cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=1, w_mcast=True,
+    b_mode=1, fc3_sep=0, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=0,
+    act8=0, bfp8_precise=True,
+    gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi3", mean_fid="HiFi4",
+    ln_fid="HiFi4", ln_rfid="HiFi4", ln_qfid="HiFi4", ln_cfid="HiFi4", ln_gfid="HiFi4",
+)
+
+
 C256_WH_CFG = dict(
     cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=4, w_mcast=True,
     b_mode=0, fc3_sep=0, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=1,

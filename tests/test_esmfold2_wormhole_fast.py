@@ -103,10 +103,11 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     full_normal = rt.fold_levers(False, full=True).split("+")
     assert len(full_normal) == len(set(full_normal))
     wh_full_only = ("trimul_t1_or", "trimul_t1_wstream", "trimul_t1_il4", "trimul_t1_fgate",
-                    "trimul_t1b8", "trimul_t1b8_il16", "trimul_sig6")
+                    "trimul_t1b8", "trimul_t1b8_il16", "trimul_sig6",
+                    "pair_trans_pb", "pair_trans_pb_wh_norm")
     assert all((n in full_normal) is wormhole for n in wh_full_only)
     assert all(n not in normal_set for n in wh_full_only)
-    assert "pair_trans_pb" not in full_normal and "pair_trans_pb" not in normal_set
+    assert "pair_trans_pb_wh_norm" not in fast_set
     assert ("trimul_bres_wh_dram" in fast_set) is wormhole
     assert ("trimul_bres_wh_dram" in normal_set) is wormhole
     # Blackhole's --fast group (_BH_FAST_EXTRA). It passed the fast bar on both accuracy sets, 11 complexes x
