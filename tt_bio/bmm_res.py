@@ -472,9 +472,19 @@ def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> d
     if callable(cfg):
         import inspect
         if "out_dtype" in inspect.signature(cfg).parameters:
-            return {**base, **cfg(transpose_a, transpose_b, out_dtype=out_dtype)}
-        return {**base, **cfg(transpose_a, transpose_b)}
-    return {**base, **cfg}
+            res = {**base, **cfg(transpose_a, transpose_b, out_dtype=out_dtype)}
+        else:
+            res = {**base, **cfg(transpose_a, transpose_b)}
+    else:
+        res = {**base, **cfg}
+    if is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16 and transpose_a and not transpose_b:
+        if shp == (1, 512, 512, 512) and out_dtype == ttnn.bfloat16 and env_flag("TT_BIO_BRES_WH_AMC512", False):
+            # S25 .111 (max_abs=0.0): 5.1021 -> 4.1708 ms (1.223x)
+            return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
+        if shp == (1, 384, 512, 512) and out_dtype == ttnn.bfloat8_b and env_flag("TT_BIO_BRES_WH_AMC384", False):
+            # S25 .111 (max_abs=0.0): 3.1571 -> 3.1026 ms (1.018x)
+            return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 4, "row_rot": True}
+    return res
 def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
     v = v.strip().lower()
     if not v or v in ("0", "false", "no", "off"):

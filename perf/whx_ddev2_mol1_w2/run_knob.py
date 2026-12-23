@@ -79,6 +79,17 @@ def _dump_stats() -> None:
         ("tt_bio.dit_mcast", "STATS_QKVG_WHY"),
         ("tt_bio.dit_mcast", "STATS_FUSED"),
         ("tt_bio.pair_swiglu_ws", "STATS"),
+        ("tt_bio.opm_fused", "STATS"),
+        ("tt_bio.opm_fused", "CHUNKED_STATS"),
+        ("tt_bio.pwa_heads", "STATS"),
+        ("tt_bio.tenstorrent", "PWA_KERNEL_STATS"),
+        ("tt_bio.tenstorrent", "OPM_JOIN_PARTS_STATS"),
+        ("tt_bio.trimul_tail", "T1_STATS"),
+        ("tt_bio.trimul_tail", "T1_WHY"),
+        ("tt_bio.trimul_tail", "T2_STATS"),
+        ("tt_bio.trimul_tail", "T2PK_STATS"),
+        ("tt_bio.trimul_tail", "T2PK_WHY"),
+        ("tt_bio.bmm_res", "STATS"),
     ):
         try:
             mod = importlib.import_module(mod_name)

@@ -16310,13 +16310,14 @@ class AttentionPairBias(Module):
                 )
                 if _res_aqg is not None:
                     qkv, g_pre = _res_aqg
-            _qkvg_common = (self.token_dit and _B2_TOKEN_DIT_SDPA and bias_precomputed
-                            and seq_mask is None and lever("dit_qkvf")
-                            and cat_w is not None and z is not None
-                            and not self.kq_norm and not self._raw_fp32()
-                            and int(z.shape[-1]) == int(s.shape[-2]))
-            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64") and _qkvg_common
-            _qkvg_bh = not is_wormhole() and lever("dit_qkvg_104") and _qkvg_common
+            _qkvg_bh = (not is_wormhole() and lever("dit_qkvg_104")
+                        and self.token_dit and _B2_TOKEN_DIT_SDPA and bias_precomputed
+                        and seq_mask is None and lever("dit_qkvf")
+                        and cat_w is not None and z is not None
+                        and not self.kq_norm and not self._raw_fp32()
+                        and int(z.shape[-1]) == int(s.shape[-2]))
+            _qkvg_wh = (is_wormhole() and lever("dit_qkvg_64")
+                        and cat_w is not None and not self.kq_norm and not self._raw_fp32())
             _qkvg_l1_fits = (tok_qkv_l1 and _l1_fits(
                 _padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                 1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
