@@ -53,7 +53,8 @@ void kernel_main() {
                 cb_wait_front(cb_out, W);
                 uint32_t rd = get_read_ptr(cb_out);
 #ifndef BRES_NO_WRITE  // time attribution only (af2_trimul_bmm_sweep --abl)
-                for (uint32_t i = 0; i < W; ++i, rd += to) {
+                const uint32_t w_cur = (NB - n < W) ? (NB - n) : W;
+                for (uint32_t i = 0; i < w_cur; ++i, rd += to) {
 #ifdef BRES_ROT
                     const uint32_t q = r * NT + n0 + n + i + rot;
                     noc_async_write_page(row0 * NT + (q < CH ? q : q - CH), so, rd);

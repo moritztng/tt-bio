@@ -74,7 +74,7 @@ BIAS_HEADS = {"wormhole": True, "blackhole": True}
 import os as _os
 #: write HM bias directly as bfloat8_b when q/k/v/g are bfp8 and every core owns whole 16-row units (skips typecast)
 BIAS_B8 = env_flag("TT_BIO_TRIATT_LN_BIAS_B8", False)
-BIAS_B8_MULTI = False
+BIAS_B8_MULTI = env_flag("TT_BIO_TLN_BIAS_B8_MULTI", False)
 MV_CACHE = False
 _LCF_CACHE = {}
 HB8_ALLOW_L1 = True
@@ -157,7 +157,7 @@ MIN_FREE_L1 = 650_000
 #: optional bench/lever override for compute math_fidelity (None keeps caller ckc)
 LN_FIDELITY = None
 LN_OP_FID = None
-LN_MMRED_FAST = False  # opt-in: LN_MMRED + LN_FAST_MEAN + LN_FAST_VAR + LN_FUSE_RSTD on layer_norm_row
+LN_MMRED_FAST = env_flag("TT_BIO_TLN_MMRED_FAST", False)  # opt-in: LN_MMRED + LN_FAST_MEAN + LN_FAST_VAR + LN_FUSE_RSTD on layer_norm_row
 
 
 def _reject(why, x):

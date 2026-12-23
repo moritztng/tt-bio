@@ -31,12 +31,23 @@ void kernel_main() {
     constexpr bool SAME_AB = get_compile_time_arg_val(7);
     const uint32_t count = get_arg_val<uint32_t>(1);
     const uint32_t tail_rc = get_arg_val<uint32_t>(4);
+#ifdef BRES_OG_REM
+    // Split widths like 5 (4+1), 6 (4+2), 9 (4+4+1), 10 (4+4+2), and 3 (3) avoid falling back to OG=1/2.
+    // The trailing partial group is still reserved/pushed in OG-tile slots so cb_out never wraps mid-slot.
+    constexpr uint32_t OG = NT >= 4 ? 4 : NT;
+    constexpr uint32_t OG_REM = NT >= 4 ? (NT % 4) : 0;
+    constexpr uint32_t N_MAIN = NT - OG_REM;
+#else
     constexpr uint32_t OG = NT % 4 == 0 ? 4 : (NT % 2 == 0 ? 2 : 1);
+    constexpr uint32_t OG_REM = 0;
+    constexpr uint32_t N_MAIN = NT;
+#endif
     constexpr uint32_t cb_a = 0, cb_b = 1, cb_a_raw = 2, cb_b_raw = 3, cb_out = 16;
     if (count == 0 && tail_rc == 0) {
         return;
     }
     mm_block_init(cb_a, cb_b, cb_out, TB, OG, 1, KT);
+    bool need_og_reinit = false;
     auto run_unit = [&](uint32_t rc) {
         if constexpr (BG > 0) {
             // B8: repack b[c] into the resident c_1 as bfp8 through dest, in arrival order.
@@ -61,6 +72,7 @@ void kernel_main() {
             cb_push_back(cb_b, KT * NT);
             reconfig_data_format_srca(cb_b_raw, cb_b);
             mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
+            need_og_reinit = false;
             PACK((pack_reconfig_data_format(cb_out)));
         }
         cb_wait_front(cb_b, KT * NT);
@@ -125,10 +137,16 @@ void kernel_main() {
                     reconfig_data_format_srca(cb_a_raw, cb_b);
                 }
                 mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
+                need_og_reinit = false;
                 PACK((pack_reconfig_data_format(cb_out)));
                 cb_wait_front(cb_a, BRES_TA_RB * KT);
                 for (uint32_t dr = 0; dr < nr; ++dr) {
-                    for (uint32_t n = 0; n < NT; n += OG) {
+                    if constexpr (OG_REM > 0) {
+                        if (need_og_reinit) {
+                            mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
+                        }
+                    }
+                    for (uint32_t n = 0; n < N_MAIN; n += OG) {
                         tile_regs_acquire();
 #ifndef BRES_NO_MM
                         for (uint32_t k = 0; k < KT; ++k) {
@@ -141,6 +159,22 @@ void kernel_main() {
                         pack_tile_block(0, cb_out, OG);
                         tile_regs_release();
                         cb_push_back(cb_out, OG);
+                    }
+                    if constexpr (OG_REM > 0) {
+                        mm_block_init_short(cb_a, cb_b, TB, OG_REM, 1, KT);
+                        tile_regs_acquire();
+#ifndef BRES_NO_MM
+                        for (uint32_t k = 0; k < KT; ++k) {
+                            matmul_block(cb_a, cb_b, dr * KT + k, k * NT + N_MAIN, 0, TB, OG_REM, 1, KT);
+                        }
+#endif
+                        tile_regs_commit();
+                        cb_reserve_back(cb_out, OG);
+                        tile_regs_wait();
+                        pack_tile_block(0, cb_out, OG_REM);
+                        tile_regs_release();
+                        cb_push_back(cb_out, OG);
+                        need_og_reinit = true;
                     }
                 }
                 cb_pop_front(cb_a, BRES_TA_RB * KT);
@@ -176,10 +210,15 @@ void kernel_main() {
                         reconfig_data_format_srca(cb_a_raw, cb_b);
                     }
                     mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
+                    need_og_reinit = false;
                     PACK((pack_reconfig_data_format(cb_out)));
+                } else if constexpr (OG_REM > 0) {
+                    if (need_og_reinit) {
+                        mm_block_init_short(cb_a, cb_b, TB, OG, 1, KT);
+                    }
                 }
                 cb_wait_front(cb_a, KT);
-                for (uint32_t n = 0; n < NT; n += OG) {
+                for (uint32_t n = 0; n < N_MAIN; n += OG) {
                     tile_regs_acquire();
 #ifndef BRES_NO_MM  // time attribution only (af2_trimul_bmm_sweep --abl)
                     for (uint32_t k = 0; k < KT; ++k) {
@@ -192,6 +231,22 @@ void kernel_main() {
                     pack_tile_block(0, cb_out, OG);
                     tile_regs_release();
                     cb_push_back(cb_out, OG);
+                }
+                if constexpr (OG_REM > 0) {
+                    mm_block_init_short(cb_a, cb_b, TB, OG_REM, 1, KT);
+                    tile_regs_acquire();
+#ifndef BRES_NO_MM
+                    for (uint32_t k = 0; k < KT; ++k) {
+                        matmul_block(cb_a, cb_b, k, k * NT + N_MAIN, 0, TB, OG_REM, 1, KT);
+                    }
+#endif
+                    tile_regs_commit();
+                    cb_reserve_back(cb_out, OG);
+                    tile_regs_wait();
+                    pack_tile_block(0, cb_out, OG_REM);
+                    tile_regs_release();
+                    cb_push_back(cb_out, OG);
+                    need_og_reinit = true;
                 }
                 cb_pop_front(cb_a, KT);
             }

@@ -82,7 +82,7 @@ ZIN_EARLY = True  # issue z_in(nb) DRAM reads right after cb_z_out(nb-1) arrives
 KV_TRID = True  # forward K/V over KV-chain with TRID_KV=1 so flush never waits on TRID_ZOUT (BH only)
 EXP_CONT = True  # continuous multi-tile SFPLOADMACRO EXP without inter-tile CFG/drain stalls (BH only)
 FAST_RECIP = 0  # 0=stock 2-NR compat, 1=BH SFPARECIP+1-NR 2-row continuous, 2=SFPARECIP+2-NR
-GATE_LUT2 = False  # opt-in: SFPLUTFP32 LUT2 sigmoid*o (256 cyc/tile vs 616 degree-6 poly)
+GATE_LUT2 = env_flag("TT_BIO_TRIATT_GATE_LUT2", False)  # opt-in: SFPLUTFP32 LUT2 sigmoid*o (256 cyc/tile vs 616 degree-6 poly)
 # 1 is off by default although its float64 relative error on the op is strictly lower than the stock reciprocal
 # on all 12 smoke shapes: on the 512-token ground-truth grade (44 paired folds, state/bzg/KLSDPA2.md) it costs
 # DockQ -0.0062 CI [-0.0139, -0.0007] and TM -0.0069 CI [-0.0148, -0.0006], both excluding zero. A lower
