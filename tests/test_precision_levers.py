@@ -247,10 +247,12 @@ def test_boltz2_mode_sets_name_only_known_levers():
                  "trimul_t1_il4g", "trimul_t1_wstream", "trimul_t2_wmc", "atom_mod", "atom_trans_gres",
                  "atom_dit_fuse", "opm_fused", "dit_gres", "dit_gres_m2", "dit_gres_n3",
                  "dit_act_l1_tok", "dit_cond_l1_b1", "dit_fc12g_b2a_96", "pair_trans_pb",
-                 "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16"}
+                 "triatt_tail_wh_noc", "pair_ln", "pair_ln_hm", "apb_qkvf_bf16",
+                 "dit_gres_64", "dit_qkvg_64", "dit_qkvg_sig", "dit_fc12g_b2a_64",
+                 "dit_fc12g_fpu", "ws_lut2", "triatt_ln_w8"}
     assert B.WH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_FAST - B.LEVERS_FAST == wh_common | {
         "opm_b8cfg", "trimul_t1b8", "trimul_t1g8", "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
-        "dit_fc123g"}
+        "dit_fc123g", "dit_mask8"}
     assert B.WH_LEVERS_NORMAL <= set(T.LEVERS) | T.UNGRADED_LEVERS and B.WH_LEVERS_NORMAL - B.LEVERS_NORMAL == wh_common | {
         "triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "trimul_t2", "trimul_t1", "transition_b8",
         "dit_fc123g"}
@@ -277,6 +279,22 @@ def test_boltz2_mode_sets_name_only_known_levers():
     assert B.BH_LEVERS_FAST - (B.BH_LEVERS_NORMAL - B._B2_BH_FAST_DROP) == B._B2_BH_FAST_EXTRA
     assert B._B2_BH_FAST_DROP == {"dit_qkvg_104"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
+
+
+def test_boltz2_wh_fast_knobs_guardrails():
+    import importlib
+    import tt_bio.boltz2 as B
+
+    forbidden_substrings = ("LOFI", "OUT_Z8", "PACK_D2H", "T1_FG_", "PF_TRACE", "MSA_TRACE", "CONF_PF_TRACE")
+    for mod_name, attr, value in B._B2_WH_FAST_KNOBS:
+        for bad in forbidden_substrings:
+            assert bad not in attr.upper(), f"forbidden WH knob {mod_name}.{attr}"
+        assert value != "LoFi", f"LoFi value in WH knob {mod_name}.{attr}"
+        obj = importlib.import_module(f"tt_bio.{mod_name}")
+        for part in attr.split("__")[:-1]:
+            obj = getattr(obj, part)
+        assert hasattr(obj, attr.split("__")[-1]), f"missing attr {mod_name}.{attr}"
+
 
 
 def test_pxdesign_wormhole_set_names_only_known_levers():
