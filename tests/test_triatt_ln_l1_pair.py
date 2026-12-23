@@ -167,5 +167,3 @@ def test_plain_bias_excluded_from_l1_outs(monkeypatch):
                             mk([128, 32 * 17]), ("hifi2",), 4, 32, 4, (11, 10),
                             transposed=True, bias_heads=True) == "ok"
     assert alloc_mcs[4] == ([512, 512, 4], L.ttnn.DRAM_MEMORY_CONFIG)
-
-
