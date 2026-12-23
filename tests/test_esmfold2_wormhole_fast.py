@@ -159,7 +159,10 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     orig_t2pk_rot = trimul_tail.T2PK_ROT
     orig_lm_cf = rt.WH_LM_COMB_FOLD
     with rt.fold_scope(True):
-        assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
+        assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 8}
+        assert trimul_tail.T1_GOUT_FL == 4
+        assert trimul_tail.T1_FGD == 4
+        assert trimul_tail.T1_ZPRE == 4
         assert trimul_tail.T1_LN_FUSED == 3
         assert trimul_tail.T2_LN_FUSED == 3
         assert rt.EF2_INJECT_FUSE is True
