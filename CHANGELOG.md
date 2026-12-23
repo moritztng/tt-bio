@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-23
+
 ### Added
 - **Opt-in Blackhole `trimul_t2pk` v3 lever `t2_bh_v3`** (`rfn-bh-t2-v3`; in `LEVERS`, `UNGRADED_LEVERS`,
   and `TRAIN_DROPS` only, zero changes to `BH_*`, `WH_*`, `NORMAL_LEVERS`, or `FAST_LEVERS`): bundles
