@@ -69,6 +69,11 @@
 #if defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
     defined(TRIATT_STREAMING) && (TAIL_STREAMING == 4)
 #ifdef TRISC_PACK
+#ifdef ARCH_BLACKHOLE
+constexpr uint32_t ST_V4_CFG_STALL = ckernel::p_stall::CFGEXU;
+#else
+constexpr uint32_t ST_V4_CFG_STALL = ckernel::p_stall::MATH;
+#endif
 template <uint32_t Sq_chunk_t>
 inline void st_v4_pack_recip_block() {
     using namespace ckernel;
@@ -78,7 +83,7 @@ inline void st_v4_pack_recip_block() {
     // to hide MAD latency, with continuous DST stepping across all Sq_chunk_t tiles (no per-tile CFG stalls).
     // Softmax row-sum >= 1.0 always (exp(max - max) = 1.0), so no 0/inf/NaN guard is needed.
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base);
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, ST_V4_CFG_STALL);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
     const sfpi::vFloat two = 2.0f;
 #pragma GCC unroll 0
@@ -131,7 +136,7 @@ inline void st_v4_pack_recip_block() {
 #else
     for (uint32_t j = 0; j < Sq_chunk_t; ++j) {
         TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (j << 6) + base);
-        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+        TTI_STALLWAIT(p_stall::STALL_SFPU, ST_V4_CFG_STALL);
 #pragma GCC unroll 0
         for (int face = 0; face < 2; ++face) {
             constexpr bool recip_approx = (TAIL_MATH_APPROX != 0);
