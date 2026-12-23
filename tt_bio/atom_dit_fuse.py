@@ -58,7 +58,7 @@ def _mem_tag(t) -> int:
     return 1 if t.memory_config().buffer_type == ttnn.BufferType.L1 else 0
 
 
-def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: int, lead_t: int, cond_rows: int, fidelity, sc_k=None, sh_k=None):
+def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: int, lead_t: int, cond_rows: int, fidelity, sc_k=None, sh_k=None, seq_dual: bool = False):
     dev = a.device()
     g = dev.compute_with_storage_grid_size()
     gx, gy = g.x, g.y
@@ -119,6 +119,7 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
 
     dual = sc_k is not None and sh_k is not None
     q_defs = [("DUAL_ADALN", "1")] if dual else []
+    c_defs = q_defs + ([("SEQ_DUAL_ADALN", "1")] if (dual and seq_dual) else [])
     q_acc = acc(a) + acc(sc) + acc(sh) + (acc(sc_k) + acc(sh_k) if dual else [])
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "adaln_qkvg_reader.cpp"), source_type=src, core_ranges=core_grid,
@@ -130,7 +131,7 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "adaln_qkvg_compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt],
-        runtime_args=cp, defines=q_defs,
+        runtime_args=cp, defines=c_defs,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
     )
     writer = ttnn.KernelDescriptor(
@@ -145,9 +146,10 @@ def _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B: int, K: int, D: in
 
 
 def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
-               out_mc, compute_kernel_config=None, sc_k=None, sh_k=None):
+               out_mc, compute_kernel_config=None, sc_k=None, sh_k=None, seq_dual: bool = False):
     """Run fused Attention AdaLN + framed Q|K|V + G projection. Returns `(qkv_frame, g_out)`.
-    When `sc_k`/`sh_k` are provided, applies separate Q/G and K/V AdaLN modulations sharing one LN(x) pass."""
+    When `sc_k`/`sh_k` are provided, applies separate Q/G and K/V AdaLN modulations sharing one LN(x) pass
+    (or sequential `kv = AdaLN(q_norm)` when `seq_dual=True`)."""
     dual = sc_k is not None and sh_k is not None
     dev = a.device()
     lead_t = lead // TILE
@@ -161,11 +163,11 @@ def adaln_qkvg(a, sc, sh, w_qkvg, qb_rep, B: int, K: int, D: int, lead: int,
     g = dev.compute_with_storage_grid_size()
     m_tags = (_mem_tag(a), _mem_tag(sc), _mem_tag(sh), _mem_tag(sc_k) if dual else -1, _mem_tag(sh_k) if dual else -1,
               _mem_tag(qkv_out), _mem_tag(g_out))
-    key = (device_generation(), B, K, D, lead_t, cond_rows, dual, str(fid), str(w_qkvg.dtype), m_tags, g.x, g.y)
+    key = (device_generation(), B, K, D, lead_t, cond_rows, dual, bool(dual and seq_dual), str(fid), str(w_qkvg.dtype), m_tags, g.x, g.y)
     e = _CACHE_QKV.get(key)
     if e is None:
         e = _CACHE_QKV[key] = _build_qkvg(a, sc, sh, w_qkvg, qb_rep, qkv_out, g_out, B, K, D, lead_t, cond_rows, fid,
-                                          sc_k=sc_k, sh_k=sh_k)
+                                          sc_k=sc_k, sh_k=sh_k, seq_dual=bool(dual and seq_dual))
     reader, _, writer = e["kernels"]
     reader.common_runtime_args = ([a.buffer_address(), sc.buffer_address(), sh.buffer_address(),
                                    sc_k.buffer_address(), sh_k.buffer_address()] if dual

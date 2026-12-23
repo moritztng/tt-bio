@@ -1867,6 +1867,152 @@ class AtomTransformer(_KeyedWeights, Module):
             memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
         return memo[ctb]
 
+    def _adf_weights(self, b, w_dt):
+        """Device weights for `atom_dit_fuse` on block `b`, uploaded lazily (never during trace capture)."""
+        cache = self.__dict__.setdefault("_adf_w", _T.LazyWeights())
+        key = (b, str(w_dt))
+        wf = cache.get(key)
+        if wf is not None:
+            return wf
+        if _T.CAPTURING[0]:
+            return None
+        apb, ctb = self._prefixes(b)
+        w = self._w
+        # Check expected AtomTransformer shapes (D=128, hidden=256).
+        if (tuple(w[ctb + "linear_nobias_a1.weight"].shape) != (256, 128)
+                or tuple(w[ctb + "linear_nobias_a2.weight"].shape) != (256, 128)
+                or tuple(w[ctb + "linear_nobias_b.weight"].shape) != (128, 256)):
+            return None
+        dev = self.device
+        up = lambda t, dt=w_dt: ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, device=dev, dtype=dt)
+        wf = cache[key] = {
+            "w_qkvg": up(torch.cat([
+                w[apb + "attention.linear_q.weight"],
+                w[apb + "attention.linear_k.weight"],
+                w[apb + "attention.linear_v.weight"],
+                w[apb + "attention.linear_g.weight"],
+            ], dim=0).t()),
+            "qb_rep": up(w[apb + "attention.linear_q.bias"].unsqueeze(0).expand(32, -1), ttnn.bfloat16),
+            # post_trans_compute.cpp TWO_PROD computes DST0 * silu(DST1): pack [a2, a1] so a1 gets silu.
+            "w12": up(torch.cat([
+                w[ctb + "linear_nobias_a2.weight"],
+                w[ctb + "linear_nobias_a1.weight"],
+            ], dim=0).t()),
+            "wo": (up(w[apb + "attention.linear_o.weight"].t())
+                   if w_dt == ttnn.bfloat8_b else self._w_tt(apb + "attention.linear_o.weight")),
+            "wb2a": (up(w[ctb + "linear_nobias_b.weight"].t())
+                     if w_dt == ttnn.bfloat8_b else self._w_tt(ctb + "linear_nobias_b.weight")),
+        }
+        return wf
+
+    def _adf_terms(self, terms, N, NP):
+        """Pad `cond_terms` to `(1, NP, 128)` and apply sigmoid to scales/gates once per fold for `atom_dit_fuse`."""
+        memo = self.__dict__.setdefault("_adf_terms_memo", {})
+        key = (id(terms), N, NP)
+        hit = memo.get(key)
+        if hit is not None and hit[0] is terms:
+            return hit[1]
+        if _T.CAPTURING[0]:
+            return None
+        for _, old in memo.values():
+            for d in old:
+                for v in d.values():
+                    if isinstance(v, tuple):
+                        for t in v:
+                            ttnn.deallocate(t)
+                    else:
+                        ttnn.deallocate(v)
+        memo.clear()
+
+        def prep(t, do_sig=False):
+            x = ttnn.pad(t, [[0, 0], [0, NP - N], [0, 0]], 0.0) if NP != N else t
+            own = (x is not t) and (x.buffer_address() != t.buffer_address())
+            if do_sig:
+                y = ttnn.sigmoid(x, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                if own:
+                    ttnn.deallocate(x)
+                return y
+            if not own:
+                return ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return x
+
+        out = []
+        for tb in terms:
+            out.append({
+                "a": (prep(tb["a"][0], True), prep(tb["a"][1], False)),
+                "kv": (prep(tb["kv"][0], True), prep(tb["kv"][1], False)),
+                "ctb": (prep(tb["ctb"][0], True), prep(tb["ctb"][1], False)),
+                "gate": prep(tb["gate"], True),
+                "cg": prep(tb["cg"], True),
+            })
+        memo[key] = (terms, out)
+        return out
+
+    def _try_atom_dit_fuse(self, a, terms, bias_cache, N, NP, M):
+        """Opt-in `atom_dit_fuse` path for Protenix bf16 AtomTransformer (`SEQ_DUAL_ADALN` + `TWO_PROD`)."""
+        if not (_T.lever("atom_dit_fuse") and self.dtype == ttnn.bfloat16 and _ATOM_SUPERSET
+                and self._sdpa and self._tile_heads and self._kvwin
+                and terms is not None and bias_cache is not None
+                and self.N_HEADS == 4 and self.HEAD_DIM == 32 and self.N_QUERIES == 32
+                and int(a.shape[-1]) == 128 and a.dtype == ttnn.bfloat16):
+            return None
+        adf_b8 = env_flag("TT_BIO_ATOM_DIT_B8", False)
+        w_dt = ttnn.bfloat8_b if adf_b8 else ttnn.bfloat16
+        wfs = [self._adf_weights(b, w_dt) for b in range(self.n_blocks)]
+        if any(wf is None for wf in wfs):
+            return None
+        ft = self._adf_terms(terms, N, NP)
+        if ft is None:
+            return None
+        from . import atom_dit_fuse as _adf, sdpa_generic as _sg
+        nb = NP // self.N_QUERIES
+        lead, W = self._superset()
+        H, dh = self.N_HEADS, self.HEAD_DIM
+        if env_flag("TT_BIO_ATOM_LIN_LOFI", False):
+            lin_ckc = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+                fp32_dest_acc_en=True, packer_l1_acc=True)
+        elif env_flag("TT_BIO_ATOM_LIN_HIFI2", True):
+            lin_ckc = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+                fp32_dest_acc_en=True, packer_l1_acc=True)
+        else:
+            lin_ckc = self.compute_kernel_config
+        sdpa_ckc = _ATOM_SDPA_CKC if env_flag("TT_BIO_ATOM_SDPA_BF16", True) else _ATOM_SDPA32_CKC
+        gs = self.device.compute_with_storage_grid_size()
+        out_mc = ttnn.DRAM_MEMORY_CONFIG
+        x = ttnn.pad(a, [[0, 0], [0, NP - N], [0, 0]], 0.0) if NP != N else a
+        own_x = (x is not a) and (x.buffer_address() != a.buffer_address())
+        for b in range(self.n_blocks):
+            wf = wfs[b]
+            tb = ft[b]
+            zs = bias_cache[0][b]
+            qkv, g_out = _adf.adaln_qkvg(
+                x, tb["a"][0], tb["a"][1], wf["w_qkvg"], wf["qb_rep"],
+                M, nb, 128, lead, out_mc, lin_ckc,
+                sc_k=tb["kv"][0], sh_k=tb["kv"][1], seq_dual=True)
+            o = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([M, 1, nb * self.N_QUERIES, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, out_mc)
+            _sg.sdpa(self.device, qkv, qkv, qkv, zs, o, self.N_QUERIES, W, (gs.x, gs.y),
+                     sdpa_ckc, dh ** -0.5, atom_frame=(nb, W, lead, H))
+            ttnn.deallocate(qkv)
+            a_out = _adf.post_sdpa_trans(
+                o, g_out, x, tb["gate"], tb["ctb"][0], tb["ctb"][1], tb["cg"],
+                wf["wo"], wf["w12"], wf["wb2a"], M, nb, 128, out_mc, lin_ckc, two_prod=True)
+            ttnn.deallocate(o)
+            ttnn.deallocate(g_out)
+            if own_x:
+                ttnn.deallocate(x)
+            x = ttnn.reshape(a_out, (M, NP, 128))
+            own_x = True
+        ATOM_SUPERSET_STATS[0] += self.n_blocks
+        if NP != N:
+            y = ttnn.slice(x, [0, 0, 0], [M, N, 128])
+            if y.buffer_address() != x.buffer_address():
+                ttnn.deallocate(x)
+            return y
+        return x
+
     def __call__(self, a, s, p, mask_trunked, bias_cache=None, multiplicity=1, terms=None):
         """a,s: (1,N,c_atom) at M=1, (M,N,c_atom) at M>1; p: (nb,nq,nk,c_atompair) shared;
         mask_trunked: (nb,nq,nk) host. bias_cache = optional (per-block z_pre, pad_bias)
@@ -1879,6 +2025,9 @@ class AtomTransformer(_KeyedWeights, Module):
         N = a.shape[1] if multiplicity == 1 else a.shape[1]
         NP = ((N + self.N_QUERIES - 1) // self.N_QUERIES) * self.N_QUERIES
         if _ATOM_SUPERSET:
+            fused = self._try_atom_dit_fuse(a, terms, bias_cache, N, NP, multiplicity)
+            if fused is not None:
+                return fused
             # One path for every M: the superset bias is (1 or M, H*nb, nq, W) and broadcasts
             # over the samples in the score add, and only s needs a real M dim (AdaLN).
             s_m = s if (terms is not None or s.shape[0] == multiplicity) else ttnn.to_layout(
