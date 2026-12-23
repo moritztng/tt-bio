@@ -231,7 +231,8 @@ RFD3Sampler.sample = _timed
 
 def fold(tag, seed):
     specs = json.loads(pathlib.Path(FIXTURE).read_text())
-    out_dir = "/tmp/gap_screen_%s_%s_%d" % (ARM, tag, os.getpid())   # parallel jobs of one arm share a box
+    arm_tag = ARM if len(ARM) <= 100 else "%s_%s" % (ARM[:60], hashlib.sha1(ARM.encode()).hexdigest()[:12])
+    out_dir = "/tmp/gap_screen_%s_%s_%d" % (arm_tag, tag, os.getpid())   # parallel jobs of one arm share a box
     shutil.rmtree(out_dir, ignore_errors=True)
     WALL.clear()
     HOST.clear()
