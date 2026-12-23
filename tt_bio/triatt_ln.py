@@ -595,7 +595,7 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     ws = False
     ws_bufs = 1
     ws_mb = 2
-    if (W_STREAM and hm and cols and nq == 4 * H and H > 0 and H % 4 == 0
+    if (W_STREAM and hm and cols and nq == 4 * H and H > 0 and H % 2 == 0
             and int(w.padded_shape[-1]) // TILE == 4 * H + 1
             and w.dtype == ttnn.bfloat8_b and BIAS_B8 and not b_l1 and grid[0] * grid[1] > 1
             and not (transposed and x.dtype != ttnn.bfloat16 and not TR_B8)):

@@ -337,6 +337,7 @@ void kernel_main() {
             }
         } else {
 #if W_STREAM
+            constexpr uint32_t WS_SBW = (WS_H % SBW == 0) ? SBW : ((WS_H % 2 == 0) ? 2 : 1);
             for (uint32_t c = 0; c < 4; ++c) {
                 const uint32_t cw = (c == 3) ? WS_WC : WS_H;
                 cb_wait_front(w_cb, Kt * WS_WC);
@@ -369,19 +370,19 @@ void kernel_main() {
                     cb_pop_front(bias_cb, B);
                     cb_push_back(tt::CBIndex::c_4, B);
                 }
-                mm_block_init_short(xn_cb, w_cb, false, SBW, 1, Kt);
+                mm_block_init_short(xn_cb, w_cb, false, WS_SBW, 1, Kt);
                 reconfig_data_format(w_cb, xn_cb);
                 pack_reconfig_data_format(out_cb);
                 for (uint32_t b = 0; b < B; ++b) {
                     cb_reserve_back(out_cb, WS_H);
-                    for (uint32_t n0 = 0; n0 < WS_H; n0 += SBW) {
+                    for (uint32_t n0 = 0; n0 < WS_H; n0 += WS_SBW) {
                         tile_regs_acquire();
                         for (uint32_t k = 0, i1 = n0; k < Kt; ++k, i1 += cw) {
-                            matmul_block(xn_cb, w_cb, b * Kt + k, i1, 0, false, SBW, 1, Kt);
+                            matmul_block(xn_cb, w_cb, b * Kt + k, i1, 0, false, WS_SBW, 1, Kt);
                         }
                         tile_regs_commit();
                         tile_regs_wait();
-                        for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, out_cb, n0 + i);
+                        for (uint32_t i = 0; i < WS_SBW; ++i) pack_tile<true>(i, out_cb, n0 + i);
                         tile_regs_release();
                     }
                     cb_push_back(out_cb, WS_H);
