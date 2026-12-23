@@ -41,7 +41,7 @@ def sample_aiclk(chip: int) -> int:
 
 
 def torch_ref(a: torch.Tensor, b: torch.Tensor, wp: torch.Tensor, g: torch.Tensor, z: torch.Tensor,
-              *, ta: bool, tb: bool, eps: float = 1e-5) -> torch.Tensor:
+              *, ta: bool, tb: bool, eps: float = 1e-5, bias: torch.Tensor | None = None) -> torch.Tensor:
     # a, b: [B, C, S, S]
     am = a.transpose(-1, -2) if ta else a
     bm = b.transpose(-1, -2) if tb else b
@@ -52,6 +52,8 @@ def torch_ref(a: torch.Tensor, b: torch.Tensor, wp: torch.Tensor, g: torch.Tenso
     var = (xc * xc).mean(dim=-1, keepdim=True)
     xn = xc * torch.rsqrt(var + eps)
     p = torch.matmul(xn, wp.float())          # [B, S, S, Cz]
+    if bias is not None:
+        p = p + bias.float()
     return z.float() + p * torch.sigmoid(g.float())
 
 
@@ -70,6 +72,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--chip", type=int, default=0)
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--bias", action="store_true", help="Test folded row-replicated bias (HAS_BIAS=1)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -94,16 +97,19 @@ def main() -> int:
         wp_h = torch.randn(Cx, Cz, generator=g_gen) * 0.05
         g_h = torch.randn(B, S, S, Cz, generator=g_gen) * 0.5
         z_h = torch.randn(B, S, S, Cz, generator=g_gen) * 0.5
-        ref = torch_ref(a_h, b_h, wp_h, g_h, z_h, ta=ta, tb=tb)
+        b_vec = (torch.randn(1, 1, 1, Cz, generator=g_gen) * 0.5) if args.bias else None
+        ref = torch_ref(a_h, b_h, wp_h, g_h, z_h, ta=ta, tb=tb, bias=b_vec)
 
         a_tt = ttnn.from_torch(a_h, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         b_tt = ttnn.from_torch(b_h, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         wp_tt = ttnn.from_torch(wp_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        bias_tt = (ttnn.from_torch(b_vec.expand(1, 1, 32, Cz).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                   if b_vec is not None else None)
         g_tt = ttnn.from_torch(g_h, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         z0_tt = ttnn.from_torch(z_h, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
         z_tt = ttnn.clone(z0_tt, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.bfloat8_b)
-        out = f.fused_bres_t2(a_tt, b_tt, wp_tt, g_tt, z_tt, transpose_a=ta, transpose_b=tb, eps=1e-5, grid=grid)
+        out = f.fused_bres_t2(a_tt, b_tt, wp_tt, g_tt, z_tt, bias=bias_tt, transpose_a=ta, transpose_b=tb, eps=1e-5, grid=grid)
         ttnn.synchronize_device(dev)
         if out is None:
             print(f"[DECLINE] {name}", flush=True)
@@ -125,7 +131,7 @@ def main() -> int:
             ttnn.synchronize_device(dev)
             c0 = sample_aiclk(args.chip)
             t0 = time.perf_counter()
-            out = f.fused_bres_t2(a_tt, b_tt, wp_tt, g_tt, z_tt, transpose_a=ta, transpose_b=tb, eps=1e-5, grid=grid)
+            out = f.fused_bres_t2(a_tt, b_tt, wp_tt, g_tt, z_tt, bias=bias_tt, transpose_a=ta, transpose_b=tb, eps=1e-5, grid=grid)
             ttnn.synchronize_device(dev)
             t1 = time.perf_counter()
             c1 = sample_aiclk(args.chip)
@@ -151,8 +157,9 @@ def main() -> int:
         results["cases"].append(row)
         print(f"[OK] {name:24s} {med_ms:7.3f} ms  aiclk={med_clk}  pcc={pcc:.6f}  rel_rms={rel_rms:.5f}  max_abs={max_abs:.4f}  finite={finite}", flush=True)
 
-        for t in (a_tt, b_tt, wp_tt, g_tt, z0_tt):
-            ttnn.deallocate(t)
+        for t in (a_tt, b_tt, wp_tt, g_tt, z0_tt, bias_tt):
+            if t is not None:
+                ttnn.deallocate(t)
 
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)

@@ -58,8 +58,9 @@ void kernel_main() {
     constexpr bool WP_MCAST = get_compile_time_arg_val(13);
     constexpr bool PERSIST_W = get_compile_time_arg_val(14);
     constexpr uint32_t P1_B_DEPTH = get_compile_time_arg_val(15);
+    constexpr bool HAS_BIAS = get_compile_time_arg_val(16);
 
-    constexpr auto a_args = TensorAccessorArgs<16>();
+    constexpr auto a_args = TensorAccessorArgs<17>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto wp_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<wp_args.next_compile_time_args_offset()>();
@@ -75,7 +76,7 @@ void kernel_main() {
     const auto ssc = TensorAccessor(sc_args, scaler_addr);
     const auto sep = TensorAccessor(ep_args, eps_addr);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, HAS_BIAS>;
     constexpr uint32_t CH_COUNT = KT_C * TILE;
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -209,6 +210,18 @@ void kernel_main() {
         // Load Wp once per chunk when not persisted in its own CB.
         if constexpr (!PERSIST_W) {
             load_wp((c0 / B_CHUNK) + 1);
+        }
+        if constexpr (HAS_BIAS) {
+            constexpr auto bias_args = TensorAccessorArgs<ep_args.next_compile_time_args_offset()>();
+            const auto sbias = TensorAccessor(bias_args, get_common_arg_val<uint32_t>(12));
+            rebind_cb_df(CB_BIAS, pool_base + PL::p2_bias_off, PL::p2_bias_sz, BF16_TILE_BYTES);
+            cb_reserve_back(CB_BIAS, NT_Z);
+            uint32_t wbi = get_write_ptr(CB_BIAS);
+            for (uint32_t p = 0; p < NT_Z; ++p, wbi += BF16_TILE_BYTES) {
+                noc_async_read_page(p, sbias, wbi);
+            }
+            noc_async_read_barrier();
+            cb_push_back(CB_BIAS, NT_Z);
         }
 
         // Stream g and z for each assigned Phase 2 Mb-row block.

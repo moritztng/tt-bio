@@ -187,12 +187,13 @@ void kernel_main() {
     constexpr uint32_t EPS_BITS = get_compile_time_arg_val(10);
     constexpr bool PERSIST_W = get_compile_time_arg_val(11);
     constexpr uint32_t P1_B_DEPTH = get_compile_time_arg_val(12);
+    constexpr bool HAS_BIAS = get_compile_time_arg_val(13);
 
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
-    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH>;
+    using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W, P1_B_DEPTH, HAS_BIAS>;
     constexpr uint32_t OG = ST % 4 == 0 ? 4 : (ST % 2 == 0 ? 2 : 1);
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
@@ -310,12 +311,19 @@ void kernel_main() {
         if constexpr (!PERSIST_W) {
             rebind_u(CB_W, PL::p2_w_off, PL::p2_w_sz, BF16_TILE_BYTES);
         }
+        if constexpr (HAS_BIAS) {
+            rebind_u(CB_BIAS, PL::p2_bias_off, PL::p2_bias_sz, BF16_TILE_BYTES);
+        }
         rebind_up(CB_P, PL::p2_p_off, PL::p2_p_sz, BF16_TILE_BYTES);
         rebind_up(CB_XC, PL::p2_p_off, MB * KT_C * FP32_TILE_BYTES, FP32_TILE_BYTES);
         rebind_p(CB_OUT, PL::p2_out_off, PL::p2_out_sz, BFP8_TILE_BYTES);
         rebind_u(CB_G, PL::p2_g_off, PL::p2_g_sz, BFP8_TILE_BYTES);
         rebind_u(CB_Z, PL::p2_z_off, PL::p2_z_sz, BFP8_TILE_BYTES);
         rebind_up(CB_LN, PL::p2_ln_off, PL::p2_ln_sz, BF16_TILE_BYTES);
+
+        if constexpr (HAS_BIAS) {
+            cb_wait_front(CB_BIAS, NT_Z);
+        }
 
         // Phase 2: t2pk (centered fp32 LN + linear_z + sigmoid(g) + resid_add).
         if constexpr (!PERSIST_W) {
@@ -534,6 +542,13 @@ void kernel_main() {
             for (uint32_t mi = 0; mi < MB; ++mi) {
                 for (uint32_t n0 = 0; n0 < NT_Z; n0 += SBW) {
                     tile_regs_acquire();
+                    if constexpr (HAS_BIAS) {
+                        reconfig_data_format_srca(CB_BIAS);
+                        copy_tile_to_dst_init_short(CB_BIAS);
+                        for (uint32_t i = 0; i < SBW; ++i) copy_tile(CB_BIAS, n0 + i, i);
+                        reconfig_data_format(CB_LN, CB_W);
+                        mm_fid::block_init_short<P2_FID>(CB_LN, CB_W, SBW, 1, KT_C);
+                    }
                     for (uint32_t k = 0; k < KT_C; ++k) {
                         mm_fid::block<P2_FID>(CB_LN, CB_W, mi * KT_C + k, k * NT_Z + n0, 0, SBW, 1, KT_C);
                     }
@@ -598,6 +613,9 @@ void kernel_main() {
             cb_pop_front(CB_G, BLK);
             cb_pop_front(CB_Z, BLK);
             cb_push_back(CB_OUT, BLK);
+        }
+        if constexpr (HAS_BIAS) {
+            cb_pop_front(CB_BIAS, NT_Z);
         }
         if constexpr (!PERSIST_W) {
             cb_pop_front(CB_W, KT_C * NT_Z);

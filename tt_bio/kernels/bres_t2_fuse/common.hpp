@@ -42,6 +42,7 @@ constexpr uint32_t CB_LN = 7;
 constexpr uint32_t CB_P = 8;
 constexpr uint32_t CB_G = 9;
 constexpr uint32_t CB_Z = 13;
+constexpr uint32_t CB_BIAS = 14;  // optional folded p_bias inside CB_POOL (Phase 2)
 constexpr uint32_t CB_XC = 16;  // aliases CB_P during Phase 2 LayerNorm (MB * KT_C fp32)
 
 constexpr uint32_t CB_SCALER = 10;
@@ -88,7 +89,7 @@ inline void rebind_cb_df(uint32_t cb_id, uint32_t base_addr_bytes, uint32_t size
 
 // Exact byte offsets inside CB_POOL for Phase 1, Retile, and Phase 2.
 template <uint32_t ST, uint32_t KT_C, uint32_t NT_Z, uint32_t MB, bool TA, bool PERSIST_W = false,
-          uint32_t P1_B_DEPTH = 2>
+          uint32_t P1_B_DEPTH = 2, bool HAS_BIAS = false>
 struct PoolLayout {
     static constexpr uint32_t SP = ST * ST;
     static constexpr uint32_t BLK = MB * NT_Z;
@@ -126,7 +127,9 @@ struct PoolLayout {
     static constexpr uint32_t p2_g_off = align_up(p2_out_off + p2_out_sz, 32);
     static constexpr uint32_t p2_z_off = align_up(p2_g_off + p2_g_sz, 32);
     static constexpr uint32_t p2_ln_off = align_up(p2_z_off + p2_z_sz, 32);
-    static constexpr uint32_t p2_total = align_up(p2_ln_off + p2_ln_sz, 32);
+    static constexpr uint32_t p2_bias_sz = HAS_BIAS ? (NT_Z * BF16_TILE_BYTES) : 0;
+    static constexpr uint32_t p2_bias_off = align_up(p2_ln_off + p2_ln_sz, 32);
+    static constexpr uint32_t p2_total = align_up(p2_bias_off + p2_bias_sz, 32);
 
     static constexpr uint32_t pool_raw =
         (p1_total > rt_total ? (p1_total > p2_total ? p1_total : p2_total)

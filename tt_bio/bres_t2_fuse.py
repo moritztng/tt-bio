@@ -388,6 +388,7 @@ def pool_layout_bytes(
     b_chunk: int = 1,
     persist_w: bool = False,
     b_depth: int = 2,
+    has_bias: bool = False,
 ) -> dict[str, int]:
     """Exact byte sizes matching ``tt_bio/kernels/bres_t2_fuse/common.hpp:PoolLayout``."""
     sp = s_tiles * s_tiles
@@ -411,14 +412,17 @@ def pool_layout_bytes(
     p2_g = 2 * blk * BFP8_TILE_BYTES
     p2_z = 2 * blk * BFP8_TILE_BYTES
     p2_ln = mb * c_x_tiles * BF16_TILE_BYTES
+    p2_bias = (c_z_tiles * BF16_TILE_BYTES) if has_bias else 0
     p2_total = _align_up(
         _align_up(
             _align_up(
                 _align_up(
-                    _align_up(_align_up(p2_w) + p2_p) + p2_out
-                ) + p2_g
-            ) + p2_z
-        ) + p2_ln
+                    _align_up(
+                        _align_up(_align_up(p2_w) + p2_p) + p2_out
+                    ) + p2_g
+                ) + p2_z
+            ) + p2_ln
+        ) + p2_bias
     )
 
     pool_lcm = 69_632  # lcm(1088, 2048, 4096) required by CircularBufferConfig
@@ -521,6 +525,7 @@ def fused_bres_t2(
     g,
     z,
     *,
+    bias=None,
     transpose_a: bool = False,
     transpose_b: bool = False,
     eps: float = 1e-5,
@@ -586,13 +591,16 @@ def fused_bres_t2(
         if allow_pw:
             plan_order.append((bd_try, True))
         plan_order.append((bd_try, False))
+    has_bias = bias is not None
+    if has_bias and (bias.dtype != ttnn.bfloat16 or int(bias.shape[-2]) != TILE or int(bias.shape[-1]) != c_z):
+        return None
     bd_sel = None
     persist_w = False
     pl = None
     for bd_try, pw_try in plan_order:
         cand = pool_layout_bytes(
             st, kt_c, nt_z, mb=mb, transpose_a=transpose_a, ncores=ncores,
-            b_chunk=bc, persist_w=pw_try, b_depth=bd_try,
+            b_chunk=bc, persist_w=pw_try, b_depth=bd_try, has_bias=has_bias,
         )
         if cand["total_l1"] <= cap and cand["xc_need"] <= cand["p2_p"]:
             bd_sel, persist_w, pl = bd_try, pw_try, cand
@@ -626,7 +634,7 @@ def fused_bres_t2(
     z8_fp32 = env_flag("BRES_T2_Z8_FP32", True)
     key = (
         dev.id(), batch, st, kt_c, nt_z, mb, bc, bool(transpose_a), bool(transpose_b),
-        gx, gy, sbw, persist_w, bd_sel, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
+        gx, gy, sbw, persist_w, bd_sel, has_bias, fid_name, p1_fid_name, p2_fid_name, bfp8_precise, z8_fp32,
     )
     entry = _CACHE.get(key)
     if entry is None:
@@ -666,6 +674,10 @@ def fused_bres_t2(
         if not persist_w:
             pool_fmts.append(
                 ttnn.CBFormatDescriptor(buffer_index=5, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)
+            )
+        if has_bias:
+            pool_fmts.append(
+                ttnn.CBFormatDescriptor(buffer_index=14, data_format=ttnn.bfloat16, page_size=BF16_TILE_BYTES)
             )
         cbs = [
             ttnn.CBDescriptor(
@@ -744,16 +756,19 @@ def fused_bres_t2(
         reader_ct = [
             batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b),
             ncores, sem_p1_even, sem_p1_odd, bc, sem_w_ready, sem_w_valid, wp_mcast, int(persist_w), int(bd_sel),
+            int(has_bias),
         ]
         for t in (a, b, wp, g, z, scaler, eps_t):
             reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        if has_bias:
+            reader_ct.extend(ttnn.TensorAccessorArgs(bias).get_compile_time_args())
 
         writer_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), ncores, sem_p1_even, sem_p1_odd, sem_g_even, sem_g_odd, bc, int(persist_w), int(bd_sel)]
         writer_ct.extend(ttnn.TensorAccessorArgs(z).get_compile_time_args())
 
         import struct
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
-        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits, int(persist_w), int(bd_sel)]
+        compute_ct = [batch, st, kt_c, nt_z, mb, int(transpose_a), int(transpose_b), sbw, bc, ncores, eps_bits, int(persist_w), int(bd_sel), int(has_bias)]
 
         k_reader = ttnn.KernelDescriptor(
             kernel_source=os.path.join(kdir, "reader.cpp"),
@@ -761,7 +776,7 @@ def fused_bres_t2(
             core_ranges=core_grid,
             compile_time_args=reader_ct,
             runtime_args=rt_desc,
-            common_runtime_args=[0] * 12,
+            common_runtime_args=[0] * 13,
             config=ttnn.ReaderConfigDescriptor(),
         )
         k_writer = ttnn.KernelDescriptor(
@@ -807,7 +822,11 @@ def fused_bres_t2(
         a.buffer_address(), b.buffer_address(), wp.buffer_address(),
         g.buffer_address(), z.buffer_address(), scaler.buffer_address(), eps_t.buffer_address(),
         *entry["mcast_hdr"],
+        bias.buffer_address() if has_bias else 0,
     ]
     pks[1].common_runtime_args = [z.buffer_address(), *entry["noc_hdr"]]
-    ttnn.generic_op([a, b, wp, g, z, scaler, eps_t], entry["pd"])
+    op_args = [a, b, wp, g, z, scaler, eps_t]
+    if has_bias:
+        op_args.append(bias)
+    ttnn.generic_op(op_args, entry["pd"])
     return z

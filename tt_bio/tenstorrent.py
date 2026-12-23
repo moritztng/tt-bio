@@ -11903,6 +11903,18 @@ class TriangleMultiplication(Module):
             self._t2_wb_fold = (w_tt, b_tt)
         return self._t2_wb_fold
 
+    def _t2_wb_folded_row32(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        cache = getattr(self, "_t2_wb_fold_r32", None)
+        if cache is None:
+            w_tt, _ = self._t2_wb_folded()
+            wp_host = self.weights["p_out.weight"].detach().t()
+            bt = _trimul_tail.t2_host_bias(wp_host, self.weights["norm_out.bias"])
+            bt32 = bt.expand(1, 1, 32, -1).contiguous()
+            b_tt = ttnn.from_torch(
+                bt32, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+            cache = self._t2_wb_fold_r32 = (w_tt, b_tt)
+        return cache
+
     def train_in_proj(self) -> None:
         """Hold the fused in-projection's two sources as device tensors a training walk can register.
 
@@ -13318,21 +13330,25 @@ class TriangleMultiplication(Module):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
                     # `trimul_bres_t2_fuse` (opt-in): fuse bmm_res -> L1 scatter -> retile -> t2pk.
-                    # On WH 8x8, b_depth=1 fits 512x512 c_x=128 c_z=320/384/448 under WH_L1_CAP_85.
+                    # On WH 8x8/8x9, b_depth=1 fits 512x512 c_x=128 c_z=320/384/448 under WH_L1_CAP_85
+                    # (with optional folded norm_out.bias inside CB_POOL at zero extra L1 bytes).
                     if (lever("trimul_bres_t2_fuse")
                             and c_done == 0 and int(a_chunk.shape[1]) == self._hidden and n_pairs // group == 1
                             and stream32 is x_in and g_out_fused is not None
                             and not x_normed and not add_to_input
                             and self.p_out_bias is None and not ops.taping() and stats_out is None
                             and not rows_tail_now()
-                            and self._t2_zero_ln_b
                             and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
                             and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
                             and self.out_p_weight.dtype == ttnn.bfloat16):
                         from . import bres_t2_fuse as _bres_t2_fuse
-                        t2_wp = self._t2_weight_nogb()
+                        if self._t2_zero_ln_b:
+                            t2_wp, t2_b = self._t2_weight_nogb(), None
+                        else:
+                            t2_wp, t2_b = self._t2_wb_folded_row32()
                         fused_z = _bres_t2_fuse.fused_bres_t2(
                             a_chunk, b_chunk, t2_wp, g_out_fused, x_in,
+                            bias=t2_b,
                             transpose_a=defer_a, transpose_b=defer_b,
                             eps=1e-5, grid=tuple(COMPUTE_GRID_MAIN),
                         )
