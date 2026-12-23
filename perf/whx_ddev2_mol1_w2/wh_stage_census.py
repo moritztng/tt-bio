@@ -157,6 +157,7 @@ def install_patches():
 
 
 def main():
+    import os
     argv = sys.argv[1:]
     out_path = None
     if "--census-out" in argv:
@@ -165,18 +166,37 @@ def main():
         del argv[i:i + 2]
     if argv and argv[0] == "--":
         argv = argv[1:]
+    spec = os.environ.get("TT_BIO_MOD_ATTRS", "")
+    if spec:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from run_knob import _apply_mod_attrs
+        _apply_mod_attrs(spec)
     bench_py = str(Path(__file__).resolve().parents[2] / "perf" / "spd" / "bench.py")
     sys.argv = [bench_py] + argv
 
     install_patches()
 
+    dumped = [False]
+
     def _dump():
+        if dumped[0]:
+            return
+        dumped[0] = True
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"folds": FOLDS}, indent=2))
             print(f"[census] wrote {out_path} ({len(FOLDS)} folds)", flush=True)
 
     atexit.register(_dump)
+    _orig_exit = os._exit
+
+    def _exit_with_dump(code: int = 0) -> None:
+        _dump()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _orig_exit(code)
+
+    os._exit = _exit_with_dump  # type: ignore[assignment]
     runpy.run_path(bench_py, run_name="__main__")
 
 
