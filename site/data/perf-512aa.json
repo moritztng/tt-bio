@@ -1007,12 +1007,12 @@
             "versions": "tt-bio main 80883d784 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
             "when": "2026-12-22T07:36:58Z",
             "fast": {
-              "s_per_design": 18.324,
+              "s_per_design": 19.426,
               "n": 4,
-              "spread_pct": 11.43,
+              "spread_pct": 14.48,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main a3c748ce4 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-22T08:48:57Z"
+              "versions": "tt-bio main 66ca44249 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-23T04:35:14Z"
             }
           },
           "h200": {
