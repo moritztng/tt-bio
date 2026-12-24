@@ -609,6 +609,42 @@ _OF3_BH_NORMAL_EXNOS_FC = frozenset({
 _OF3_BH_NORMAL_DITOPT = frozenset({
     "dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_shoist", "ws_psilu", "pair_ln_hm",
 })
+# OpenBind-0 Blackhole normal promotes -trimul_t2cm + _OB_BH_NORMAL_DITOPT + _OF3_BH_NORMAL_SK_KNOBS.
+# OpenFold3 Blackhole normal promotes _OF3_BH_NORMAL_SK_KNOBS on top of bh6 (_OF3_BH_NORMAL_DITOPT).
+# Grades (qb1/qb2 p150a, 1328-1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
+# - OF3 S11 PASS (grade-bh_of3_norm_ditopt_fc_sk_g1-11of11.md): dockq +0.0011 [-0.0469, +0.0485],
+#   lddt_ca +0.0000, tm +0.0019, lrmsd -0.5523, irmsd -0.1167, plddt -0.0009, iptm -0.0101,
+#   docking 19 -> 19/44 (43.2%), pose med 0.621 A vs A/A 1.580 A, deep-MSA warm med -17.34% (11/11 faster).
+# - OF3 S512 PASS (grade-bh_of3_norm_ditopt_fc_sk_g512-11of11.md): dockq -0.0031 [-0.0134, +0.0039],
+#   lddt_ca +0.0009, tm -0.0026, lrmsd +1.0723, irmsd +0.2263, plddt +0.0047 [+0.0012, +0.0098],
+#   iptm -0.0024, docking 24 -> 23/44 (52.3%), pose med 1.084 A vs A/A 1.708 A, deep-MSA warm med -17.71% (10/11 faster).
+#   cdk2x2_512 (bh_of3_ob_w16_ab, qb2 1337/1346.5 MHz, n=4): of3_norm_exnos_ditopt_fc_sk 5.642 -> 5.009 s (-11.22%).
+# - OB S11 PASS (grade-bh_ob_norm_bhtrk_ditopt_not2cm_sk_g1-11of11.md): dockq -0.0084 [-0.0197, +0.0022],
+#   lddt_ca -0.0010, tm -0.0039, lrmsd -1.1228, irmsd -0.6202, plddt -0.0027, iptm -0.0156,
+#   docking 26 -> 24/44 (54.5%), pose med 0.654 A vs A/A 1.282 A, deep-MSA warm med -17.45% (11/11 faster).
+# - OB S512 PASS (grade-bh_ob_norm_bhtrk_ditopt_not2cm_sk_g512-11of11.md): dockq +0.0001 [-0.0073, +0.0080],
+#   lddt_ca +0.0005, tm -0.0004, lrmsd +0.2512, irmsd +0.2036, plddt -0.0018 [-0.0034, -0.0001],
+#   iptm +0.0032, docking 30 -> 30/44 (68.2%), pose med 0.401 A vs A/A 0.285 A, deep-MSA warm med -16.72% (11/11 faster).
+#   cdk2x2_512 (bh_of3_ob_w15_ab, qb2 1343.5 MHz, n=4): ob_norm_whnorm_bhtrk_ditopt_not2cm_fc_sk 8.793 -> 5.874 s (-33.20%).
+_OB_BH_NORMAL_DITOPT = frozenset({
+    "dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_shoist", "ws_psilu",
+})
+_OF3_BH_NORMAL_SK_KNOBS = (
+    ("openfold3_trunk", "PF_TRACE", True),
+    ("openfold3_trunk", "PF_TRACE_SKIP_MASK", True),
+    ("openfold3_template", "TMPL_DEDUP", True),
+    ("openfold3_sample_diffusion", "EDM_FUSED", True),
+    ("openfold3_sample_diffusion", "EDM_BULK", True),
+    ("openfold3_sample_diffusion", "STAGE_MODE", "dev"),
+    ("openfold3_sample_diffusion", "COMPACT_MEAN", True),
+    ("openfold3_confidence", "CONF_DIST_FUSE", True),
+    ("openfold3_confidence", "CONF_SLICE_D2H", True),
+    ("openfold3_confidence", "PACK_D2H", True),
+    ("openfold3_host_prep", "COMPACT_APC", True),
+    ("openfold3_host_prep", "DEV_LQ", True),
+    ("openfold3_fold", "SASA_PN", 200),
+    ("openfold3_diffusion", "DC_WS", "2"),
+)
 # OpenFold3 & OpenBind-0 Blackhole --fast add graded opm_fused_chunked (uncapped on BH per opm_fused.py).
 # Grades (qb1/qb2 p150a, 1337-1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
 # - OF3 S11 PASS (grade-bh_of3_fast_fc_g1-f1-11of11.md): dockq +0.0039 [-0.0021, +0.0103], lddt_ca -0.0002,
@@ -635,7 +671,7 @@ BH_MODEL_LEVERS = {
         | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"} | _OF3_BH_NORMAL_EXNOS_FC | _OF3_BH_NORMAL_DITOPT,
         FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X | _OF3_BH_FAST_OPM_FC),
     "openbind": (
-        NORMAL_LEVERS | _OB_BH_NORMAL_PLNPB_EXNOS_FC | _OB_BH_NORMAL_WHNORM | _OB_BH_NORMAL_BHTRK,
+        NORMAL_LEVERS - {"trimul_t2cm"} | _OB_BH_NORMAL_PLNPB_EXNOS_FC | _OB_BH_NORMAL_WHNORM | _OB_BH_NORMAL_BHTRK | _OB_BH_NORMAL_DITOPT,
         FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_OPM_FC),
 }
 
@@ -1196,6 +1232,12 @@ class OpenFold3(Module):
         self._bh_fast_knobs = (
             not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
         )
+        self._bh_normal_sk_knobs = (
+            not _T.is_wormhole()
+            and model in ("openfold3", "openbind")
+            and not (_OF3_BH_FAST_2X <= self._levers)
+            and _OB_BH_NORMAL_DITOPT <= self._levers
+        )
         _wh_k_env = os.environ.get("TT_BIO_OF3_WH_KNOBS")
         self._wh_fast_knobs = (
             _T.is_wormhole() and model in ("openfold3", "openbind")
@@ -1206,10 +1248,13 @@ class OpenFold3(Module):
 
     @contextlib.contextmanager
     def bh_fast_scope(self):
-        """Apply verified OF3 Blackhole --fast (or opt-in WH) module knobs for the duration of a build/fold."""
+        """Apply verified OF3 Blackhole --fast, BH normal SK, or opt-in WH module knobs for the duration of a build/fold."""
         if getattr(self, "_bh_fast_knobs", False):
             knobs = _OF3_BH_FAST_KNOBS
             nb_upd = _OF3_T1_NB_8
+        elif getattr(self, "_bh_normal_sk_knobs", False):
+            knobs = _OF3_BH_NORMAL_SK_KNOBS
+            nb_upd = None
         elif getattr(self, "_wh_fast_knobs", False):
             knobs = _OF3_WH_FAST_KNOBS
             if _OF3_WH_FAST_B2O_LEVERS <= self._levers:
