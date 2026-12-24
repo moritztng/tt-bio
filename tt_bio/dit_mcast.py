@@ -17,6 +17,7 @@ from tt_bio.envflags import env_flag
 SIG_POLY = False
 SILU_POLY = False
 QKVG_M_BLK = 0
+WH_QKVG_384 = False
 
 
 def _sig_poly_on() -> bool:
@@ -1829,7 +1830,7 @@ def qkvg_8x8(
     if (
         m_chunks == 1
         and x_pad[-1] == 384
-        and env_flag("TT_BIO_WH_QKVG_384", False)
+        and env_flag("TT_BIO_WH_QKVG_384", bool(WH_QKVG_384))
     ):
         return qkvg_384_8x8(
             x, wq, bq, wg, ckc,
@@ -1890,7 +1891,7 @@ def qkvg_8x8(
             _QKVG_BQ_B8_CACHE[bk] = bq_b8
         bq = bq_b8
     if m_blk is None:
-        _mb_env = int(os.environ.get("TT_BIO_WH_QKVG_M_BLK", "0") or "0")
+        _mb_env = int(os.environ.get("TT_BIO_WH_QKVG_M_BLK", str(QKVG_M_BLK)) or QKVG_M_BLK)
         if _mb_env > 0:
             m_blk = _mb_env
         else:

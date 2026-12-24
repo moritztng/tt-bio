@@ -15,6 +15,8 @@ the split-MLP, the 49 role-pair pair projections, and the bias adds run on
 device.
 """
 from tt_bio.envflags import env_flag
+import contextlib
+import functools
 import os
 
 import torch
@@ -807,10 +809,90 @@ WH_FAST_G11 = frozenset({
     "trimul_t1_big", "trimul_t1_c256", "trimul_t1_il4", "trimul_t1_or", "trimul_t2_wmc",
     "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1",
 })
+# Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, 19 levers + _OPENDDE_WH_FAST_KNOBS, DD_DIT_HIFI=1, graded PASS on
+# S11 and S512, 44/44 paired folds each, 0 failed/non-finite, AICLK med 1000.0 MHz, state/whx/DDEV2-MOL1-W2.md):
+# - S512: warm med 107.31 -> 95.23 s (9TH6_512 94.79 s, 1.609x/1.617x vs pre-WHX fast 153.26 s),
+#   DockQ -0.0023, CA-lDDT +0.0011, TM +0.0006, pLDDT -0.0002, ipTM -0.0152, docking 31/44 -> 31/44.
+# - S11: warm med 181.77 -> 170.17 s, DockQ -0.0010, CA-lDDT -0.0000, TM +0.0014, pLDDT +0.0003, ipTM +0.0028.
+WH_FAST_W2 = frozenset({
+    "atom_dit_fuse", "dit_fc12g_fpu", "dit_qkvg_sig",
+    "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4",
+    "triatt_ln_w8", "triatt_tail_pg", "triatt_tail_wh_gpt", "triatt_tail_zt",
+    "trimul_t1_fgate", "trimul_t1_gwrp4", "trimul_t1_wpair", "trimul_t1_wstream",
+    "trimul_t2_w8", "trimul_t2pk", "ws_lut2",
+})
+_OPENDDE_WH_FAST_T1_NB = {
+    (4, 8, 4): 8, (8, 16, 8): 8, (10, 20, 10): 8,
+    (12, 16, 12): 8, (14, 28, 14): 8, (16, 32, 16): 8,
+}
+_OPENDDE_WH_FAST_KNOBS = (
+    ("triatt_ln", "LN_MMRED_FAST", True),
+    ("triatt_ln", "MV_CACHE", True),
+    ("triatt_ln", "BBLK", 4),
+    ("triatt_ln", "FINE_SPLIT", {"wormhole": True, "blackhole": True}),
+    ("triatt_sdpa_tail", "GATE_LUT2", True),
+    ("triatt_sdpa_tail", "WO_B8", True),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
+    ("triatt_sdpa_tail", "WH_KV_TRID", True),
+    ("triatt_sdpa_tail", "WH_READ_PACE", 4),
+    ("triatt_sdpa_tail", "WH_H2", True),
+    ("triatt_sdpa", "_STREAMING", 1),
+    ("triatt_sdpa", "_FAST_READ", 1),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_WMC_512", True),
+    ("trimul_tail", "T2_MV_CACHE", True),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("trimul_tail", "T2_GPACE", 4),
+    ("trimul_tail", "T2_WPACE", 4),
+    ("trimul_tail", "T2_DROP_VAR", 1),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_RETILE_BATCH", 0),
+    ("trimul_tail", "T2_LN_BATCH", True),
+    ("trimul_tail", "T2_LN_FUSED", 1),
+    ("trimul_tail", "T2_MR_ALIAS", 1),
+    ("trimul_tail", "T2_RT_ALIAS", 1),
+    ("trimul_tail", "T2_XC_P_ALIAS", 1),
+    ("trimul_tail", "T2_Z_SINGLE", 1),
+    ("trimul_tail", "T1_ZPRE", 4),
+    ("trimul_tail", "T1_FGD", 4),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_WFL", 1),
+    ("trimul_tail", "T1_LN_FUSED", 3),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("trimul_tail", "T1_GATH_WR", 8),
+    ("pair_swiglu_ws", "WH_PSILU_NOSTALL", True),
+    ("pair_swiglu_ws", "WH_STAGGER", True),
+    ("pair_swiglu_ws", "WH_MERGE_RD", True),
+    ("pair_swiglu_ws", "WH_RD_PACE", 2),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("bmm_res", "W_TRID", True),
+    ("bmm_res", "WH_AMC512", True),
+    ("bmm_res", "WH_AMC_ALL", True),
+    ("dit_mcast", "QKVG_M_BLK", 5),
+    ("protenix", "_DIT_FC12G_LOFI", False),
+    ("protenix", "_DIT_FC12G_W8_WH", False),
+    ("protenix", "_DIT_SHOIST_GX", 12),
+    ("protenix", "_DIT_SHOIST_LOFI", False),
+    ("protenix", "_DIT_SHOIST_SBW", 4),
+    ("protenix", "_ATOM_LIN_HIFI2", False),
+    ("protenix", "_ATOM_DIT_B8", False),
+    ("tenstorrent", "_ADALN_FSIG", False),
+    ("tenstorrent", "_ADALN_G1_FAST", True),
+    ("tenstorrent", "_DIT_GRES_LOFI", False),
+    ("tenstorrent", "_DIT_QKVG_LOFI", False),
+    ("tenstorrent", "_WH_QKVG_DRAM", True),
+)
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "trimul_t1_c512", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
                   | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8
-                  | WH_FAST_S2 | WH_PVD_F | WH_FAST_G11)
+                  | WH_FAST_S2 | WH_PVD_F | WH_FAST_G11 | WH_FAST_W2)
 # Blackhole fast takes the Wormhole fast set plus WS_FAST, ws_lofi, the BH trimul routes and T1_PSIG. p150a, cdk2x2 512,
 # one process per arm, 1 cold + 3 warm folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1,
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
@@ -969,7 +1051,38 @@ def _apply_bh_fast_knobs():
             _obj = getattr(_obj, _cls)
             _attr = _name
         setattr(_obj, _attr, _val)
-BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F - WH_FAST_G11) | WS_FAST
+
+
+@contextlib.contextmanager
+def _wh_fast_scope():
+    import importlib
+    saved = []
+    for _mod, _attr, _val in _OPENDDE_WH_FAST_KNOBS:
+        _obj = importlib.import_module(f"tt_bio.{_mod}")
+        if "." in _attr:
+            _cls, _name = _attr.split(".", 1)
+            _obj = getattr(_obj, _cls)
+            _attr = _name
+        saved.append((_obj, _attr, getattr(_obj, _attr)))
+        setattr(_obj, _attr, _val)
+    tt_mod = importlib.import_module("tt_bio.trimul_tail")
+    prev_nb = tt_mod.T1_NB
+    saved.append((tt_mod, "T1_NB", prev_nb))
+    tt_mod.T1_NB = {**dict(prev_nb), **_OPENDDE_WH_FAST_T1_NB}
+    try:
+        yield
+    finally:
+        for _obj, _attr, _prev in reversed(saved):
+            setattr(_obj, _attr, _prev)
+
+
+def _with_wh_fast(fn):
+    @functools.wraps(fn)
+    def run(self, *args, **kwargs):
+        with self._wh_fast_scope():
+            return fn(self, *args, **kwargs)
+    return run
+BH_FAST_LEVERS = (((WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F - WH_FAST_G11 - WH_FAST_W2) | WS_FAST
                   | {"ws_lofi", "trimul_bres_bh", "trimul_t1_c512", "trimul_t1_wstream"}
                   | BH_DIT | BH_TRUNK | BH_X8_F | BH_FAST_NK | BH_FAST_DIT17 | BH_FAST_BXF2X | BH_FAST_BXF3X)
                   - {"ws_chain", "ws_ln"})
@@ -1044,8 +1157,14 @@ class OpenDDE:
             _apply_bh_fast_knobs()
         self._levers = _TT.model_levers(NORMAL_LEVERS if wh else BH_NORMAL_LEVERS,
                                         WH_FAST_LEVERS if wh else BH_FAST_LEVERS, spec=levers)
-        with _TT.levers(self._levers):
+        self._wh_fast_knobs = wh and WH_FAST_W2 <= self._levers
+        with _TT.levers(self._levers), self._wh_fast_scope():
             self._build(state_dict, compute_kernel_config, device, diffusion_fp32)
+
+    def _wh_fast_scope(self):
+        if not getattr(self, "_wh_fast_knobs", False):
+            return contextlib.nullcontext()
+        return _wh_fast_scope()
 
     def _build(self, state_dict, compute_kernel_config, device, diffusion_fp32):
         from .tenstorrent import get_device, Pairformer, accurate_softmax_site
@@ -1182,6 +1301,7 @@ class OpenDDE:
         _T.settle_shape_keyed()
         return fi, s_inputs, s_trunk, z_trunk, c_l, p_lm
 
+    @_with_wh_fast
     @under_levers
     def fold(self, feats, *, n_step=20, n_cycles=2, seed=None, n_sample=1,
              return_confidence=False, progress_fn=None, trace=False, dump_fn=None,
@@ -1384,6 +1504,7 @@ class OpenDDE:
                    z_trunk=z_trunk, z_base=z_base, pre_dist=pre_dist, feats=feats)
         return cond, aux
 
+    @_with_wh_fast
     @under_levers
     def fold_many(self, feats_list, *, n_step=20, n_cycles=2, seed=None,
                   return_confidence=False, progress_fn=None, trace=False,

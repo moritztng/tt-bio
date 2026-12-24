@@ -1220,6 +1220,7 @@ T2_RT_ALIAS = 0             # bench knob: 1 = alias T2PK c_28 (64 bf16 tiles: rm
 T2_RT_ALIAS_SPLIT = 0       # bench knob / TT_BIO_T2_RT_ALIAS_SPLIT=1: alias c_28 (32 bf16) -> c_16 & c_29 (32 bf16) -> c_17
 T2_Z_SINGLE = 0             # bench knob / TT_BIO_T2_Z_SINGLE=1: 1x buffer c_2 (out) & c_7 (z) when !T2_ZW & !res32
 T2_OUT_Z_ALIAS = 0          # bench knob / TT_BIO_T2_OUT_Z_ALIAS=1: alias c_2 (out) onto c_7 (z) (implies T2_Z_SINGLE)
+T2PK_EXACT_MB_CB = False    # bench knob / TT_BIO_T2PK_EXACT_MB_CB=1: exact Mb=2 CB selection in t2pk_preflight/build
 T2_DROP_VAR = 0             # bench knob: 1 = omit unused c_13 (cb_var) when ln_batch && (ln_fused & 1) && !stats
 T2_Z8_FP32 = None           # tri-state bench knob: None = auto (ON on BH, OFF on WH), 0 = force OFF, 1 = force ON
 T2_PK_PIPE = 1              # bench knob: ct blocks (32 tiles each) batched per reader barrier in T2_RETILE
@@ -2029,7 +2030,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4, wdt=wp.dtype)
         ins = (1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else _t2pk_ins(bh_t2_ok, pk_retile))
         picked = None
-        exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", False)
+        exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", bool(T2PK_EXACT_MB_CB))
         batch_pk = int(x.padded_shape[0]) if len(x.padded_shape) == 4 else 1
         psig_pk = _t2_psig(wg is not None, False, copy is not None, 0, resid=resid, retile=True)
         for mb in mbs:
@@ -2292,7 +2293,7 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
     out_z_alias = bool(T2_OUT_Z_ALIAS or env_flag("TT_BIO_T2_OUT_Z_ALIAS", False)) and not _t2_zw(kt, nt, resid, resid=resid)
     z_single = (bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False)) or out_z_alias) and not _t2_zw(kt, nt, resid, resid=resid)
     rt_alias = bool(T2_RT_ALIAS or (_lever("t2_rt_alias") and bh_t2_ok)) and not rt_alias_split
-    exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", False)
+    exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", bool(T2PK_EXACT_MB_CB))
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
     if check_free_l1 and all_dram:
@@ -2430,7 +2431,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                         and copy is None and not _t2_zw(kt, nt, x, resid=resid, retile=xcm))
         _z_single = ((bool(T2_Z_SINGLE or env_flag("TT_BIO_T2_Z_SINGLE", False)) or _out_z_alias)
                      and copy is None and not _t2_zw(kt, nt, x, resid=resid, retile=xcm))
-        _exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", False)
+        _exact_mb_cb = env_flag("TT_BIO_T2PK_EXACT_MB_CB", bool(T2PK_EXACT_MB_CB))
         _batch = int(xcm.shape[0])
         _fits = False
         for mb in mbs:

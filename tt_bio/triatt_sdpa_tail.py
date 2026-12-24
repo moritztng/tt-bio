@@ -120,7 +120,7 @@ WH_H2 = False  # opt-in H=2 support (1x2 pairs, RING_STEPS=0)
 
 
 def _h2_enabled() -> bool:
-    return bool(WH_H2) or env_flag("TT_BIO_TRIATT_TAIL_H2", False)
+    return env_flag("TT_BIO_TRIATT_TAIL_H2", bool(WH_H2))
 
 
 def max_s() -> int:

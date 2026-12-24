@@ -519,11 +519,17 @@ WH_DRAM_CFG_BF16_EXT: dict = {
 }
 
 
+WH_EXT = False
+WH_AMC512 = False
+WH_AMC384 = False
+WH_AMC_ALL = False
+
+
 def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> dict:
     """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
     is_wh = _tt().arch_name() == "wormhole_b0"
-    wh_ext = is_wh and env_flag("TT_BIO_BRES_WH_EXT", False)
+    wh_ext = is_wh and env_flag("TT_BIO_BRES_WH_EXT", bool(WH_EXT))
     if a.dtype == ttnn.bfloat8_b and b.dtype == ttnn.bfloat8_b:
         table = WH_DRAM_CFG if is_wh else BH_DRAM_CFG
         ext = WH_DRAM_CFG_EXT if wh_ext else None
@@ -545,13 +551,13 @@ def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> d
     else:
         res = {**base, **cfg}
     if is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16 and transpose_a and not transpose_b:
-        if shp == (1, 512, 512, 512) and out_dtype == ttnn.bfloat16 and env_flag("TT_BIO_BRES_WH_AMC512", False):
+        if shp == (1, 512, 512, 512) and out_dtype == ttnn.bfloat16 and env_flag("TT_BIO_BRES_WH_AMC512", bool(WH_AMC512)):
             # S25 .111 (max_abs=0.0): 5.1021 -> 4.1708 ms (1.223x)
             return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
-        if shp == (1, 384, 512, 512) and out_dtype == ttnn.bfloat8_b and env_flag("TT_BIO_BRES_WH_AMC384", False):
+        if shp == (1, 384, 512, 512) and out_dtype == ttnn.bfloat8_b and env_flag("TT_BIO_BRES_WH_AMC384", bool(WH_AMC384)):
             # S25 .111 (max_abs=0.0): 3.1571 -> 3.1026 ms (1.018x)
             return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 4, "row_rot": True}
-        if env_flag("TT_BIO_BRES_WH_AMC_ALL", False):
+        if env_flag("TT_BIO_BRES_WH_AMC_ALL", bool(WH_AMC_ALL)):
             # S33/S34 .108 (max_abs=0.0, finite=True):
             #   bf16->bf16: 320 -15.7%, 384 -16.7%, 448 -16.9%, 512 -16.8%
             #   bf16->bfp8: 320 -1.9% vs ext (-15.2% ts1), 448 -0.6% vs ext, 512 -0.3% vs ext

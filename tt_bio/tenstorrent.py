@@ -3211,6 +3211,7 @@ _DIT_COND_STEPS_ROWS = 4096
 _B2_TOKEN_DIT_SDPA = env_flag("BOLTZ2_TOKEN_DIT_SDPA", True)
 _DIT_QKVG_LOFI = False
 _DIT_GRES_LOFI = False
+_WH_QKVG_DRAM = False
 _SDPA32_Q64 = False
 _SDPA32_K512_ANY = False
 _ADALN_G1_FAST = False
@@ -3691,7 +3692,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
         _mga_fn = dit_mcast.matmul_gate_add_10x12 if lever("dit_10x12") else dit_mcast.matmul_gate_add_8x12v3
         _ig_kw = {"in_gate": in_gate, "in_gate_presig": in_gate_presig} if in_gate is not None else {}
         _gr_ckc = ckc
-        if env_flag("TT_BIO_DIT_GRES_LOFI", False) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+        if (_DIT_GRES_LOFI or env_flag("TT_BIO_DIT_GRES_LOFI", False)) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
             _gr_ckc = ttnn.init_device_compute_kernel_config(
                 x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                 math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
@@ -16340,7 +16341,7 @@ class AttentionPairBias(Module):
                 1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
             if (g_pre is None and (_qkvg_bh or _qkvg_wh) and not self.recentre
                     and lp is None and self.dtype == ttnn.bfloat16
-                    and ((_qkvg_wh and (_qkvg_l1_fits or env_flag("TT_BIO_WH_QKVG_DRAM", False) or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE)))
+                    and ((_qkvg_wh and (_qkvg_l1_fits or env_flag("TT_BIO_WH_QKVG_DRAM", bool(_WH_QKVG_DRAM)) or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE)))
                          or (_qkvg_bh and (tok_qkv_l1 or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE))))):
                 from tt_bio import dit_mcast
                 _qg_ckc = self.compute_kernel_config
@@ -17947,7 +17948,7 @@ class Transition(Module):
             # Not on Wormhole: there this fc3 accumulates K blocks of 8 in an fp32 dest, and HiFi2 moves one
             # element of 1.9M by 9.5e-7 (pair 736, b8fid_check --repeat 3, deterministic either way).
             ckc = self.compute_kernel_config
-            _fc3_wh_bf8 = is_wormhole() and os.environ.get("TT_BIO_WH_TRANSITION_FC3_BF8FID") == "1"
+            _fc3_wh_bf8 = is_wormhole() and env_flag("TT_BIO_WH_TRANSITION_FC3_BF8FID", False)
             x_dram = _transition_linear(
                 "fc3", x, self.fc3_weight,
                 compute_kernel_config=bfp8_fidelity(ckc, x, self.fc3_weight) if (not is_wormhole() or _fc3_wh_bf8) else ckc,

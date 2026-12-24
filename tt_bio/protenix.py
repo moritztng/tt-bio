@@ -619,7 +619,96 @@ MOL1_WH_G11 = frozenset({
     "trimul_bres_wh_dram", "trimul_t1_or",
     "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
 })
-MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11
+# Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, 33 levers + _MOL1_WH_FAST_KNOBS, graded PASS on S11 and S512,
+# 44/44 paired folds each, 0 failed/non-finite, AICLK med 1000.0 MHz, state/whx/DDEV2-MOL1-W2.md):
+# - S512: warm med 130.22 -> 105.95 s (9TH6_512 105.38 s, 1.554x/1.562x vs pre-WHX fast 164.60 s),
+#   DockQ -0.0155, CA-lDDT +0.0010, TM -0.0081, pLDDT +0.0029, ipTM +0.0235, docking 32/44 -> 31/44.
+# - S11: warm med 192.43 -> 166.69 s, DockQ -0.0511, CA-lDDT -0.0042, TM -0.0097, pLDDT -0.0048, ipTM -0.0333.
+MOL1_WH_W2 = frozenset({
+    "atom_dit_fuse", "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_bf16", "dit_qkvg_sig",
+    "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4",
+    "triatt_head_groups", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8",
+    "triatt_tail_free", "triatt_tail_pg", "triatt_tail_wh_gpt", "triatt_tail_zt",
+    "trimul_bres_hifi2", "trimul_gin_hifi2", "trimul_t1_gwrp4", "trimul_t1_hrr",
+    "trimul_t1_il4", "trimul_t1_wpair", "trimul_t1_wstream",
+    "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1b8_near",
+    "trimul_t2_w8", "trimul_t2_wmc", "trimul_t2pk", "trunk_hifi2",
+})
+_MOL1_WH_FAST_T1_NB = {
+    (4, 8, 4): 8, (8, 16, 8): 8, (10, 20, 10): 8,
+    (12, 16, 12): 8, (14, 28, 14): 8, (16, 32, 16): 8,
+}
+_MOL1_WH_FAST_KNOBS = (
+    ("triatt_ln", "LN_MMRED_FAST", True),
+    ("triatt_ln", "W_STREAM", True),
+    ("triatt_ln", "WS_BUFS", 2),
+    ("triatt_ln", "MV_CACHE", True),
+    ("triatt_ln", "BBLK", 4),
+    ("triatt_ln", "LN_BLK", 4),
+    ("triatt_ln", "R_PACE", 4),
+    ("triatt_ln", "LN_OP_FID", "HiFi2"),
+    ("triatt_ln", "FINE_SPLIT", {"wormhole": True, "blackhole": True}),
+    ("triatt_sdpa_tail", "GATE_LUT2", True),
+    ("triatt_sdpa_tail", "WO_B8", True),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
+    ("triatt_sdpa_tail", "WH_KV_TRID", True),
+    ("triatt_sdpa_tail", "WH_READ_PACE", 4),
+    ("triatt_sdpa_tail", "WH_H2", True),
+    ("triatt_sdpa", "_STREAMING", 1),
+    ("triatt_sdpa", "_FAST_READ", 1),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_WMC_512", True),
+    ("trimul_tail", "T2_MV_CACHE", True),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("trimul_tail", "T2_GPACE", 4),
+    ("trimul_tail", "T2_WPACE", 4),
+    ("trimul_tail", "T2_DROP_VAR", 1),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_RETILE_BATCH", 0),
+    ("trimul_tail", "T2_LN_BATCH", True),
+    ("trimul_tail", "T2_LN_FUSED", 1),
+    ("trimul_tail", "T2_MR_ALIAS", 1),
+    ("trimul_tail", "T2_RT_ALIAS", 1),
+    ("trimul_tail", "T2_XC_P_ALIAS", 1),
+    ("trimul_tail", "T2_Z_SINGLE", 1),
+    ("trimul_tail", "T2PK_EXACT_MB_CB", True),
+    ("trimul_tail", "T1_ZPRE", 4),
+    ("trimul_tail", "T1_FGD", 4),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_WFL", 1),
+    ("trimul_tail", "T1_LN_FUSED", 3),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("pair_swiglu_ws", "WH_PSILU_NOSTALL", True),
+    ("pair_swiglu_ws", "WH_STAGGER", True),
+    ("pair_swiglu_ws", "WH_MERGE_RD", True),
+    ("pair_swiglu_ws", "WH_RD_PACE", 2),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("bmm_res", "W_TRID", True),
+    ("bmm_res", "WH_AMC384", True),
+    ("bmm_res", "WH_AMC_ALL", True),
+    ("bmm_res", "WH_EXT", True),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("dit_mcast", "WH_QKVG_384", True),
+    ("protenix", "_DIT_FC12G_LOFI", True),
+    ("protenix", "_DIT_SHOIST_GX", 12),
+    ("protenix", "_DIT_SHOIST_LOFI", True),
+    ("protenix", "_DIT_SHOIST_SBW", 4),
+    ("protenix", "_ATOM_LIN_HIFI2", False),
+    ("protenix", "_ATOM_DIT_B8", False),
+    ("tenstorrent", "_ADALN_FSIG", True),
+    ("tenstorrent", "_ADALN_G1_FAST", True),
+    ("tenstorrent", "_DIT_GRES_LOFI", True),
+    ("tenstorrent", "_DIT_QKVG_LOFI", True),
+)
+MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11 | MOL1_WH_W2
 # Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
 # kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
 # S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,
@@ -641,6 +730,9 @@ _DIT_SHOIST_LOFI = False
 _DIT_SHOIST_FP32 = None
 _DIT_SHOIST_SBW = 4
 _DIT_SHOIST_W8 = False
+_DIT_FC12G_W8_WH = False
+_ATOM_LIN_HIFI2 = True
+_ATOM_DIT_B8 = False
 _ZB_BF16 = False
 _MOL1_BH_FAST_3X = frozenset({
     "dit_bias8", "dit_cond_l1", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
@@ -1956,7 +2048,7 @@ class AtomTransformer(_KeyedWeights, Module):
                 and self.N_HEADS == 4 and self.HEAD_DIM == 32 and self.N_QUERIES == 32
                 and int(a.shape[-1]) == 128 and a.dtype == ttnn.bfloat16):
             return None
-        adf_b8 = env_flag("TT_BIO_ATOM_DIT_B8", False)
+        adf_b8 = env_flag("TT_BIO_ATOM_DIT_B8", bool(_ATOM_DIT_B8))
         w_dt = ttnn.bfloat8_b if adf_b8 else ttnn.bfloat16
         wfs = [self._adf_weights(b, w_dt) for b in range(self.n_blocks)]
         if any(wf is None for wf in wfs):
@@ -1972,7 +2064,7 @@ class AtomTransformer(_KeyedWeights, Module):
             lin_ckc = ttnn.WormholeComputeKernelConfig(
                 math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
                 fp32_dest_acc_en=True, packer_l1_acc=True)
-        elif env_flag("TT_BIO_ATOM_LIN_HIFI2", True):
+        elif env_flag("TT_BIO_ATOM_LIN_HIFI2", bool(_ATOM_LIN_HIFI2)):
             lin_ckc = ttnn.WormholeComputeKernelConfig(
                 math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
                 fp32_dest_acc_en=True, packer_l1_acc=True)
@@ -2355,7 +2447,7 @@ class DiffusionModule(_KeyedWeights):
                         self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                 else:
                     self._dit_w2_8(Cc, ttnn.bfloat8_b)
-                    if env_flag("TT_BIO_DIT_FC12G_W8_WH", False):
+                    if env_flag("TT_BIO_DIT_FC12G_W8_WH", bool(_DIT_FC12G_W8_WH)):
                         self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=ttnn.bfloat8_b)
 
 
@@ -3310,7 +3402,7 @@ class DiffusionModule(_KeyedWeights):
                 from . import dit_mcast
                 _fc_w_dt = (ttnn.bfloat8_b if ((_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
                                                 and (_DIT_FC12G_W8 or env_flag("TT_BIO_DIT_FC12G_W8", False)))
-                                               or (_use_fc12_64 and env_flag("TT_BIO_DIT_FC12G_W8_WH", False)))
+                                               or (_use_fc12_64 and env_flag("TT_BIO_DIT_FC12G_W8_WH", bool(_DIT_FC12G_W8_WH))))
                             else self._dit_dtype)
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
@@ -4356,15 +4448,22 @@ class Protenix:
             and bool(_widths and _widths <= WS_NORMAL_WIDTHS and 448 in _widths)
             and _MOL1_BH_FAST_3X <= self._levers
         )
+        self._mol1_wh_fast_knobs = (
+            _TT.is_wormhole()
+            and bool(_widths and _widths <= WS_NORMAL_WIDTHS and 448 in _widths)
+            and MOL1_WH_W2 <= self._levers
+        )
         with _TT.levers(self._levers, also=self._size_levers), self.mol1_bh_fast_scope():
             self._build(model_state_dict, compute_kernel_config, device, c_z, msa_update_first,
                         diffusion_fp32, gated_move, softmax_scope)
 
     @contextlib.contextmanager
     def mol1_bh_fast_scope(self):
-        """Apply verified Mol-1 Blackhole --fast module knobs (or opt-in WH tail drop_levers) for a build or fold."""
+        """Apply verified Mol-1 Blackhole or Wormhole --fast module knobs (or opt-in WH tail drop_levers)."""
         wh_drop_start = int(os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_START", "0") or 0)
-        if not getattr(self, "_mol1_bh_fast_knobs", False):
+        is_bh = bool(getattr(self, "_mol1_bh_fast_knobs", False))
+        is_wh = bool(getattr(self, "_mol1_wh_fast_knobs", False))
+        if not is_bh and not is_wh:
             if wh_drop_start > 0:
                 trunk = getattr(self, "trunk", None)
                 pf = getattr(trunk, "PF", None) if trunk is not None else None
@@ -4385,25 +4484,38 @@ class Protenix:
             yield
             return
         saved = []
-        for mod_name, attr, value in _MOL1_BH_FAST_KNOBS:
+        knobs = _MOL1_WH_FAST_KNOBS if is_wh else _MOL1_BH_FAST_KNOBS
+        t1_nb = _MOL1_WH_FAST_T1_NB if is_wh else _MOL1_BH_FAST_T1_NB
+        for mod_name, attr, value in knobs:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
             saved.append((mod, attr, getattr(mod, attr)))
             setattr(mod, attr, value)
         tt_mod = importlib.import_module("tt_bio.trimul_tail")
         prev_nb = tt_mod.T1_NB
         saved.append((tt_mod, "T1_NB", prev_nb))
-        tt_mod.T1_NB = {**dict(prev_nb), **_MOL1_BH_FAST_T1_NB}
-        tal_mod = importlib.import_module("tt_bio.triatt_ln")
-        saved.append((tal_mod, "LN_FIDELITY", tal_mod.LN_FIDELITY))
-        tal_mod.LN_FIDELITY = ttnn.MathFidelity.LoFi
-        trunk = getattr(self, "trunk", None)
-        pf = getattr(trunk, "PF", None) if trunk is not None else None
-        if pf is not None and len(pf.blocks) >= _MOL1_BH_TAIL_DROP[0]:
-            start, drop = _MOL1_BH_TAIL_DROP
-            for i in range(start, len(pf.blocks)):
-                blk = pf.blocks[i]
-                saved.append((blk, "drop_levers", blk.drop_levers))
-                blk.drop_levers = drop
+        tt_mod.T1_NB = {**dict(prev_nb), **t1_nb}
+        if is_bh:
+            tal_mod = importlib.import_module("tt_bio.triatt_ln")
+            saved.append((tal_mod, "LN_FIDELITY", tal_mod.LN_FIDELITY))
+            tal_mod.LN_FIDELITY = ttnn.MathFidelity.LoFi
+            trunk = getattr(self, "trunk", None)
+            pf = getattr(trunk, "PF", None) if trunk is not None else None
+            if pf is not None and len(pf.blocks) >= _MOL1_BH_TAIL_DROP[0]:
+                start, drop = _MOL1_BH_TAIL_DROP
+                for i in range(start, len(pf.blocks)):
+                    blk = pf.blocks[i]
+                    saved.append((blk, "drop_levers", blk.drop_levers))
+                    blk.drop_levers = drop
+        elif wh_drop_start > 0:
+            trunk = getattr(self, "trunk", None)
+            pf = getattr(trunk, "PF", None) if trunk is not None else None
+            if pf is not None and len(pf.blocks) > wh_drop_start:
+                drop_s = os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_LEVERS", "triatt_ln_b8,triatt_ln_b8g")
+                drop = frozenset(s.strip() for s in drop_s.split(",") if s.strip())
+                for i in range(wh_drop_start, len(pf.blocks)):
+                    blk = pf.blocks[i]
+                    saved.append((blk, "drop_levers", blk.drop_levers))
+                    blk.drop_levers = blk.drop_levers | drop
         try:
             yield
         finally:

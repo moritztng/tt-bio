@@ -673,7 +673,7 @@ def test_opendde_bh_arms_trimul_t1_wstream_and_reaches_c512(monkeypatch):
     assert "trimul_t1_wstream" in opendde.BH_NORMAL_LEVERS
     assert "trimul_t1_wstream" in opendde.BH_FAST_LEVERS
     assert "trimul_t1_wstream" not in opendde.NORMAL_LEVERS
-    assert "trimul_t1_wstream" not in opendde.WH_FAST_LEVERS
+    assert "trimul_t1_wstream" in opendde.WH_FAST_LEVERS  # promoted in whx-ddev2-mol1-w2 (WH_FAST_W2)
 
     monkeypatch.setattr(T, "_l1_bank_bytes", lambda: L1_ALLOCATOR_BANK)
     monkeypatch.setattr(TTL, "_CACHE", {})
