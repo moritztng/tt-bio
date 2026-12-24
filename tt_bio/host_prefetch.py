@@ -77,8 +77,34 @@ def resolve(hook: str):
     return getattr(importlib.import_module(mod), attr)
 
 
+def _mark_fds_cloexec() -> None:
+    """Stop daemon helpers exec'd by libshm (torch_shm_manager) from inheriting the parent's
+    multiprocessing resource_tracker pipe or spawn queue fds. If torch_shm_manager keeps the
+    write end of the tracker pipe open, the parent deadlocks in waitpid at exit."""
+    try:
+        import multiprocessing.resource_tracker as _rt
+
+        fd = getattr(_rt._resource_tracker, "_fd", None)
+        if fd is not None:
+            os.set_inheritable(fd, False)
+    except Exception:
+        pass
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        return
+    for name in names:
+        try:
+            fd = int(name)
+            if fd > 2:
+                os.set_inheritable(fd, False)
+        except (ValueError, OSError):
+            pass
+
+
 def _child(req, resp, threads: int):
     """Featurise whatever the parent sends, hand it back over shared memory, until told to stop."""
+    _mark_fds_cloexec()
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[k] = str(threads)
     import torch
@@ -161,11 +187,30 @@ class HostPrefetch:
             return None
 
     def close(self) -> None:
+        proc, req, resp = self._proc, self._req, self._resp
         try:
-            if self._proc is not None and self._proc.is_alive():
-                self._req.put(_STOP)
-                self._proc.join(timeout=10)
+            if proc is not None and proc.is_alive():
+                try:
+                    if req is not None:
+                        req.put(_STOP)
+                except Exception:
+                    pass
+                proc.join(timeout=10)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5)
         except Exception:
             pass
         finally:
-            self._proc, self._inflight, self._done = None, {}, {}
+            for q in (req, resp):
+                if q is not None:
+                    try:
+                        q.close()
+                        q.cancel_join_thread()
+                    except Exception:
+                        pass
+            self._proc = self._req = self._resp = None
+            self._inflight, self._done = {}, {}

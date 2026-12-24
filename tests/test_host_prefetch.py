@@ -89,3 +89,71 @@ def test_host_inputs_works_on_uninitialized_worker_state(tmp_path):
         (tmp_path / "x.yaml", "stub-1", {"extra": 1}),
         (tmp_path / "x.yaml", "stub-1", {}),
     ]
+
+
+def test_close_terminates_kills_and_closes_queues():
+    events = []
+
+    class FakeQueue:
+        def __init__(self, name):
+            self.name = name
+
+        def put(self, val):
+            events.append((self.name, "put", val))
+
+        def close(self):
+            events.append((self.name, "close"))
+
+        def cancel_join_thread(self):
+            events.append((self.name, "cancel_join_thread"))
+
+    class HungProc:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            events.append(("proc", "join", timeout))
+
+        def terminate(self):
+            events.append(("proc", "terminate"))
+
+        def kill(self):
+            events.append(("proc", "kill"))
+
+    p = host_prefetch.HostPrefetch(threads=1)
+    p._proc = HungProc()
+    p._req = FakeQueue("req")
+    p._resp = FakeQueue("resp")
+    p._inflight = {"j": HOOK}
+    p._done = {"k": (HOOK, None)}
+    p.close()
+    assert events == [
+        ("req", "put", host_prefetch._STOP),
+        ("proc", "join", 10),
+        ("proc", "terminate"),
+        ("proc", "join", 5),
+        ("proc", "kill"),
+        ("proc", "join", 5),
+        ("req", "close"),
+        ("req", "cancel_join_thread"),
+        ("resp", "close"),
+        ("resp", "cancel_join_thread"),
+    ]
+    assert p._proc is None and p._req is None and p._resp is None
+    assert p._inflight == {} and p._done == {}
+
+
+def test_mark_fds_cloexec_clears_inheritable_on_tracker_fd(monkeypatch):
+    import fcntl
+    import multiprocessing.resource_tracker as rt
+    import os
+
+    r, w = os.pipe()
+    try:
+        os.set_inheritable(w, True)
+        monkeypatch.setattr(rt._resource_tracker, "_fd", w)
+        host_prefetch._mark_fds_cloexec()
+        assert bool(fcntl.fcntl(w, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
+    finally:
+        os.close(r)
+        os.close(w)
