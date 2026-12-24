@@ -548,6 +548,21 @@ WH_MODEL_LEVERS = {
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS),
 }
+# OpenBind-0 Blackhole normal promotes graded PLNPB + EX_NOS + opm_fused_chunked (bh_ob_norm_nosparse_g{1,512} f2).
+# Grades (qb1/qb2 p150a, 1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
+# S11 PASS (grade-bh_ob_norm_nosparse_g1-f2-11of11.md): dockq +0.0002 [-0.0108, +0.0128], lddt_ca -0.0002,
+# tm +0.0049, lrmsd -0.1404, irmsd -0.5216, plddt -0.0019, iptm -0.0056, docking 26 -> 24/44 (54.5%),
+# pose med 0.739 A vs A/A 1.268 A, repro (3/11) med 0.412 A max 0.703 A, deep-MSA warm med -16.39% (f2/f1 -1.76%).
+# S512 PASS (grade-bh_ob_norm_nosparse_g512-f2-11of11.md): dockq +0.0022 [-0.0069, +0.0124], lddt_ca +0.0006,
+# tm -0.0014, lrmsd -0.6539, irmsd -0.1531, plddt -0.0003, iptm +0.0095 [+0.0028, +0.0184],
+# docking 30 -> 30/44 (68.2%), pose med 0.310 A vs A/A 0.285 A, repro (7/11) med 0.168 A,
+# deep-MSA warm med -13.27% (f2/f1 -0.25%).
+# cdk2x2_512 (bh_ob_norm_w4_ab, 1350 MHz, n=4): ob_plnpb_nosparse_fc 9.320 -> 8.391 s (-9.97%, spr 0.317/0.155).
+_OB_BH_NORMAL_PLNPB_EXNOS_FC = frozenset({
+    "pair_ln", "pair_ln_hm", "pair_trans_pb", "ws_resid", "transition_b8",
+    "dit_mask_chain", "dit_mask_mcast", "of3_nproj_pre", "of3_alg_update",
+    "adaln_mod", "atom_dit_fuse", "conf_dev_s", "opm_fused_chunked",
+})
 # OpenBind-0 Blackhole --fast promotes the graded 2x+25x stack without _OF3_BH_FAST_3X or _OF3_BH_FAST_KNOBS
 # (so triatt_ln.BIAS_B8 stays False and ending bias_heads stays bit-exact BF16). Normal stays on NORMAL_LEVERS.
 # Grades (qb1 p150a, 1350 MHz, w584bb61960, 44 paired folds each, 0 failed/non-finite):
@@ -561,7 +576,7 @@ BH_MODEL_LEVERS = {
         | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
         FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X),
     "openbind": (
-        NORMAL_LEVERS,
+        NORMAL_LEVERS | _OB_BH_NORMAL_PLNPB_EXNOS_FC,
         FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X),
 }
 
