@@ -79,7 +79,7 @@ def test_the_serving_path_goes_through_both_extracted_callables():
     from tt_bio.worker import _WorkerState
 
     src = inspect.getsource(_WorkerState._predict_openfold3_one)
-    assert "openfold3_host_inputs(" in src
+    assert "self._host_inputs(path, cfg, openfold3_host_inputs" in src
     assert "openfold3_device_fold(" in src
     assert "build_openfold3_features(" not in src      # the host half left the method
     assert "run_input_atom_encoder(" not in src        # so did the device half
