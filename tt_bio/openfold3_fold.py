@@ -548,21 +548,53 @@ WH_MODEL_LEVERS = {
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS),
 }
-# OpenBind-0 Blackhole normal promotes graded PLNPB + EX_NOS + opm_fused_chunked (bh_ob_norm_nosparse_g{1,512} f2).
-# Grades (qb1/qb2 p150a, 1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
-# S11 PASS (grade-bh_ob_norm_nosparse_g1-f2-11of11.md): dockq +0.0002 [-0.0108, +0.0128], lddt_ca -0.0002,
-# tm +0.0049, lrmsd -0.1404, irmsd -0.5216, plddt -0.0019, iptm -0.0056, docking 26 -> 24/44 (54.5%),
-# pose med 0.739 A vs A/A 1.268 A, repro (3/11) med 0.412 A max 0.703 A, deep-MSA warm med -16.39% (f2/f1 -1.76%).
-# S512 PASS (grade-bh_ob_norm_nosparse_g512-f2-11of11.md): dockq +0.0022 [-0.0069, +0.0124], lddt_ca +0.0006,
-# tm -0.0014, lrmsd -0.6539, irmsd -0.1531, plddt -0.0003, iptm +0.0095 [+0.0028, +0.0184],
-# docking 30 -> 30/44 (68.2%), pose med 0.310 A vs A/A 0.285 A, repro (7/11) med 0.168 A,
-# deep-MSA warm med -13.27% (f2/f1 -0.25%).
-# cdk2x2_512 (bh_ob_norm_w4_ab, 1350 MHz, n=4): ob_plnpb_nosparse_fc 9.320 -> 8.391 s (-9.97%, spr 0.317/0.155).
+# OpenBind-0 Blackhole normal promotes graded PLNPB + EX_NOS + opm_fused_chunked (bh_ob_norm_nosparse_g{1,512} f2),
+# plus WHNORM (dit_fuse, dit_l1, dit_kl1, apb_ln, trimul_sig6; bh_ob_norm_whnorm_g{1,512} f2).
+# Grades (qb1/qb2 p150a, 1331-1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
+# - PLNPB+EX_NOS+fc (landed 3404a950ae): S11 PASS, S512 PASS; page ob_plnpb_nosparse_fc 9.320 -> 8.391 s (-9.97%).
+# - +WHNORM S11 PASS (grade-bh_ob_norm_whnorm_g1-f2-11of11.md): dockq +0.0132 [-0.0072, +0.0379],
+#   lddt_ca +0.0009, tm +0.0106 [+0.0003, +0.0237], lrmsd -2.6766, irmsd -1.1930, plddt -0.0021, iptm -0.0073,
+#   docking 26 -> 26/44 (59.1%), pose med 1.119 A vs A/A 1.268 A, repro (3/11) med 0.543 A,
+#   deep-MSA warm med f2/f0 -14.82% (f2/f1 -11.25%).
+# - +WHNORM S512 PASS (grade-bh_ob_norm_whnorm_g512-f2-11of11.md): dockq +0.0028 [-0.0020, +0.0083],
+#   lddt_ca +0.0006, tm -0.0031, lrmsd -0.5529, irmsd -0.0392, plddt -0.0003, iptm +0.0112 [+0.0040, +0.0199],
+#   docking 30 -> 30/44 (68.2%), pose med 0.207 A vs A/A 0.285 A, repro (7/11) med 0.141 A,
+#   deep-MSA warm med f2/f0 -12.05% (f2/f1 -10.28%).
+# cdk2x2_512 (bh_ob_of3_norm_w6_ab, qb2 1340/1340 MHz, n=4): ob_nos_whnorm_nofc 8.807 -> 7.184 s (-18.43%).
 _OB_BH_NORMAL_PLNPB_EXNOS_FC = frozenset({
     "pair_ln", "pair_ln_hm", "pair_trans_pb", "ws_resid", "transition_b8",
     "dit_mask_chain", "dit_mask_mcast", "of3_nproj_pre", "of3_alg_update",
     "adaln_mod", "atom_dit_fuse", "conf_dev_s", "opm_fused_chunked",
 })
+_OB_BH_NORMAL_WHNORM = frozenset({"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"})
+# OpenFold3 Blackhole normal promotes graded EX_NOS + opm_fused_chunked (bh_of3_norm_exnos_fc_g{1,512} f2).
+# Grades (qb1/qb2 p150a, 1328-1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
+# - S11 PASS (grade-bh_of3_norm_exnos_fc_g1-f2-11of11.md): dockq -0.0015 [-0.0063, +0.0039],
+#   lddt_ca -0.0007, tm -0.0015, lrmsd +0.1951, irmsd -0.0465, plddt -0.0009, iptm -0.0099,
+#   docking 19 -> 19/44 (43.2%), pose med 0.679 A vs A/A 1.580 A, repro (2/11) med 0.144 A,
+#   deep-MSA warm med f2/f0 -16.23% (f2/f1 -1.47%).
+# - S512 PASS (grade-bh_of3_norm_exnos_fc_g512-f2-11of11.md): dockq +0.0029 [-0.0057, +0.0144],
+#   lddt_ca -0.0001, tm +0.0064, lrmsd -2.2073, irmsd -0.7198, plddt +0.0025, iptm -0.0016,
+#   docking 24 -> 24/44 (54.5%), pose med 1.544 A vs A/A 1.708 A, repro (2/11) med 0.613 A,
+#   deep-MSA warm med f2/f0 -15.87% (f2/f1 -0.04%).
+# cdk2x2_512 (bh_of3_ob_w10_ab, qb1 1350/1350 MHz, n=4): of3_norm_exnos_fc 5.958 -> 5.544 s (-6.95%).
+_OF3_BH_NORMAL_EXNOS_FC = frozenset({
+    "dit_mask_chain", "dit_mask_mcast", "of3_nproj_pre", "of3_alg_update",
+    "adaln_mod", "atom_dit_fuse", "conf_dev_s", "opm_fused_chunked",
+})
+# OpenFold3 & OpenBind-0 Blackhole --fast add graded opm_fused_chunked (uncapped on BH per opm_fused.py).
+# Grades (qb1/qb2 p150a, 1337-1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
+# - OF3 S11 PASS (grade-bh_of3_fast_fc_g1-f1-11of11.md): dockq +0.0039 [-0.0021, +0.0103], lddt_ca -0.0002,
+#   docking 24 -> 24/44 (54.5%), pose med 1.102 A vs A/A 1.630 A, repro (1/11) med 0.158 A, deep-MSA -1.90%.
+# - OF3 S512 PASS (grade-bh_of3_fast_fc_g512-f1-11of11.md): dockq +0.0047 [-0.0158, +0.0220], lddt_ca +0.0002,
+#   docking 19 -> 18/44 (40.9%), pose med 1.811 A vs A/A 3.207 A, repro (1/11) med 0.155 A, deep-MSA -0.84%.
+#   cdk2x2_512 (qb2 1337/1340.5 MHz, n=4): of3_fast_fc 3.335 -> 3.253 s (-2.46%).
+# - OB S11 PASS (grade-bh_ob_fast_sk_fc_g1-f2-11of11.md): dockq +0.0366 [+0.0039, +0.0872], lddt_ca -0.0002,
+#   docking 28 -> 28/44 (63.6%), pose med 0.572 A vs A/A 1.123 A, repro (4/11) med 0.110 A, deep-MSA -2.49%.
+# - OB S512 PASS (grade-bh_ob_fast_sk_fc_g512-f2-11of11.md): dockq -0.0011 [-0.0116, +0.0098], lddt_ca -0.0002,
+#   docking 29 -> 29/44 (65.9%), pose med 0.820 A vs A/A 0.955 A, repro (4/11) med 0.115 A, deep-MSA -1.35%.
+#   cdk2x2_512 (qb1 1350/1350 MHz, n=4): ob_fast_fc 4.197 -> 4.008 s (-4.50%).
+_OF3_BH_FAST_OPM_FC = frozenset({"opm_fused_chunked"})
 # OpenBind-0 Blackhole --fast promotes the graded 2x+25x stack without _OF3_BH_FAST_3X or _OF3_BH_FAST_KNOBS
 # (so triatt_ln.BIAS_B8 stays False and ending bias_heads stays bit-exact BF16). Normal stays on NORMAL_LEVERS.
 # Grades (qb1 p150a, 1350 MHz, w584bb61960, 44 paired folds each, 0 failed/non-finite):
@@ -573,11 +605,11 @@ _OB_BH_NORMAL_PLNPB_EXNOS_FC = frozenset({
 BH_MODEL_LEVERS = {
     "openfold3": (
         NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
-        | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
-        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X),
+        | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"} | _OF3_BH_NORMAL_EXNOS_FC,
+        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X | _OF3_BH_FAST_OPM_FC),
     "openbind": (
-        NORMAL_LEVERS | _OB_BH_NORMAL_PLNPB_EXNOS_FC,
-        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X),
+        NORMAL_LEVERS | _OB_BH_NORMAL_PLNPB_EXNOS_FC | _OB_BH_NORMAL_WHNORM,
+        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_OPM_FC),
 }
 
 def kabsch_rmsd(pred_ca, gt_ca):
