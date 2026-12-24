@@ -51,9 +51,9 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert of3.NORMAL_MODEL_LEVERS["openfold3"] == {"dit_s16", "diffusion_bf16", "dit_fuse", "dit_l1"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openfold3"] == of3.NORMAL_MODEL_LEVERS["openfold3"] | {"dit_kc", "dit_mask16"}
     assert set(of3.NORMAL_MODEL_LEVERS) == {"openfold3"} and set(of3.WH_NORMAL_MODEL_LEVERS) == {"openfold3", "openbind"}
-    assert of3.WH_NORMAL_MODEL_LEVERS["openbind"] == {"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"}
+    assert of3.WH_NORMAL_MODEL_LEVERS["openbind"] == {"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"} | of3._OB_WH_NORMAL_PLN_PB
     assert of3.NORMAL_LEVERS | of3.NORMAL_MODEL_LEVERS["openfold3"] <= of3.FAST_LEVERS
-    assert all((of3.WH_NORMAL_LEVERS - _wh_n_only) | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
+    assert all((of3.WH_NORMAL_LEVERS - _wh_n_only) | (v - of3._OB_WH_NORMAL_PLN_PB) <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
     bh_normal, bh_fast = of3.BH_MODEL_LEVERS["openfold3"]
     assert set(of3.BH_MODEL_LEVERS) == {"openfold3", "openbind"} and (bh_normal | bh_fast) <= set(T.LEVERS)
     assert bh_fast - of3.FAST_LEVERS == of3._OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | ((of3._OF3_BH_FAST_2X | of3._OF3_BH_FAST_25X | of3._OF3_BH_FAST_3X) - of3.FAST_LEVERS)

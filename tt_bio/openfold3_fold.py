@@ -229,9 +229,22 @@ NORMAL_MODEL_LEVERS = {"openfold3": frozenset({"dit_s16", "diffusion_bf16", "dit
 # bar 0.60 A), docking 12 -> 12/12. Page fold at 1000 MHz, off/on/on/off processes (dka): 15.42 -> 14.99 s (-2.8 %).
 # dit_sigf32 on top read 14.74 s but FAILED (iRMSD +0.010 [+0.006, +0.017]); the bfp8 stack with dit_b8, dit_mask8 and
 # triatt_ln_b8 FAILED too (dxg, DockQ -0.028 [-0.051, -0.005]).
+# OpenBind-0 Wormhole normal promotes +pair_ln+pair_ln_hm+pair_trans_pb+ws_resid+transition_b8+triatt_tail_wh_noc.
+# Grades (.103 UF-EV-A2-GWH01, 1000 MHz, w43b0385210, 44 paired folds each, 0 failed/non-finite):
+# S11 PASS (grade-wh_ob_norm_pln_pb_g1.md): dockq -0.0231 [-0.0634, +0.0018], lddt_ca -0.0001,
+#   tm -0.0055, lrmsd +0.1245, irmsd -0.1569, plddt -0.0021 [-0.0035, -0.0007], iptm -0.0031,
+#   docking 27 -> 26/44 (59.1%), repro subset (3/11) med 0.417 A (kill bar 0.6 A);
+#   deep-MSA speed median -1.70% (-2.09% to -1.37%, 11/11 faster).
+# S512 PASS (grade-wh_ob_norm_pln_pb_g512.md): dockq +0.0164 [-0.0027, +0.0500], lddt_ca +0.0003,
+#   tm +0.0121 [+0.0012, +0.0285], lrmsd -1.7793, irmsd -0.6384 [-1.6180, -0.0106], plddt -0.0007,
+#   iptm +0.0038, docking 28 -> 31/44 (70.5%), repro subset (6/11) med 0.182 A;
+#   deep-MSA speed median -1.82% (-1.98% to -1.51%, 11/11 faster).
+# cdk2x2_512 (wh_of3_b2o_w11_ab, 1000 MHz, n=4): 15.703 -> 14.934 s (-0.769 s, -4.90%, 4/4).
+_OB_WH_NORMAL_PLN_PB = frozenset({
+    "pair_ln", "pair_ln_hm", "pair_trans_pb", "ws_resid", "transition_b8", "triatt_tail_wh_noc"})
 WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
                           "openfold3": NORMAL_MODEL_LEVERS["openfold3"] | {"dit_kc", "dit_mask16"},
-                          "openbind": frozenset({"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"})}
+                          "openbind": frozenset({"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"}) | _OB_WH_NORMAL_PLN_PB}
 # ws_lofi leaves Wormhole fast (LoFi hangs Wormhole chips, tenstorrent.lofi_allowed): with it OpenFold3 9PCQ hung in
 # 3 of 3 processes, without it 48 of 48 folds clean (pcqc, 2026-10-20). It had saved 0.12 / 0.07 s at the page cell.
 # trimul_t2cm leaves Wormhole fast too: plain T2 + reblock_permute_back is faster there at the page cell. Galaxy chip at
