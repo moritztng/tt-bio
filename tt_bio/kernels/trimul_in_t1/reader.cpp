@@ -921,7 +921,7 @@ void kernel_main() {
             const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
             if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, qi / 2, true);
             else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, qi / 2);
-#if T1_ZPIPE == 2 && defined(T1_GATH_WR) && !T1PRE
+#if T1_ZPIPE == 2 && defined(T1_GATH_WR) && !T1PRE && !T1OR
             if (next && qi == 2 && zpipe_pending) {
                 finish_rows(zpipe_pending);
                 zpipe_pending = 0;
