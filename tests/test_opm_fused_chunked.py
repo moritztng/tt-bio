@@ -35,6 +35,49 @@ def test_opm_fused_chunked_lever_and_l1_budget(monkeypatch):
     assert OF.eligible_chunked(_Dummy(), None, None, None, None, 507, 507, 448) == "align"
 
 
+def test_opm_fused_chunked_wh_st_cap(monkeypatch):
+    """WH caps `opm_fused_chunked` at st <= 128 (S <= 4096); BH stays uncapped."""
+    import types
+
+    fake_ttnn = types.SimpleNamespace(
+        bfloat16="bf16",
+        TILE_LAYOUT="tile",
+        DRAM_MEMORY_CONFIG="dram",
+    )
+    monkeypatch.setitem(OF.__dict__, "ttnn", fake_ttnn)
+
+    class _FakeTensor:
+        def __init__(self, padded_shape):
+            self.padded_shape = padded_shape
+            self.shape = padded_shape
+            self.dtype = fake_ttnn.bfloat16
+            self.layout = fake_ttnn.TILE_LAYOUT
+
+        def device(self):
+            return object()
+
+        def memory_config(self):
+            return fake_ttnn.DRAM_MEMORY_CONFIG
+
+    def _check(st):
+        I, J, c_z = 512, 512, 128
+        a = _FakeTensor((I, 32, st * 32))
+        b = _FakeTensor((J * 32, st * 32))
+        w = _FakeTensor((1024, c_z))
+        bias = _FakeTensor((32, c_z))
+        return OF.eligible_chunked(a, b, w, bias, None, I, J, c_z)
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    assert _check(128) is None
+    assert _check(129) == "wh_st"
+    assert _check(311) == "wh_st"
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    assert _check(128) is None
+    assert _check(129) is None
+    assert _check(311) is None
+
+
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     af = a.to(torch.float64).reshape(-1)
     bf = b.to(torch.float64).reshape(-1)

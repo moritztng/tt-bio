@@ -23,6 +23,11 @@ TILE_BYTES = 2048
 FP32_TILE_BYTES = 4096
 _L1_BUDGET = 1200 * 1024  # headroom below BH 1.5 MB L1
 _WH_L1_BUDGET = 1150 * 1024  # headroom below WH B0 ~1.18 MiB usable CB cap (1186110 B)
+# On WH B0, reader_chunked.cpp re-reads b[jt, 0..31, 0..ST-1] from DRAM per (jt, ig) item
+# (N_IGROUPS ~ 22-25 at I=512). Across all 5 .103 grade sets (1000 MHz, 46 complexes total),
+# opm_fused_chunked flips from win (-0.14%..-0.70% at msa=3359..3388, -2.7%..-4.6% at S=35)
+# to monotonic regression (+0.08%..+0.91% at msa=4759..5444 up to +1.68%..+1.97% at 10.6k..13.2k).
+_WH_CHUNKED_MAX_ST = 128  # S <= 4096
 _CACHE: dict = {}
 
 STATS = [0, 0]
@@ -89,6 +94,10 @@ def eligible_chunked(a, b, w, bias_rep, z_in, I: int, J: int, c_z: int,
     why = _eligible_common(a, b, w, bias_rep, z_in, I, J, c_z)
     if why is not None:
         return why
+    from .tenstorrent import is_wormhole
+    st = int(a.padded_shape[2]) // TILE
+    if is_wormhole() and st > _WH_CHUNKED_MAX_ST:
+        return "wh_st"
     kt = c_z // TILE
     has_resid = z_in is not None
     cfg = chunked_cfg if chunked_cfg is not None else _pick_chunked_cfg(kt, has_resid)
