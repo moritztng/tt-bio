@@ -113,6 +113,8 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     wh_gt512_only = ("trimul_t2pk", "t2_ln_nogb", "t2_pk_mb4", "t2_retile_batch", "t2_rt_alias", "t2_ln_fold_gb")
     wh_n4t1 = ("ef2_atom_a2t_relu", "ef2_atom_gather_emb", "ef2_atom_sparse_bmm", "ef2_step_rm",
                "t1_ln_nogb", "trimul_t1_hrr", "trimul_t1b8_near", "trimul_ln_fused")
+    wh_ef2f_s512_only = ("trimul_t1_or", "trimul_t1_wstream", "trimul_t1_il4", "trimul_t1_fgate",
+                         "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1b8_near")
     for full_flag in (False, True):
         s512_set = rt.fold_levers(False, full=full_flag, seq_len=512).split("+")
         gt512_set = rt.fold_levers(False, full=full_flag, seq_len=768).split("+")
@@ -121,6 +123,10 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
         if wormhole:
             assert all(n in s512_set and n not in gt512_set for n in wh_s512_only)
             assert all(n in gt512_set and n not in s512_set for n in wh_gt512_only)
+            if not full_flag:
+                assert all(n in s512_set and n not in gt512_set for n in wh_ef2f_s512_only)
+            else:
+                assert "trimul_t1b8_near" not in s512_set and "trimul_t1b8_near" not in gt512_set
         else:
             assert all(n not in s512_set and n not in gt512_set for n in wh_s512_only)
     if wormhole:

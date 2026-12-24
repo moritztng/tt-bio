@@ -2236,6 +2236,15 @@ _WH_FULL_NORMAL_EXTRA = (
 _WH_NORMAL_S512_EXTRA = (
     "+dit_shoist+dit_gres_64+dit_fc12g_b2a_64+dit_fc12g_fpu+dit_qkvg_64+dit_qkvg_sig"
 )
+# ESMFold2-Fast (full=False) WH normal S <= 512 only (spd-m-esmfold-8 w107a ABBA 1000 MHz: -878 ms / -8.16% at 512;
+# w108a showed neutral on full esmfold2 normal; w108g-t1b8near-ef2ffull-103 FAIL on S > 512 irmsd CI [+0.0636, +4.3397]).
+# Graded 44f normal-bar PASS on .103 (w108g-t1b8near-ef2f512-103, 0 failed/non-finite, warm_med 16.369 -> 15.843 s under load):
+#   vs w94g base:  PASS (dockq -0.0078, lddt -0.0007, tm -0.0021, plddt +0.0044, iptm +0.0014, docking 24->23/44, pose 4.007 vs 4.800 A).
+#   vs w107g dit64: PASS (dockq +0.0000, lddt -0.0002, tm +0.0017, irmsd -0.2015, plddt +0.0022, docking 23->23/44, repro 2/11 0.123 A).
+_WH_EF2F_NORMAL_S512_EXTRA = (
+    "+trimul_t1_or+trimul_t1_wstream+trimul_t1_il4+trimul_t1_fgate"
+    "+trimul_t1b8+trimul_t1b8_il16+trimul_t1b8_near"
+)
 # - S > 512 (L >= 768): t2pk_all wins at 768 (ef2f -322 ms / -1.54%, esmf -213 ms / -0.63%),
 #   1024 (ef2f -531 ms / -1.47%, esmf -1.135 s / -1.84%), and 1280 (ef2f -1.390 s / -2.30%); hurts at 512 (+118/+160 ms).
 #   w107g ef2ffull (44f vs exact): PASS (dockq -0.0017, lddt -0.0002, plddt +0.0007, docking 24->24/44, repro 2/11 0.109 A).
@@ -2490,7 +2499,10 @@ def fold_levers(fast: bool, full: bool = False, seq_len: int | None = None) -> s
         else:
             levers += _WH_NORMAL_EXTRA + (_WH_FULL_NORMAL_EXTRA if full else "")
             if seq_len is not None:
-                levers += _WH_NORMAL_S512_EXTRA if seq_len <= 512 else _WH_NORMAL_GT512_EXTRA
+                if seq_len <= 512:
+                    levers += _WH_NORMAL_S512_EXTRA + ("" if full else _WH_EF2F_NORMAL_S512_EXTRA)
+                else:
+                    levers += _WH_NORMAL_GT512_EXTRA
             levers += _WH_EXTRA
     else:
         levers += _BH_EXTRA + (_BH_FAST_EXTRA if fast else _BH_LM_KEEP)
