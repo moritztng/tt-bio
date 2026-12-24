@@ -2228,6 +2228,21 @@ _WH_FULL_NORMAL_EXTRA = (
     "+trimul_t1b8+trimul_t1b8_il16+trimul_sig6"
     "+pair_trans_pb+pair_trans_pb_wh_norm"
 )
+# Size-gated WH normal stacks (spd-m-esmfold-8 w105a/w106a ABBA 1000 MHz, w107g 44f normal-bar PASS):
+# - S <= 512: dit_wh64 wins on ef2f 512 (9.782 -> 9.691 s, -91 ms / -0.93%) and esmf 512 (14.964 -> 14.876 s,
+#   -88 ms / -0.59%); neutral or slower at 768/1024/1280.
+#   w107g ef2f512 (44f vs exact): PASS (dockq -0.0017, lddt -0.0001, plddt +0.0002, docking 23->23/44, pose 0.389 vs 3.802 A).
+#   w107g esmf512 (44f vs ib2h2): PASS (dockq +0.0114, lddt +0.0006, lrmsd -2.0103, irmsd -0.2111, docking 31->31/44, pose 1.096 vs 4.358 A).
+_WH_NORMAL_S512_EXTRA = (
+    "+dit_shoist+dit_gres_64+dit_fc12g_b2a_64+dit_fc12g_fpu+dit_qkvg_64+dit_qkvg_sig"
+)
+# - S > 512 (L >= 768): t2pk_all wins at 768 (ef2f -322 ms / -1.54%, esmf -213 ms / -0.63%),
+#   1024 (ef2f -531 ms / -1.47%, esmf -1.135 s / -1.84%), and 1280 (ef2f -1.390 s / -2.30%); hurts at 512 (+118/+160 ms).
+#   w107g ef2ffull (44f vs exact): PASS (dockq -0.0017, lddt -0.0002, plddt +0.0007, docking 24->24/44, repro 2/11 0.109 A).
+#   w107g esmffull (44f vs ib2h2): PASS (dockq -0.0123, lddt 0.0000, lrmsd -0.5478, plddt +0.0016, docking 33->32/44, 0/11 > own A/A).
+_WH_NORMAL_GT512_EXTRA = (
+    "+trimul_t2pk+t2_ln_nogb+t2_pk_mb4+t2_retile_batch+t2_rt_alias+t2_ln_fold_gb"
+)
 # lm_gate_ng keeps the 6B's SwiGLU gate on binary_ng in both modes (esmc._lm_gate_legacy, on for Wormhole elsewhere):
 # the legacy multiply is graded on ESMC's embeddings (6B pcc vs fp32 -0.00002 / +0.00001), not yet on a fold.
 # ef2_atom_rope is exact (rotate_half as a +-1 permutation matmul): ESMFold2-Fast 512 aa --fast CIF identical with and
@@ -2459,7 +2474,7 @@ _BH_FAST_EXTRA = ("+ef2_dev_pair_state+ef2_dev_lm_dropout"
 # 0.8865 for -0.27 s) and stays fast-only for the same reason.
 
 
-def fold_levers(fast: bool, full: bool = False) -> str:
+def fold_levers(fast: bool, full: bool = False, seq_len: int | None = None) -> str:
     """The lever set ESMFold2 builds and folds under: TT_BIO_LEVERS when a harness grades a set through the
     serving path (no user sets it), else the mode's; a harness set that opens with a sign edits the mode's."""
     spec = os.environ.get("TT_BIO_LEVERS", "").strip()
@@ -2473,7 +2488,10 @@ def fold_levers(fast: bool, full: bool = False) -> str:
         if fast:
             levers += _WH_FAST_EXTRA + _WH_EXTRA
         else:
-            levers += _WH_NORMAL_EXTRA + (_WH_FULL_NORMAL_EXTRA if full else "") + _WH_EXTRA
+            levers += _WH_NORMAL_EXTRA + (_WH_FULL_NORMAL_EXTRA if full else "")
+            if seq_len is not None:
+                levers += _WH_NORMAL_S512_EXTRA if seq_len <= 512 else _WH_NORMAL_GT512_EXTRA
+            levers += _WH_EXTRA
     else:
         levers += _BH_EXTRA + (_BH_FAST_EXTRA if fast else _BH_LM_KEEP)
     return levers + _LM_STOCK + spec
@@ -2614,8 +2632,8 @@ def _wh_fast_knob_scope():
         yield
 
 
-def fold_scope(fast: bool, full: bool = False):
-    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast, full=full))` (+ `_wh_fast_knob_scope` on
+def fold_scope(fast: bool, full: bool = False, seq_len: int | None = None):
+    """The context ESMFold2 builds and folds in: `lever_scope(fold_levers(fast, full=full, seq_len=seq_len))` (+ `_wh_fast_knob_scope` on
     default Wormhole `--fast`, `_wh_normal_knob_scope` on default Wormhole normal, or `_bh_knob_scope` when
     `ef2_bh_knobs` is armed)."""
     from tt_bio import tenstorrent
@@ -2624,7 +2642,7 @@ def fold_scope(fast: bool, full: bool = False):
     def scope():
         spec = os.environ.get("TT_BIO_LEVERS", "").strip()
         with contextlib.ExitStack() as stack:
-            stack.enter_context(tenstorrent.lever_scope(fold_levers(fast, full=full)))
+            stack.enter_context(tenstorrent.lever_scope(fold_levers(fast, full=full, seq_len=seq_len)))
             if is_wormhole() and spec[:1] in ("", "+", "-"):
                 stack.enter_context(_wh_fast_knob_scope() if fast else _wh_normal_knob_scope())
             elif tenstorrent.lever("ef2_bh_knobs"):
@@ -2686,7 +2704,8 @@ def fold_complex(model, chains, *, num_loops=3, num_sampling_steps=20,
     try:
         # A worker folds many inputs on one open chip, and the kernel binaries of every shape it
         # has folded stay in DRAM until the program cache is cleared (evicting_programs_on_refusal).
-        with fold_scope(getattr(model, "_tt_fast", False), full=getattr(model, "_tt_full", False)):
+        with fold_scope(getattr(model, "_tt_fast", False), full=getattr(model, "_tt_full", False),
+                        seq_len=sum(len(c[1]) for c in chains)):
             res = tenstorrent.evicting_programs_on_refusal(lambda: ESMFold2InputBuilder().fold(
                 model, spi, num_loops=num_loops, num_sampling_steps=num_sampling_steps,
                 num_diffusion_samples=num_diffusion_samples, seed=seed))

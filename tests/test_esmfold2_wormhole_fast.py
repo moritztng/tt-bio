@@ -108,6 +108,23 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     assert all((n in full_normal) is wormhole for n in wh_full_only)
     assert all(n not in normal_set for n in wh_full_only)
     assert "pair_trans_pb_wh_norm" not in fast_set
+    # Size-gated WH normal stacks (spd-m-esmfold-8 w105a/w106a/w107g) and WH --fast n4t1 stack (w105b/w106g).
+    wh_s512_only = ("dit_shoist", "dit_gres_64", "dit_fc12g_b2a_64", "dit_fc12g_fpu", "dit_qkvg_64", "dit_qkvg_sig")
+    wh_gt512_only = ("trimul_t2pk", "t2_ln_nogb", "t2_pk_mb4", "t2_retile_batch", "t2_rt_alias", "t2_ln_fold_gb")
+    wh_n4t1 = ("ef2_atom_a2t_relu", "ef2_atom_gather_emb", "ef2_atom_sparse_bmm", "ef2_step_rm",
+               "t1_ln_nogb", "trimul_t1_hrr", "trimul_t1b8_near", "trimul_ln_fused")
+    for full_flag in (False, True):
+        s512_set = rt.fold_levers(False, full=full_flag, seq_len=512).split("+")
+        gt512_set = rt.fold_levers(False, full=full_flag, seq_len=768).split("+")
+        assert len(s512_set) == len(set(s512_set))
+        assert len(gt512_set) == len(set(gt512_set))
+        if wormhole:
+            assert all(n in s512_set and n not in gt512_set for n in wh_s512_only)
+            assert all(n in gt512_set and n not in s512_set for n in wh_gt512_only)
+        else:
+            assert all(n not in s512_set and n not in gt512_set for n in wh_s512_only)
+    if wormhole:
+        assert all(n in fast_set for n in wh_n4t1)
     assert ("trimul_bres_wh_dram" in fast_set) is wormhole
     assert ("trimul_bres_wh_dram" in normal_set) is wormhole
     # Blackhole's --fast group (_BH_FAST_EXTRA). It passed the fast bar on both accuracy sets, 11 complexes x
