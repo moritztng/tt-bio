@@ -2337,6 +2337,16 @@ _WH_FAST_EXTRA = (
     #   esmf_full (55f): PASS (dockq -0.0089, lddt +0.0030, plddt +0.0010, iptm -0.0144, docking 39->38/55, pose 0.735 vs 1.361 A).
     "+dit_kv_res+dit_mmgate+dit_sdpa_rd+dit_shoist_mm+dit_sig_cons"
     "+t2_ln_nogb+t2_pk_mb4+t2_retile_batch+t2_rt_alias"
+    # spd-m-esmfold-8 w105b/w106g n4t1 (4/4 fast-bar PASS, 11 complexes x 5 seeds = 55 paired folds each,
+    # 0 failed/non-finite; 1000 MHz WH ABBA in w105b on top of dmm5_t2b):
+    #   ef2f 512:  7.682 -> 7.587 s (-95 ms);  esmf 512: 12.762 -> 12.736 s (-26 ms);
+    #   ef2f 1280: 47.201 -> 47.109 s (-92 ms).
+    #   ef2f_512 (55f):  PASS (dockq -0.0062, lddt +0.0007, plddt -0.0010, iptm -0.0056, docking 29->30/55, pose 1.815 vs 4.800 A).
+    #   ef2f_full (55f): PASS (dockq -0.0052, lddt +0.0009, plddt -0.0002, iptm -0.0076, docking 30->29/55, pose 0.574 vs 1.796 A).
+    #   esmf_512 (55f):  PASS (dockq -0.0009, lddt +0.0003, lrmsd -2.8250, plddt -0.0018, docking 36->36/55, pose 1.467 vs 4.114 A).
+    #   esmf_full (55f): PASS (dockq -0.0086, lddt +0.0030, plddt +0.0010, iptm -0.0144, docking 39->38/55, pose 0.735 vs 1.361 A).
+    "+ef2_atom_a2t_relu+ef2_atom_gather_emb+ef2_atom_sparse_bmm+ef2_step_rm"
+    "+t1_ln_nogb+trimul_t1_hrr+trimul_t1b8_near+trimul_ln_fused"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
