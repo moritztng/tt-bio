@@ -235,7 +235,7 @@ def _path_source(name):
     from tt_bio import worker
 
     if name == "_predict_openfold3_one":
-        assert "openfold3_host_inputs(path, cfg" in inspect.getsource(
+        assert "self._host_inputs(path, cfg, openfold3_host_inputs" in inspect.getsource(
             worker._WorkerState._predict_openfold3_one), "OF3 stopped featurizing through the helper"
         return inspect.getsource(worker.openfold3_host_inputs)
     if name == "_predict_esmfold2_one":
@@ -243,9 +243,13 @@ def _path_source(name):
             worker._WorkerState._predict_esmfold2_one), "ESMFold2 stopped featurizing through the helper"
         return inspect.getsource(worker._WorkerState._esmfold2_inputs)
     if name == "_fold_opendde":
-        assert "self._opendde_inputs(path, cfg)" in inspect.getsource(
+        assert "self._host_inputs(path, cfg, opendde_host_inputs)" in inspect.getsource(
             worker._WorkerState._fold_opendde), "OpenDDE stopped featurizing through the helper"
-        return inspect.getsource(worker._WorkerState._opendde_inputs)
+        return inspect.getsource(worker.opendde_host_inputs)
+    if name == "_protenix_inputs":
+        assert "protenix_host_inputs(path, cfg)" in inspect.getsource(
+            worker._WorkerState._protenix_inputs), "Protenix stopped featurizing through the helper"
+        return inspect.getsource(worker.protenix_host_inputs)
     return inspect.getsource(getattr(worker._WorkerState, name))
 
 
@@ -259,7 +263,7 @@ def test_every_predict_path_calls_check_capabilities():
         src = _path_source(method)
         assert "check_capabilities(path, chains," in src, f"{method} does not call check_input"
     # protenix-v1/v2 reach it one level down, through the shared input builder.
-    assert "self._protenix_inputs(" in inspect.getsource(_WorkerState._fold_protenix)
+    assert "self._host_inputs(path, cfg, protenix_host_inputs)" in inspect.getsource(_WorkerState._fold_protenix)
 
 
 @pytest.mark.parametrize("model", ["esmfold2", "esmfold2-fast"])

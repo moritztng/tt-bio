@@ -101,7 +101,12 @@ def test_opendde_json_input_folds_its_own_msa_and_searches_nothing(tmp_path, mon
         pass
 
     class Fake:
+        _prefetch = None
+        _prefetch_dirs: dict = {}
+        lease_ahead = None
         _opendde_inputs = W._WorkerState._opendde_inputs
+        _host_inputs = W._WorkerState._host_inputs
+        _prefetch_next = W._WorkerState._prefetch_next
 
         def _maybe_ref_bf16(self):
             raise Stop
