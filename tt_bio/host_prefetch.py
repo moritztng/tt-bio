@@ -13,7 +13,7 @@ strictly serialised: OpenFold3's thread form measured 1.0-1.2 s a fold SLOWER. A
 
 Why shared memory. Host inputs reach 0.75-1.6 GB; a pickle round trip costs more than the
 featurisation it hides. `file_system` sharing names a /dev/shm segment per storage, so the parent
-maps the bytes rather than copying them (0.013 s for a 1.6 GB set, perf/bxf_of3/shm_handover.py).
+maps the bytes rather than copying them (0.013 s for a 1.6 GB set).
 NOT `file_descriptor` (torch's default): the receiver connects back to the sender's resource-sharer
 thread, which a featurising child does not reliably serve (EOFError in answer_challenge).
 

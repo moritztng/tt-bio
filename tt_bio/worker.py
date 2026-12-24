@@ -2445,9 +2445,11 @@ class _WorkerState:
         passes `start_next=False` and calls `_prefetch_next` itself."""
         hook = _prefetch_hook(cfg.get("model"))
         out, job_id = None, cfg.get("job_id")
-        if self._prefetch is not None and hook and job_id:
-            out = self._prefetch.take(job_id, hook)
-        d = self._prefetch_dirs.pop(job_id, None) if job_id else None
+        prefetch = getattr(self, "_prefetch", None)
+        if prefetch is not None and hook and job_id:
+            out = prefetch.take(job_id, hook)
+        dirs = getattr(self, "_prefetch_dirs", None)
+        d = dirs.pop(job_id, None) if (dirs is not None and job_id) else None
         if d is not None:
             shutil.rmtree(d, ignore_errors=True)
         if out is None:
@@ -2465,8 +2467,9 @@ class _WorkerState:
         and so does a job that will not stage here: its own staging reports the error."""
         from tt_bio import host_prefetch
 
-        lease_ahead, self.lease_ahead = self.lease_ahead, None
-        if (lease_ahead is None or self._ahead is not None or hook is None
+        lease_ahead = getattr(self, "lease_ahead", None)
+        self.lease_ahead = None
+        if (lease_ahead is None or getattr(self, "_ahead", None) is not None or hook is None
                 or not host_prefetch.enabled()):
             return
         import threading
@@ -2483,8 +2486,10 @@ class _WorkerState:
             if not jobs or lease.get("run_id") != self.run_id:
                 return
             job = jobs[0]
-            if self._prefetch is None:
+            if getattr(self, "_prefetch", None) is None:
                 self._prefetch = host_prefetch.HostPrefetch()
+            if getattr(self, "_prefetch_dirs", None) is None:
+                self._prefetch_dirs = {}
             # Staged under the name the job's own staging uses: the MSA stage keys on the stem.
             d = Path(tempfile.mkdtemp(prefix=f"tt-bio-pre-{job['id']}-"))
             try:
@@ -2501,7 +2506,7 @@ class _WorkerState:
 
     def collect_ahead(self) -> dict | None:
         """The lease the lookahead got, if one ran; waits for it to return."""
-        if self._ahead is None:
+        if getattr(self, "_ahead", None) is None:
             return None
         t, box = self._ahead
         self._ahead = None
