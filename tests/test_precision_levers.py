@@ -67,7 +67,7 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert "dit_lofi" in bh_fast and "dit_lofi" not in bh_normal
     bh_ob_normal, bh_ob_fast = of3.BH_MODEL_LEVERS["openbind"]
     assert (bh_ob_normal | bh_ob_fast) <= set(T.LEVERS)
-    assert bh_ob_normal == of3.NORMAL_LEVERS | of3._OB_BH_NORMAL_PLNPB_EXNOS_FC | of3._OB_BH_NORMAL_WHNORM
+    assert bh_ob_normal == of3.NORMAL_LEVERS | of3._OB_BH_NORMAL_PLNPB_EXNOS_FC | of3._OB_BH_NORMAL_WHNORM | of3._OB_BH_NORMAL_BHTRK
     assert bh_ob_fast == bh_fast - of3._OF3_BH_FAST_3X
     assert not (of3._OF3_BH_FAST_3X & bh_ob_fast)
     assert "opm_fused_chunked" in bh_ob_normal and "opm_fused_chunked" in bh_ob_fast
