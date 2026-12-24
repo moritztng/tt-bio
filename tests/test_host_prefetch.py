@@ -68,3 +68,24 @@ def test_disabled_by_env(monkeypatch):
     assert not host_prefetch.enabled()
     monkeypatch.delenv("TT_BIO_PREFETCH")
     assert host_prefetch.enabled()
+
+
+def test_host_inputs_works_on_uninitialized_worker_state(tmp_path):
+    """Stubs built with `object.__new__(_WorkerState)` skip `__init__`; prefetch state is optional."""
+    from tt_bio.worker import _WorkerState
+
+    state = object.__new__(_WorkerState)
+    cfg = {"model": "openfold3", "job_id": "stub-1"}
+    calls = []
+
+    def build(path, c, **kw):
+        calls.append((path, c["job_id"], kw))
+        return "inline"
+
+    assert state._host_inputs(tmp_path / "x.yaml", cfg, build, start_next=True, extra=1) == "inline"
+    assert state._host_inputs(tmp_path / "x.yaml", cfg, build, start_next=False) == "inline"
+    assert state.collect_ahead() is None
+    assert calls == [
+        (tmp_path / "x.yaml", "stub-1", {"extra": 1}),
+        (tmp_path / "x.yaml", "stub-1", {}),
+    ]
