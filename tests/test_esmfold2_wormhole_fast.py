@@ -190,14 +190,28 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
     orig_ws_lnf = pair_swiglu_ws.WS_LN_FAST
     orig_dts = bmm_res.DRAM_TAIL_SPLIT
     orig_t2pk_rot = trimul_tail.T2PK_ROT
+    orig_t2pk_in = trimul_tail.T2PK_IN
+    orig_t2pk_ts = trimul_tail.T2PK_TAIL_SPLIT
+    orig_t2_mr = trimul_tail.T2_MR_ALIAS
+    orig_t2_xc = trimul_tail.T2_XC_P_ALIAS
+    orig_t2_dv = trimul_tail.T2_DROP_VAR
+    orig_t1_zil = trimul_tail.T1_ZIL
+    orig_t1_wpt = trimul_tail.T1_WPAIR_TRID
     orig_lm_cf = rt.WH_LM_COMB_FOLD
     with rt.fold_scope(True):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 8}
         assert trimul_tail.T1_GOUT_FL == 4
         assert trimul_tail.T1_FGD == 4
         assert trimul_tail.T1_ZPRE == 4
+        assert trimul_tail.T1_ZIL == 1
+        assert trimul_tail.T1_WPAIR_TRID == 1
         assert trimul_tail.T1_LN_FUSED == 3
         assert trimul_tail.T2_LN_FUSED == 3
+        assert trimul_tail.T2PK_IN == 4
+        assert trimul_tail.T2_MR_ALIAS == 1
+        assert trimul_tail.T2_XC_P_ALIAS == 1
+        assert trimul_tail.T2_DROP_VAR == 1
+        assert trimul_tail.T2PK_TAIL_SPLIT == 4
         assert rt.EF2_INJECT_FUSE is True
         assert pair_swiglu_ws.WS_LN_FAST is True
         assert bmm_res.DRAM_TAIL_SPLIT == 8
@@ -205,28 +219,50 @@ def test_wh_fast_knob_scope_saves_and_restores(monkeypatch):
         assert rt.WH_LM_COMB_FOLD is True
     assert trimul_tail.T1_NB == orig_nb
     assert trimul_tail.T1_LN_FUSED == orig_lnf
+    assert trimul_tail.T1_ZIL == orig_t1_zil
+    assert trimul_tail.T1_WPAIR_TRID == orig_t1_wpt
+    assert trimul_tail.T2PK_IN == orig_t2pk_in
+    assert trimul_tail.T2PK_TAIL_SPLIT == orig_t2pk_ts
+    assert trimul_tail.T2_MR_ALIAS == orig_t2_mr
+    assert trimul_tail.T2_XC_P_ALIAS == orig_t2_xc
+    assert trimul_tail.T2_DROP_VAR == orig_t2_dv
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
     assert trimul_tail.T2PK_ROT is orig_t2pk_rot
     assert rt.WH_LM_COMB_FOLD is orig_lm_cf
-    # Normal mode applies _WH_NORMAL_KNOBS (promoted in spd-m-esmfold-8 w42+w43; matches w42/w43 all_norm grade).
+    # Normal mode applies _WH_NORMAL_KNOBS (promoted in spd-m-esmfold-8 w42+w43; matches w42/w43 all_norm grade;
+    # bit-exact T1/T2PK knobs added in w114).
     orig_t2_lnf = trimul_tail.T2_LN_FUSED
     orig_t2_gpace = trimul_tail.T2_GPACE
     orig_t1_gwr = trimul_tail.T1_GATH_WR
     with rt.fold_scope(False):
         assert trimul_tail.T1_NB == {(12, 16, 12): 8, (8, 16, 8): 4}
         assert trimul_tail.T1_GATH_WR == 2
+        assert trimul_tail.T1_ZIL == 1
+        assert trimul_tail.T1_WPAIR_TRID == 1
         assert trimul_tail.T1_LN_FUSED == 3
         assert trimul_tail.T2_LN_FUSED == 3
         assert trimul_tail.T2_GPACE == 2
+        assert trimul_tail.T2PK_IN == 4
+        assert trimul_tail.T2_MR_ALIAS == 1
+        assert trimul_tail.T2_XC_P_ALIAS == 1
+        assert trimul_tail.T2_DROP_VAR == 1
+        assert trimul_tail.T2PK_TAIL_SPLIT == 4
         assert bmm_res.DRAM_TAIL_SPLIT == 8
         assert rt.EF2_INJECT_FUSE is True
         assert pair_swiglu_ws.WS_LN_FAST is True
     assert trimul_tail.T1_LN_FUSED == orig_lnf
     assert trimul_tail.T1_GATH_WR == orig_t1_gwr
+    assert trimul_tail.T1_ZIL == orig_t1_zil
+    assert trimul_tail.T1_WPAIR_TRID == orig_t1_wpt
     assert trimul_tail.T2_LN_FUSED == orig_t2_lnf
     assert trimul_tail.T2_GPACE == orig_t2_gpace
+    assert trimul_tail.T2PK_IN == orig_t2pk_in
+    assert trimul_tail.T2PK_TAIL_SPLIT == orig_t2pk_ts
+    assert trimul_tail.T2_MR_ALIAS == orig_t2_mr
+    assert trimul_tail.T2_XC_P_ALIAS == orig_t2_xc
+    assert trimul_tail.T2_DROP_VAR == orig_t2_dv
     assert bmm_res.DRAM_TAIL_SPLIT == orig_dts
     assert rt.EF2_INJECT_FUSE is orig_inj
     assert pair_swiglu_ws.WS_LN_FAST is orig_ws_lnf
