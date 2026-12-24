@@ -574,10 +574,26 @@ _OB_BH_NORMAL_PLNPB_EXNOS_WHNORM_FC = frozenset({
 # tm +0.0142, plddt +0.0013, iptm +0.0143, docking 29/44 -> 29/44 (65.9%), median speed -33.2% (page -38.2%).
 # S11 PASS (state/spd/grade-n25nk-g1-11of11.md): dockq -0.0434 [-0.1125, +0.0015], lddt_ca -0.0004,
 # tm +0.0015, plddt -0.0044, iptm -0.0268, docking 25/44 -> 28/44 (63.6%), repro med 0.543 A, median speed -29.3%.
+# OpenFold3 Blackhole normal promotes graded EX_NOS + opm_fused_chunked (bh_of3_norm_exnos_fc_g{1,512} f2).
+# Grades (qb1/qb2 p150a, 1350 MHz, te51d95dc2, 44 paired folds each, 0 failed/non-finite):
+# S11 PASS (grade-bh_of3_norm_exnos_fc_g1-f2-11of11.md): dockq -0.0015 [-0.0063, +0.0039], lddt_ca -0.0007,
+# tm -0.0015, lrmsd +0.1951, irmsd -0.0465, plddt -0.0009 [-0.0022, -0.0001], iptm -0.0099,
+# docking 19 -> 19/44 (43.2%), pose med 0.679 A vs A/A 1.580 A, repro (2/11) med 0.144 A max 0.868 A,
+# deep-MSA warm med -16.23%.
+# S512 PASS (grade-bh_of3_norm_exnos_fc_g512-f2-11of11.md): dockq +0.0029 [-0.0057, +0.0144], lddt_ca -0.0001,
+# tm +0.0064, lrmsd -2.2073, irmsd -0.7198, plddt +0.0025, iptm -0.0016,
+# docking 24 -> 24/44 (54.5%), pose med 1.544 A vs A/A 1.708 A, repro (2/11) med 0.613 A max 4.928 A,
+# deep-MSA warm med -15.87%.
+# cdk2x2_512 (qb2, 1331-1343 MHz, n=4): of3_norm_exnos_only 5.526 -> 5.184 s (-6.19%);
+# of3_norm_fc_only 5.524 -> 5.421 s (-1.86%); of3_norm_exnos_fc_pro 5.575 -> 5.068 s (-9.09%, 1.006x A100).
+_OF3_BH_NORMAL_EXNOS_FC = frozenset({
+    "dit_mask_chain", "dit_mask_mcast", "of3_nproj_pre", "of3_alg_update",
+    "adaln_mod", "atom_dit_fuse", "conf_dev_s", "opm_fused_chunked",
+})
 BH_MODEL_LEVERS = {
     "openfold3": (
         NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
-        | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"},
+        | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"} | _OF3_BH_NORMAL_EXNOS_FC,
         FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X),
     "openbind": (
         NORMAL_LEVERS | _OB_BH_NORMAL_PLNPB_EXNOS_WHNORM_FC,
