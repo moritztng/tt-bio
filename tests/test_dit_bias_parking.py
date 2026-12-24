@@ -49,6 +49,10 @@ def test_token_dit_is_the_same_with_parked_biases(monkeypatch, fp32):
     s = torch.randn(1, NT, sd["diffusion_conditioning.linear_no_bias_s.weight"].shape[0])
     up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=dm._dit_dtype)
 
+    # Both resident and parked runs must execute the same bias-compute path so this test isolates
+    # parking/upload byte-identity from fused-vs-unfused matmul rounding across 24 DiT blocks.
+    monkeypatch.setattr(dm, "_dit_bias_fused_pack", lambda *args, **kwargs: None)
+
     def dit():
         biases = dm._dit_block_biases(dm._dit_z_device(pair_z))
         return biases, ttnn.to_torch(dm._token_dit_device(up(a), up(s), biases, NT))
