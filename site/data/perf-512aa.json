@@ -856,12 +856,12 @@
           "when": "2026-12-21T02:39:09Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 4.027,
+            "s_per_fold": 3.886,
             "n": 4,
-            "spread_pct": 3.25,
+            "spread_pct": 1.52,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 0765b9ca1, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-25T07:55:28Z"
+            "versions": "tt-bio main ceece9d57, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-25T15:23:19Z"
           }
         },
         "h200": {
@@ -1007,12 +1007,12 @@
             "versions": "tt-bio main a8307be13 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
             "when": "2026-12-24T22:53:50Z",
             "fast": {
-              "s_per_design": 18.113,
+              "s_per_design": 18.948,
               "n": 4,
-              "spread_pct": 6.64,
+              "spread_pct": 13.09,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 84c85f4cc + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-23T15:40:16Z"
+              "versions": "tt-bio main ceece9d57 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-25T15:30:39Z"
             }
           },
           "h200": {
@@ -1348,12 +1348,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_fold": 3.028,
+            "s_per_fold": 3.143,
             "n": 4,
-            "spread_pct": 8.45,
+            "spread_pct": 9.13,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 43b9c7b97 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 3",
-            "when": "2026-12-24T09:30:39Z",
+            "versions": "tt-bio main ceece9d57 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-25T15:31:52Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)"
           },
           "h200": {
