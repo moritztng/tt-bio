@@ -532,13 +532,18 @@ _OF3_WH_FAST_B2O_KNOBS = (
 #       docking 25 -> 27/44 (61.4%); speed 11/11 faster (-1.59% med, 5 samples).
 #       Watch: 9LV4 pLDDT -0.043, 9HL2 DockQ -0.260, repro subset (3/11: 9HL2, 9LLG, 9LV4) med 1.826 A max 3.517 A.
 # cdk2x2_512 (.103, 1000 MHz, n=4): wh_of3_b2o_w6_ab ob_b2o_full 9.631 -> 9.340 s (-0.291 s, -3.02%, below 9.57 s GREEN).
-# OpenFold3 Wormhole --fast adds opm_fused_chunked (capped on WH to st<=128, S<=4096 in opm_fused.py).
-# Grades (.103 UF-EV-A2-GWH01, 1000 MHz, w43b0385210, 44 paired folds each, 0 failed/non-finite):
+# OpenFold3 and OpenBind-0 Wormhole --fast add opm_fused_chunked (capped on WH to st<=128, S<=4096 in opm_fused.py).
+# OpenFold3 grades (.103 UF-EV-A2-GWH01, 1000 MHz, w43b0385210, 44 paired folds each, 0 failed/non-finite):
 # S11 PASS (grade-wh_of3_fast_il4_g1-f2.md; f1 il4/wmc was bit-identical to f0): dockq +0.0265, lddt_ca -0.0015,
 #   tm +0.0078, lrmsd -1.5624, irmsd -0.8684, plddt -0.0002, iptm -0.0159, docking 20 -> 21/44 (47.7%).
 # S512 PASS (grade-wh_of3_fast_il4_g512-f2.md; f1 il4/wmc was bit-identical to f0): dockq -0.0004, lddt_ca +0.0029,
 #   tm -0.0024, lrmsd -0.0150, irmsd -0.2000, plddt +0.0045, iptm +0.0082, docking 24 -> 24/44 (54.5%).
 # cdk2x2_512 (wh_of3_ob_w14_ab of3_fast_fc_only, 1000 MHz, n=4): 9.465 -> 9.164 s (-0.301 s, -3.18%, 4/4).
+# OpenBind-0 grades (1000 MHz, w43b0385210, 44 paired folds each, 0 failed/non-finite):
+# S11 PASS (wh_ob_fast_fc_il4_g1_grade.json): dockq +0.0005, lddt_ca +0.0001, tm -0.0002, lrmsd -0.0216,
+#   irmsd +0.0179, plddt -0.0001, iptm -0.0055, docking 27 -> 27/44 (61.4%), pose med 0.000 A (floor 2.063 A).
+# S512 PASS (grade-wh_ob_fast_fc_il4_g512-f1-11of11.md): dockq +0.0002, lddt_ca -0.0001, tm -0.0003,
+#   lrmsd -0.0076, irmsd -0.0051, plddt +0.0001, iptm -0.0010, docking 29 -> 29/44 (65.9%), pose med 0.000 A (floor 1.416 A).
 _OF3_WH_FAST_OPM_FC = frozenset({"opm_fused_chunked"})
 WH_MODEL_LEVERS = {
     "openfold3": (
@@ -546,7 +551,7 @@ WH_MODEL_LEVERS = {
         WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS | _OF3_WH_FAST_OPM_FC),
     "openbind": (
         WH_NORMAL_LEVERS | WH_NORMAL_MODEL_LEVERS["openbind"],
-        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS),
+        WH_FAST_LEVERS | _OF3_WH_FAST_DIT64 | _OF3_WH_FAST_W2 | _OF3_WH_FAST_B2O_LEVERS | _OF3_WH_FAST_OPM_FC),
 }
 # OpenBind-0 Blackhole normal promotes graded PLNPB + EX_NOS + opm_fused_chunked (bh_ob_norm_nosparse_g{1,512} f2),
 # plus WHNORM (dit_fuse, dit_l1, dit_kl1, apb_ln, trimul_sig6; bh_ob_norm_whnorm_g{1,512} f2).
