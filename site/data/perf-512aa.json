@@ -1644,13 +1644,13 @@
             "versions": "tt-bio main 0765b9ca1, ttnn 0.68.0, qb1 p150a card 1",
             "when": "2026-12-25T07:19:21Z",
             "fast": {
-              "s_per_batch": 0.10406,
+              "s_per_batch": 0.10033,
               "n": 7,
-              "spread_pct": 18.36,
+              "spread_pct": 27.06,
               "batch": 1,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 921a0288b, ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-23T00:29:39Z"
+              "versions": "tt-bio main 0765b9ca1, ttnn 0.68.0, qb1 p150a card 1",
+              "when": "2026-12-25T07:23:03Z"
             }
           },
           "h200": {
@@ -1723,13 +1723,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.01667,
+            "s_per_batch": 0.01809,
             "n": 7,
-            "spread_pct": 81.82,
+            "spread_pct": 57.1,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 9d976bad8, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-23T09:13:55Z",
+            "versions": "tt-bio main 0765b9ca1, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-25T07:23:27Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.01817,
@@ -1857,13 +1857,13 @@
             "versions": "tt-bio main 66ca44249, ttnn 0.68.0, qb1 p150a card 0",
             "when": "2026-12-23T01:47:28Z",
             "fast": {
-              "s_per_batch": 0.11269,
+              "s_per_batch": 0.11041,
               "n": 7,
-              "spread_pct": 23.14,
+              "spread_pct": 10.89,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 3404a950a, ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-24T14:21:18Z"
+              "versions": "tt-bio main 0765b9ca1, ttnn 0.68.0, qb1 p150a card 1",
+              "when": "2026-12-25T07:27:59Z"
             }
           },
           "h200": {
