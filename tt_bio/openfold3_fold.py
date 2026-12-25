@@ -641,11 +641,24 @@ _OB_BH_NORMAL_DITOPT = frozenset({
 # - OB S11 full 11/11 (grade-bh_ob_fast_t1_fg_b8_g1-f1-11of11.md, 44 paired folds, 0 failed/non-finite):
 #   bit-for-bit identical (0.000 A max dev on all 44 paired folds) due to (B, S) == (1, 512) gate.
 # - cdk2x2_512 (bh_of3_ob_w21_ab, qb2 1350/1346.5 MHz, n=4): 3.643 -> 3.498 s (-0.145 s, -3.98%).
+# Adds T1_FG_G8 (gated on not is_wormhole() and pkey == (4, 8, 4), so both S=512 and S=11 graded):
+# - OB S512 PASS (bh_ob_fast_t1_fg_b8_g8_g512, 44 paired folds, 0 failed):
+#   dockq -0.0252 [-0.0406, -0.0115], lddt_ca -0.0009 [-0.0022, +0.0000], tm -0.0064 [-0.0111, -0.0022],
+#   plddt -0.0002 [-0.0012, +0.0007], iptm -0.0056 [-0.0112, -0.0004], docking 29 -> 28/44 (63.6%),
+#   pose med 0.583 A vs A/A 0.654 A (kill bar 0.6 A), repro (5/11) med 0.171 A,
+#   deep-MSA warm med -1.59% (-0.203 s, 10/11 faster).
+# - OB S11 PASS (grade-bh_ob_fast_t1_fg_b8_g8_g1-f1-11of11.md, 44 paired folds, 0 failed):
+#   dockq -0.0125 [-0.0353, +0.0031], lddt_ca +0.0007 [-0.0003, +0.0018], tm +0.0037 [-0.0051, +0.0144],
+#   lrmsd +0.5259 [-2.5584, +4.3270], irmsd +0.5212 [-0.1028, +1.5645], plddt -0.0001 [-0.0010, +0.0007],
+#   iptm +0.0033 [-0.0039, +0.0105], docking 28 -> 28/44 (63.6%),
+#   pose med 0.481 A vs A/A 1.202 A (kill bar 0.6 A), repro (2/11) med 0.105 A.
+# - cdk2x2_512 (bh_of3_ob_w22_ab, qb2 1334.0/1350.0 MHz, n=4): 3.639 -> 3.412 s (-0.227 s, -6.24%).
 _OB_BH_FAST_T1_FG_B8_KNOBS = (
     ("trimul_tail", "T1_LUT2Z_PIPE", False),
     ("trimul_tail", "T1_FG_B8", True),
     ("trimul_tail", "T1_FG_AB", True),
     ("trimul_tail", "T1_FG_IL", 16),
+    ("trimul_tail", "T1_FG_G8", True),
 )
 _OF3_BH_NORMAL_SK_KNOBS = (
     ("openfold3_trunk", "PF_TRACE", True),
