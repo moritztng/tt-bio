@@ -629,6 +629,24 @@ _OF3_BH_NORMAL_DITOPT = frozenset({
 _OB_BH_NORMAL_DITOPT = frozenset({
     "dit_qbox", "dit_q128", "dit_sdpa_rd", "dit_shoist", "ws_psilu",
 })
+# OpenBind-0 Blackhole --fast promotes the 4 trimul_tail fg_b8 knobs (already inside _OF3_BH_FAST_KNOBS for
+# openfold3). Isolates BMM_RES [2200, 2200] -> [2200, 0] at S=512 without the pLDDT drop from full _OF3_BH_FAST_KNOBS.
+# Note: trimul_tail.py gates bh_fg on not is_wormhole(), pkey == (4, 8, 4), and (B, S) == (1, 512), so S != 512 is bit-identical.
+# Grades (qb2 p150a, 1343 MHz med, t0765b9ca1):
+# - OB S512 PASS (grade-bh_ob_fast_t1_fg_b8_g512-11of11.md, 44 paired folds, 0 failed/non-finite):
+#   dockq -0.0073 [-0.0232, +0.0116], lddt_ca +0.0011 [-0.0002, +0.0030], tm -0.0010,
+#   plddt -0.0002 [-0.0009, +0.0005], iptm -0.0020, docking 29 -> 29/44 (65.9%),
+#   pose med 0.480 A vs A/A 0.654 A (kill bar 0.6 A), repro (5/11) med 0.104 A,
+#   deep-MSA warm med -1.54% (10/11 faster).
+# - OB S11 full 11/11 (grade-bh_ob_fast_t1_fg_b8_g1-f1-11of11.md, 44 paired folds, 0 failed/non-finite):
+#   bit-for-bit identical (0.000 A max dev on all 44 paired folds) due to (B, S) == (1, 512) gate.
+# - cdk2x2_512 (bh_of3_ob_w21_ab, qb2 1350/1346.5 MHz, n=4): 3.643 -> 3.498 s (-0.145 s, -3.98%).
+_OB_BH_FAST_T1_FG_B8_KNOBS = (
+    ("trimul_tail", "T1_LUT2Z_PIPE", False),
+    ("trimul_tail", "T1_FG_B8", True),
+    ("trimul_tail", "T1_FG_AB", True),
+    ("trimul_tail", "T1_FG_IL", 16),
+)
 _OF3_BH_NORMAL_SK_KNOBS = (
     ("openfold3_trunk", "PF_TRACE", True),
     ("openfold3_trunk", "PF_TRACE_SKIP_MASK", True),
@@ -1232,6 +1250,9 @@ class OpenFold3(Module):
         self._bh_fast_knobs = (
             not _T.is_wormhole() and model == "openfold3" and _OF3_BH_FAST_2X <= self._levers
         )
+        self._ob_bh_fast_t1_fg_b8_knobs = (
+            not _T.is_wormhole() and model == "openbind" and _OF3_BH_FAST_2X <= self._levers
+        )
         self._bh_normal_sk_knobs = (
             not _T.is_wormhole()
             and model in ("openfold3", "openbind")
@@ -1248,10 +1269,13 @@ class OpenFold3(Module):
 
     @contextlib.contextmanager
     def bh_fast_scope(self):
-        """Apply verified OF3 Blackhole --fast, BH normal SK, or opt-in WH module knobs for the duration of a build/fold."""
+        """Apply verified OF3 Blackhole --fast, OB Blackhole --fast fg_b8, BH normal SK, or opt-in WH module knobs for the duration of a build/fold."""
         if getattr(self, "_bh_fast_knobs", False):
             knobs = _OF3_BH_FAST_KNOBS
             nb_upd = _OF3_T1_NB_8
+        elif getattr(self, "_ob_bh_fast_t1_fg_b8_knobs", False):
+            knobs = _OB_BH_FAST_T1_FG_B8_KNOBS
+            nb_upd = None
         elif getattr(self, "_bh_normal_sk_knobs", False):
             knobs = _OF3_BH_NORMAL_SK_KNOBS
             nb_upd = None
