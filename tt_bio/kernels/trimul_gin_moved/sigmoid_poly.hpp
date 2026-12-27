@@ -6,7 +6,7 @@
 // round-to-nearest-even of DST to bf16 ahead of a pack.
 #pragma once
 
-#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG) || defined(TAIL_PG) || defined(GATE_PACK_THREAD)))
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG) || defined(TAIL_PG) || defined(GATE_PACK_THREAD) || defined(GATE_LUT2)))
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #include "sfpi.h"
 
