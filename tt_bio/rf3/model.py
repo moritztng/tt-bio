@@ -369,6 +369,18 @@ class DiffusionModule(Module):
         return torch.cat(out, dim=0)
 
 
+# Blackhole --fast: OpenFold3's `_OF3_BH_FAST_KNOBS` on the shared Pairformer modules, without the LoFi fidelity
+# knobs (cdk2x2_512 on p150a 14.69 -> 13.11 s over the lever set above; spd-m-rf3-9 rf3_kb_bh `kl`).
+_BH_FAST_KNOB_MODS = frozenset({"pair_ln", "pair_swiglu_ws", "pair_trans_pb", "trimul_tail", "triatt_ln",
+                                "triatt_sdpa_tail"})
+_BH_FAST_KNOB_DROP = r"FIDELITY|FID$"
+
+
+def _pairformer_knobs():
+    from tt_bio.openfold3_fold import _OF3_BH_FAST_KNOBS
+    return _OF3_BH_FAST_KNOBS
+
+
 class RF3(Module):
     """RF3 on Tenstorrent: `predict(f)` -> coordinates, distogram, confidence."""
 
@@ -381,7 +393,12 @@ class RF3(Module):
         wh = _T.is_wormhole()
         self._levers = _T.model_levers(WH_LEVERS_NORMAL if wh else LEVERS_NORMAL,
                                        WH_LEVERS_FAST if wh else LEVERS_FAST)
-        with _T.lever_scope(self._levers):
+        # Blackhole --fast also takes OpenFold3's graded Pairformer kernel knobs (structural and byte-width
+        # knobs, not the LoFi fidelities), set through the shared `knob_scope`.
+        self._knob_args = (
+            (_pairformer_knobs(), _BH_FAST_KNOB_MODS, _BH_FAST_KNOB_DROP)
+            if not wh and LEVERS_FAST <= self._levers else ((),))
+        with _T.lever_scope(self._levers), _T.knob_scope(*self._knob_args):
             self._build(compute_kernel_config, n_pairformer_blocks, n_msa_blocks,
                         n_dit_blocks, n_confidence_layers, sigma_data, num_timesteps,
                         with_confidence)

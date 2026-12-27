@@ -1585,6 +1585,31 @@ def lever_scope(names):
         _FAST_MODE = prev
 
 
+@contextlib.contextmanager
+def knob_scope(knobs, modules=None, drop=None):
+    """Set module-level kernel knobs `(module, ATTR, value)` from a graded tuple (e.g. openfold3_fold's
+    `_OF3_BH_FAST_KNOBS`) for the duration of the block, then restore them. `modules` keeps only those
+    modules, `drop` is a regex on ATTR to skip. The knobs are the shared Pairformer kernels' own."""
+    import importlib
+    import re
+    saved = []
+    try:
+        for mod_name, attr, value in knobs:
+            if modules and mod_name not in modules:
+                continue
+            if drop and re.search(drop, attr):
+                continue
+            mod = importlib.import_module(f"tt_bio.{mod_name}")
+            saved.append((mod, attr, getattr(mod, attr)))
+            if mod_name == "triatt_ln" and attr == "LN_FIDELITY" and value == "LoFi":
+                value = ttnn.MathFidelity.LoFi
+            setattr(mod, attr, value)
+        yield
+    finally:
+        for mod, attr, prev in reversed(saved):
+            setattr(mod, attr, prev)
+
+
 def under_levers(method):
     """Run a model entry point under the model's own `_levers` (see `model_levers`)."""
     @functools.wraps(method)
@@ -1600,7 +1625,7 @@ def under_lever_scope(method):
     def run(self, *a, **kw):
         if not getattr(self, "use_tenstorrent", True):
             return method(self, *a, **kw)
-        with lever_scope(self._levers):
+        with lever_scope(self._levers), knob_scope(*getattr(self, "_knob_args", ((),))):
             return method(self, *a, **kw)
     return run
 
