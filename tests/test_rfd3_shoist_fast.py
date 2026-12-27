@@ -17,7 +17,8 @@ from tt_bio.tenstorrent import get_device, is_wormhole
 
 
 def test_dit_shoist_b8_arch_gate_cpu():
-    with patch.dict(os.environ, {}, clear=False):
+    # Legacy b8 gate with the asymmetric hoist pinned off (asym is covered below).
+    with patch.dict(os.environ, {}, clear=False), patch.object(_m, "_DIT_SHOIST_ASYM", False):
         os.environ.pop("RFD3_DIT_SHOIST_B8", None)
         with patch.object(_m, "_DIT_SHOIST_B8_ENV", None), patch.object(_m, "_DIT_SHOIST_DEF", False):
             with patch.object(_m, "is_wormhole", return_value=True):
@@ -35,6 +36,23 @@ def test_dit_shoist_b8_arch_gate_cpu():
                 assert _m._dit_shoist_b8_on() is False
                 assert _m._dit_shoist_defer_sig_on() is False
 
+
+def test_dit_shoist_asym_arch_gate_cpu():
+    # shasym: default-on on Blackhole only; forces b8 + deferred sigmoid on g, keeps fused sigmoid on sc.
+    with patch.object(_m, "_DIT_SHOIST_ASYM", None), patch.object(_m, "_DIT_SHOIST_B8_ENV", None), \
+            patch.object(_m, "_DIT_SHOIST_DEF", False):
+        with patch.object(_m, "is_wormhole", return_value=False):
+            assert _m._dit_shoist_asym_on() is True
+            assert _m._dit_shoist_b8_on() is True
+            assert _m._dit_shoist_defer_sig_on() is True
+            assert _m._dit_shoist_defer_sig_sc_on() is False
+        with patch.object(_m, "is_wormhole", return_value=True):
+            assert _m._dit_shoist_asym_on() is False
+            assert _m._dit_shoist_defer_sig_sc_on() is True
+    with patch.object(_m, "_DIT_SHOIST_ASYM", False), patch.object(_m, "_DIT_SHOIST_B8_ENV", None), \
+            patch.object(_m, "_DIT_SHOIST_DEF", False), patch.object(_m, "is_wormhole", return_value=False):
+        assert _m._dit_shoist_asym_on() is False
+        assert _m._dit_shoist_b8_on() is False
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     af = a.float().reshape(-1)
