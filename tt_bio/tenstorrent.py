@@ -3211,6 +3211,7 @@ _DIT_COND_STEPS_ROWS = 4096
 _B2_TOKEN_DIT_SDPA = env_flag("BOLTZ2_TOKEN_DIT_SDPA", True)
 _DIT_QKVG_LOFI = False
 _DIT_GRES_LOFI = False
+_WH_QKVG_DRAM = False
 _SDPA32_Q64 = False
 _SDPA32_K512_ANY = False
 _ADALN_G1_FAST = False
@@ -3669,7 +3670,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
             and nt == 24 and mt >= 20 and mt % 2 == 0 and resid.dtype in (ttnn.bfloat16, ttnn.float32)):
         from tt_bio import dit_mcast
         _gr_ckc = ckc
-        if (_DIT_GRES_LOFI or env_flag("TT_BIO_DIT_GRES_LOFI", False)) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+        if env_flag("TT_BIO_DIT_GRES_LOFI", bool(_DIT_GRES_LOFI)) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
             _gr_ckc = ttnn.init_device_compute_kernel_config(
                 x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                 math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
@@ -3691,7 +3692,7 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
         _mga_fn = dit_mcast.matmul_gate_add_10x12 if lever("dit_10x12") else dit_mcast.matmul_gate_add_8x12v3
         _ig_kw = {"in_gate": in_gate, "in_gate_presig": in_gate_presig} if in_gate is not None else {}
         _gr_ckc = ckc
-        if env_flag("TT_BIO_DIT_GRES_LOFI", False) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+        if env_flag("TT_BIO_DIT_GRES_LOFI", bool(_DIT_GRES_LOFI)) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
             _gr_ckc = ttnn.init_device_compute_kernel_config(
                 x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                 math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
@@ -4275,12 +4276,17 @@ def dit_rows(bias, n: int) -> int:
 def pad_dit_bias(b, n: int, to: int):
     """A `[.., n, n]` additive bias as `[.., to, to]`: new query rows 0, new key columns masked, the
     order `_stage_token_bias` pads in. Inside the last tile a pad relabels its source rather than
-    copying (`_sdpa_pad_ragged`), so nothing here is freed explicitly."""
+    copying (`_sdpa_pad_ragged`), so intermediates are freed only when their buffer is distinct."""
     if to == n:
         return b
     nb = len(b.shape)
-    b = ttnn.pad(b, [(0, 0)] * (nb - 2) + [(0, to - n), (0, 0)], value=0.0)
-    return ttnn.pad(b, [(0, 0)] * (nb - 1) + [(0, to - n)], value=_SDPA_PAD_MASK)
+    b1 = ttnn.pad(b, [(0, 0)] * (nb - 2) + [(0, to - n), (0, 0)], value=0.0)
+    b2 = ttnn.pad(b1, [(0, 0)] * (nb - 1) + [(0, to - n)], value=_SDPA_PAD_MASK)
+    if (b1 is not b and b1 is not b2
+            and b1.buffer_address() != b.buffer_address()
+            and b1.buffer_address() != b2.buffer_address()):
+        ttnn.deallocate(b1)
+    return b2
 
 
 def _sdpa_to_bias_width(fn):
@@ -7948,6 +7954,7 @@ _TRIMUL_MM_TRANSPOSE = env_flag("TT_BIO_TRIMUL_MM_TRANSPOSE", TRIMUL_MM_TRANSPOS
 # 512 aa and, before the split path below asked for it, none at 298 aa.
 TRIMUL_MM_TRANSPOSE_STATS: dict = {}
 BRES_T2_FUSE_STATS: list[int] = [0, 0]  # [hits, declines] for opt-in trimul_bres_t2_fuse
+BRES_T2_FUSE_SKIP: dict[str, int] = {}
 
 
 def _mm_transpose_deferred(program_config) -> bool:
@@ -11873,12 +11880,22 @@ class TriangleMultiplication(Module):
         self.g_out_bias = (self.torch_to_tt("g_out.bias")
                            if "g_out.bias" in scope else None)
 
-    def _t2_weight_nogb(self) -> ttnn.Tensor:
-        if self._t2_w_nogb is None:
+    def _t2_weight_nogb(self, dtype=None) -> ttnn.Tensor:
+        if dtype is None or dtype == self.out_p_weight.dtype:
+            if self._t2_w_nogb is None:
+                wt = _trimul_tail.t2_host_weights(self.weights["p_out.weight"].detach().t(), self.weights["norm_out.weight"])
+                self._t2_w_nogb = ttnn.from_torch(
+                    wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
+            return self._t2_w_nogb
+        cache = getattr(self, "_t2_w_nogb_dt", None)
+        if cache is None:
+            cache = self._t2_w_nogb_dt = {}
+        w_tt = cache.get(dtype)
+        if w_tt is None:
             wt = _trimul_tail.t2_host_weights(self.weights["p_out.weight"].detach().t(), self.weights["norm_out.weight"])
-            self._t2_w_nogb = ttnn.from_torch(
-                wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.out_p_weight.dtype)
-        return self._t2_w_nogb
+            w_tt = cache[dtype] = ttnn.from_torch(
+                wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dtype)
+        return w_tt
 
     def _t2_wp(self, base_wp):
         if base_wp is None or not lever("trimul_t2_w8") or base_wp.dtype != ttnn.bfloat16:
@@ -11905,6 +11922,33 @@ class TriangleMultiplication(Module):
                 bt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
             self._t2_wb_fold = (w_tt, b_tt)
         return self._t2_wb_fold
+
+    def _t2_wb_folded_row32(self, dtype=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        want_dt = self.out_p_weight.dtype if dtype is None else dtype
+        if want_dt == self.out_p_weight.dtype:
+            cache = getattr(self, "_t2_wb_fold_r32", None)
+            if cache is None:
+                w_tt, _ = self._t2_wb_folded()
+                wp_host = self.weights["p_out.weight"].detach().t()
+                bt = _trimul_tail.t2_host_bias(wp_host, self.weights["norm_out.bias"])
+                bt32 = bt.expand(1, 1, 32, -1).contiguous()
+                b_tt = ttnn.from_torch(
+                    bt32, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+                cache = self._t2_wb_fold_r32 = (w_tt, b_tt)
+            return cache
+        dcache = getattr(self, "_t2_wb_fold_r32_dt", None)
+        if dcache is None:
+            dcache = self._t2_wb_fold_r32_dt = {}
+        entry = dcache.get(want_dt)
+        if entry is None:
+            wp_host = self.weights["p_out.weight"].detach().t()
+            wt = _trimul_tail.t2_host_weights(wp_host, self.weights["norm_out.weight"])
+            bt = _trimul_tail.t2_host_bias(wp_host, self.weights["norm_out.bias"])
+            bt32 = bt.expand(1, 1, 32, -1).contiguous()
+            w_tt = ttnn.from_torch(wt, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=want_dt)
+            b_tt = ttnn.from_torch(bt32, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+            entry = dcache[want_dt] = (w_tt, b_tt)
+        return entry
 
     def train_in_proj(self) -> None:
         """Hold the fused in-projection's two sources as device tensors a training walk can register.
@@ -12887,7 +12931,8 @@ class TriangleMultiplication(Module):
                            or (not self._t2_zero_ln_b and self.p_out_bias is None
                                and _trimul_tail.t2_fold_bias_enabled())),
                 fold_bias=bool(not self._t2_zero_ln_b and self.p_out_bias is None
-                               and _trimul_tail.t2_fold_bias_enabled())))
+                               and _trimul_tail.t2_fold_bias_enabled()),
+                wdt=ttnn.bfloat8_b if lever("trimul_t2_w8") else ttnn.bfloat16))
 
         def x8(out_mc):
             # Whether the contraction writes x as bfp8: RFD4's batch under `pair_x8`, or one fold under `trimul_x8`
@@ -13320,21 +13365,31 @@ class TriangleMultiplication(Module):
                                         or not x8(out_mc) or not self._x8t_out(add_to_input, stream32)):
                             raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
-                    # `trimul_bres_t2_fuse` (opt-in BH-only): fuse bmm_res -> L1 scatter -> retile -> t2pk.
-                    if (lever("trimul_bres_t2_fuse") and not is_wormhole()
+                    # `trimul_bres_t2_fuse` (opt-in): fuse bmm_res -> L1 scatter -> retile -> t2pk.
+                    # On WH 8x8/8x9, b_depth=1 fits 512x512 c_x=128 c_z=320/384/448 under WH_L1_CAP_85
+                    # (with optional folded norm_out.bias inside CB_POOL at zero extra L1 bytes).
+                    if (lever("trimul_bres_t2_fuse")
                             and c_done == 0 and int(a_chunk.shape[1]) == self._hidden and n_pairs // group == 1
-                            and stream32 is x_in and g_out_fused is not None
-                            and not x_normed and not add_to_input
+                            and ((stream32 is x_in and not add_to_input)
+                                 or (stream32 is None and add_to_input))
+                            and g_out_fused is not None and not x_normed
                             and self.p_out_bias is None and not ops.taping() and stats_out is None
                             and not rows_tail_now()
-                            and self._t2_zero_ln_b
                             and a_chunk.dtype == ttnn.bfloat8_b and b_chunk.dtype == ttnn.bfloat8_b
-                            and g_out_fused.dtype == ttnn.bfloat8_b and x_in.dtype == ttnn.bfloat8_b
-                            and self.out_p_weight.dtype == ttnn.bfloat16):
+                            and g_out_fused.dtype == ttnn.bfloat8_b
+                            and x_in.dtype in (ttnn.bfloat8_b, ttnn.bfloat16)
+                            and self.out_p_weight.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+                            and all(t.memory_config().buffer_type == ttnn.BufferType.DRAM
+                                    and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                                    for t in (a_chunk, b_chunk, g_out_fused, x_in))):
                         from . import bres_t2_fuse as _bres_t2_fuse
-                        t2_wp = self._t2_weight_nogb()
+                        if self._t2_zero_ln_b:
+                            t2_wp, t2_b = self._t2_weight_nogb(dtype=ttnn.bfloat16), None
+                        else:
+                            t2_wp, t2_b = self._t2_wb_folded_row32(dtype=ttnn.bfloat16)
                         fused_z = _bres_t2_fuse.fused_bres_t2(
                             a_chunk, b_chunk, t2_wp, g_out_fused, x_in,
+                            bias=t2_b,
                             transpose_a=defer_a, transpose_b=defer_b,
                             eps=1e-5, grid=tuple(COMPUTE_GRID_MAIN),
                         )
@@ -13347,6 +13402,17 @@ class TriangleMultiplication(Module):
                             self.stats_written = False
                             return fused_z
                         BRES_T2_FUSE_STATS[1] += 1
+                    elif lever("trimul_bres_t2_fuse") and len(BRES_T2_FUSE_SKIP) < 16:
+                        _gd = g_out_fused.dtype if g_out_fused is not None else None
+                        _gm = g_out_fused.memory_config().buffer_type if g_out_fused is not None else None
+                        _sk = (
+                            f"cd={c_done}:ch={int(a_chunk.shape[1])}/{self._hidden}:ng={n_pairs // group}:"
+                            f"s32={stream32 is not None}:ai={int(add_to_input)}:go={g_out_fused is not None}:"
+                            f"xn={int(x_normed)}:pb={self.p_out_bias is not None}:tap={int(ops.taping())}:"
+                            f"dt={a_chunk.dtype}/{b_chunk.dtype}/{_gd}/{x_in.dtype}:"
+                            f"mem={a_chunk.memory_config().buffer_type}/{b_chunk.memory_config().buffer_type}/{_gm}/{x_in.memory_config().buffer_type}"
+                        )
+                        BRES_T2_FUSE_SKIP[_sk] = BRES_T2_FUSE_SKIP.get(_sk, 0) + 1
                     use_bres = bool(bres_split and branch == "t1" and (
                         bres_split != "auto_l1"
                         or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
@@ -13539,6 +13605,9 @@ class TriangleMultiplication(Module):
                                                and ((self._t2_zero_ln_b and _trimul_tail.t2_nogb_enabled(x_in))
                                                     or (not self._t2_zero_ln_b and self.p_out_bias is None
                                                         and _trimul_tail.t2_fold_bias_enabled()))),
+                                    fold_bias=bool((not t2_stream or stream32 is x_in)
+                                                   and not self._t2_zero_ln_b and self.p_out_bias is None
+                                                   and _trimul_tail.t2_fold_bias_enabled()),
                                     wdt=ttnn.bfloat8_b if lever("trimul_t2_w8") else ttnn.bfloat16) is None):
                             # T2PK re-tiles the whole hidden where it lies; the move happens only if T2 declines.
                             t2m_pending = (x_chunk, c_done, back_mc, "pk", x_pk_rot)
@@ -16267,14 +16336,15 @@ class AttentionPairBias(Module):
                             and cat_w is not None and z is not None
                             and not self.kq_norm and not self._raw_fp32()
                             and int(z.shape[-1]) == int(s.shape[-2]))
-            _qkvg_wh = is_wormhole() and lever("dit_qkvg_64") and _qkvg_common
             _qkvg_bh = not is_wormhole() and lever("dit_qkvg_104") and _qkvg_common
+            _qkvg_wh = (is_wormhole() and lever("dit_qkvg_64")
+                        and cat_w is not None and not self.kq_norm and not self._raw_fp32())
             _qkvg_l1_fits = (tok_qkv_l1 and _l1_fits(
                 _padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]) + int(cat_w[0].shape[-1]),), 2),
                 1.5, _DIT_L1_RESERVE)) if cat_w is not None else False
             if (g_pre is None and (_qkvg_bh or _qkvg_wh) and not self.recentre
                     and lp is None and self.dtype == ttnn.bfloat16
-                    and ((_qkvg_wh and (_qkvg_l1_fits or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE)))
+                    and ((_qkvg_wh and (_qkvg_l1_fits or env_flag("TT_BIO_WH_QKVG_DRAM", bool(_WH_QKVG_DRAM)) or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE)))
                          or (_qkvg_bh and (tok_qkv_l1 or not _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2), 1.5, _DIT_L1_RESERVE))))):
                 from tt_bio import dit_mcast
                 _qg_ckc = self.compute_kernel_config
@@ -16285,7 +16355,7 @@ class AttentionPairBias(Module):
                         math_approx_mode=bool(getattr(_qg_ckc, "math_approx_mode", False)),
                         fp32_dest_acc_en=True, packer_l1_acc=True,
                     )
-                if (not is_wormhole() and (_DIT_QKVG_LOFI or env_flag("TT_BIO_DIT_QKVG_LOFI", False))
+                if ((_DIT_QKVG_LOFI or env_flag("TT_BIO_DIT_QKVG_LOFI", False))
                         and getattr(_qg_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi):
                     _qg_ckc = ttnn.init_device_compute_kernel_config(
                         s.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
@@ -17881,9 +17951,10 @@ class Transition(Module):
             # Not on Wormhole: there this fc3 accumulates K blocks of 8 in an fp32 dest, and HiFi2 moves one
             # element of 1.9M by 9.5e-7 (pair 736, b8fid_check --repeat 3, deterministic either way).
             ckc = self.compute_kernel_config
+            _fc3_wh_bf8 = is_wormhole() and env_flag("TT_BIO_WH_TRANSITION_FC3_BF8FID", False)
             x_dram = _transition_linear(
                 "fc3", x, self.fc3_weight,
-                compute_kernel_config=ckc if is_wormhole() else bfp8_fidelity(ckc, x, self.fc3_weight),
+                compute_kernel_config=bfp8_fidelity(ckc, x, self.fc3_weight) if (not is_wormhole() or _fc3_wh_bf8) else ckc,
                 dtype=dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
@@ -18346,7 +18417,7 @@ class PairformerLayer(Module):
         # (8.38e-03 against upstream bf16's 2.31e-03 at the 64-token crop, 3.26e-03 with the
         # residual in fp32; perf/of3t_msafwd). Every op still receives a bf16 copy.
         self.z_fp32_residual = z_fp32_residual
-        # Precision/speed levers dropped for this block alone (e.g. Mol-1 BH tail bf16).
+        # Precision/speed levers dropped for this block alone (e.g. Mol-1 tail bf16).
         self.drop_levers: frozenset[str] = frozenset()
         # Triangle attention is the biggest softmax site in the stack, and the accurate-softmax
         # chain only reaches it on the fp32_softmax route. `None` keeps whatever the layer's
