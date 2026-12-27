@@ -506,26 +506,74 @@ WH_DRAM_CFG_BF16: dict = {
     (1, 256, 1408, 1408): _wh_dram_1408_b1_bf16,
 }
 
+#: Opt-in (`TT_BIO_BRES_WH_EXT=1`) Wormhole DRAM split-B overrides for OpenDDE v2 c_z=384 bf16
+#: and bfp8 (pair_bfp8z) Mol-1 / OpenDDE v2 c_z=320/384/448/512. Kept behind env until device-measured.
+WH_DRAM_CFG_EXT: dict = {
+    (1, 320, 512, 512): _wh_dram_512_b1,
+    (1, 384, 512, 512): _wh_dram_512_b1,
+    (1, 448, 512, 512): _wh_dram_512_b1,
+    (1, 512, 512, 512): _wh_dram_512_b1,
+}
+WH_DRAM_CFG_BF16_EXT: dict = {
+    (1, 384, 512, 512): _wh_dram_wide_512_b1_bf16,
+}
+
+
+WH_EXT = False
+WH_AMC512 = False
+WH_AMC384 = False
+WH_AMC_ALL = False
+
 
 def dram_kwargs(a, b, transpose_a=False, transpose_b=False, out_dtype=None) -> dict:
     """Return `bmm_res.matmul` kwargs for the opt-in `trimul_bres_bh_dram` / `trimul_bres_wh_dram` levers."""
     base = {"tail_split": DRAM_TAIL_SPLIT, "res_a": bool(FORCE_RES_A)}
     is_wh = _tt().arch_name() == "wormhole_b0"
+    wh_ext = is_wh and env_flag("TT_BIO_BRES_WH_EXT", bool(WH_EXT))
     if a.dtype == ttnn.bfloat8_b and b.dtype == ttnn.bfloat8_b:
         table = WH_DRAM_CFG if is_wh else BH_DRAM_CFG
+        ext = WH_DRAM_CFG_EXT if wh_ext else None
     elif is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
         table = WH_DRAM_CFG_BF16
+        ext = WH_DRAM_CFG_BF16_EXT if wh_ext else None
     else:
         return base
-    cfg = table.get(tuple(int(d) for d in a.shape))
+    shp = tuple(int(d) for d in a.shape)
+    cfg = table.get(shp) or (ext.get(shp) if ext else None)
     if not cfg:
         return base
     if callable(cfg):
         import inspect
         if "out_dtype" in inspect.signature(cfg).parameters:
-            return {**base, **cfg(transpose_a, transpose_b, out_dtype=out_dtype)}
-        return {**base, **cfg(transpose_a, transpose_b)}
-    return {**base, **cfg}
+            res = {**base, **cfg(transpose_a, transpose_b, out_dtype=out_dtype)}
+        else:
+            res = {**base, **cfg(transpose_a, transpose_b)}
+    else:
+        res = {**base, **cfg}
+    if is_wh and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16 and transpose_a and not transpose_b:
+        if shp == (1, 512, 512, 512) and out_dtype == ttnn.bfloat16 and env_flag("TT_BIO_BRES_WH_AMC512", bool(WH_AMC512)):
+            # S25 .111 (max_abs=0.0): 5.1021 -> 4.1708 ms (1.223x)
+            return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
+        if shp == (1, 384, 512, 512) and out_dtype == ttnn.bfloat8_b and env_flag("TT_BIO_BRES_WH_AMC384", bool(WH_AMC384)):
+            # S25 .111 (max_abs=0.0): 3.1571 -> 3.1026 ms (1.018x)
+            return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 4, "row_rot": True}
+        if env_flag("TT_BIO_BRES_WH_AMC_ALL", bool(WH_AMC_ALL)):
+            # S33/S34 .108 (max_abs=0.0, finite=True):
+            #   bf16->bf16: 320 -15.7%, 384 -16.7%, 448 -16.9%, 512 -16.8%
+            #   bf16->bfp8: 320 -1.9% vs ext (-15.2% ts1), 448 -0.6% vs ext, 512 -0.3% vs ext
+            if out_dtype == ttnn.bfloat16:
+                if shp == (1, 320, 512, 512):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
+                if shp in ((1, 384, 512, 512), (1, 448, 512, 512)):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8, "row_rot": True}
+                if shp == (1, 512, 512, 512):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8}
+            elif out_dtype == ttnn.bfloat8_b:
+                if shp in ((1, 320, 512, 512), (1, 512, 512, 512)):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 8, "row_rot": True}
+                if shp in ((1, 384, 512, 512), (1, 448, 512, 512)):
+                    return {**base, "a_mcast": True, "a_depth": 8, "b_pace": 4, "row_rot": True}
+    return res
 def _parse_whole_ch(v: str) -> bool | int | tuple[int, int]:
     v = v.strip().lower()
     if not v or v in ("0", "false", "no", "off"):
