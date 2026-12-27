@@ -62,7 +62,16 @@ _NORMAL_EXTRA = frozenset({"trimul_ibw", "trimul_tail", "trunk_hifi3", "triatt_t
 # Blackhole normal, grade against exact on p150a at 1350 MHz, 32 paired folds of 8 complexes: same-seed top
 # pose median 0.207 A against the 0.60 A bar (A/A floor 2.459 A), CA-lDDT -0.0001 [-0.0004, +0.0002],
 # docking 24 -> 24 of 32. cdk2x2_512: 27.5 -> 22.2 s (2026-10-26).
-LEVERS_NORMAL = _TRUNK | _NORMAL_EXTRA | {"trimul_t2cm"}
+# On top, the shared-Pairformer levers OpenBind's Blackhole normal set took (pair_ln, pair_ln_hm, pair_trans_pb,
+# opm_fused_chunked, triatt_sdpa_tail, triatt_sdpa_f32s, triatt_tail_t_pipe, trimul_t1_hrr, trimul_bres_bh,
+# trimul_sig6, ws_psilu, apb_ln, transition_b8), with trimul_bres_bh in place of trimul_t2cm: 11-set grade against
+# the set above on p150a at 1350 MHz, 33 paired warm folds, PASS (the panel's own A/A floor sits above the 0.60 A
+# bar on every complex; same-seed deviation exceeds its own A/A on 1 of 11). Warm fold time over the panel
+# 1447.8 -> 1352.6 s (-6.6 %), mean pLDDT 0.8093 -> 0.8105; cdk2x2_512 17.20 -> 15.63 s (spd-m-rf3-9 g9n, 2026-12-27).
+LEVERS_NORMAL = _TRUNK | _NORMAL_EXTRA | {"pair_ln", "pair_ln_hm", "pair_trans_pb", "opm_fused_chunked",
+                                          "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_t_pipe",
+                                          "trimul_t1_hrr", "trimul_bres_bh", "trimul_sig6", "ws_psilu", "apb_ln",
+                                          "transition_b8"}
 # Wormhole normal, 11-set grade against exact, 66 paired folds: same-seed top pose median 0.232 A
 # against the 0.60 A bar (A/A floor 2.985 A), CA-lDDT +0.0003 [-0.0003, +0.0012], docking 28 -> 28
 # of 44. cdk2x2_512 on a Galaxy chip at AICLK 1000: 55.16 -> 38.12 s (2026-10-26).
