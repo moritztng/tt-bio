@@ -1000,12 +1000,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_design": 18.479,
+            "s_per_design": 18.951,
             "n": 4,
-            "spread_pct": 10.43,
+            "spread_pct": 12.47,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main ce30adaba + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-25T19:56:55Z",
+            "versions": "tt-bio main 8c24df91c + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-27T12:51:33Z",
             "fast": {
               "s_per_design": 18.948,
               "n": 4,
