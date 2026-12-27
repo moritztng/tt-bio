@@ -17660,12 +17660,46 @@ class Transition(Module):
         return masked
 
     def pair_trans_pb(self, x, pb=None, add_to_input=True, pb_l1=True):
-        """Fused `pair_trans_pb` for C=128, H=512 pair transitions (+ optional APB._pair_bias)."""
+        """Fused `pair_trans_pb` for C=128, H=512 (+ optional APB._pair_bias) and C=256, H=1024 pair transitions."""
         if (not lever("pair_trans_pb") or ops.taping()
                 or (self.dtype or _dtype()) != ttnn.bfloat16
-                or len(x.shape) != 4 or int(x.shape[0]) != 1 or int(x.shape[-1]) != 128
-                or int(self.weights["fc1.weight"].shape[0]) != 512
-                or int(self.weights["fc1.weight"].shape[1]) != 128):
+                or len(x.shape) != 4 or int(x.shape[0]) != 1):
+            return None
+        fc1_s = self.weights["fc1.weight"].shape
+        c_dim, h_dim = int(x.shape[-1]), int(fc1_s[0])
+        if c_dim == 256 and h_dim == 1024 and int(fc1_s[1]) == 256:
+            fc3_s = self.weights["fc3.weight"].shape
+            wh = is_wormhole()
+            ok_dt = (x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)) if wh else (x.dtype == ttnn.bfloat8_b)
+            if (pb is not None or not ok_dt or int(x.padded_shape[-1]) != 256
+                    or int(fc3_s[0]) != 256 or int(fc3_s[1]) != 1024
+                    or self.norm_weight is None or self.norm_bias is None):
+                return None
+            ck = "ptpb_c256"
+            if ck not in self._ws_cache:
+                self._ws_cache[ck] = _pair_trans_pb.weights(
+                    self.weights["fc1.weight"].t(), self.weights["fc2.weight"].t(),
+                    self.weights["fc3.weight"].t(), self.device,
+                    dtype=ttnn.bfloat8_b, half_w1=True,
+                )
+            w12, w3 = self._ws_cache[ck]
+            if wh:
+                wh_cfg = (_pair_trans_pb.C256_WH_NORM_CFG if lever("pair_trans_pb_wh_norm")
+                          else _pair_trans_pb.C256_WH_CFG)
+                return _pair_trans_pb.pair_trans_pb(
+                    x, w12, w3, self.norm_weight, self.norm_bias, tuple(COMPUTE_GRID_MAIN),
+                    fidelity=ttnn.MathFidelity.HiFi2, eps=1e-5, resid=add_to_input,
+                    pb=None, pb_l1=pb_l1, lofi=False, **wh_cfg,
+                )
+            cfg = dict(_pair_trans_pb.C256_B8_CFG)
+            if lever("pair_trans_pb_lofi"):
+                cfg.update(ln_fid="LoFi", ln_rfid="LoFi", ln_qfid="LoFi", ln_cfid="LoFi", ln_gfid="LoFi")
+            return _pair_trans_pb.pair_trans_pb(
+                x, w12, w3, self.norm_weight, self.norm_bias, tuple(COMPUTE_GRID_MAIN),
+                fidelity=ttnn.MathFidelity.LoFi, eps=1e-5, resid=add_to_input,
+                pb=None, pb_l1=pb_l1, lofi=True, **cfg,
+            )
+        if c_dim != 128 or h_dim != 512 or int(fc1_s[1]) != 128:
             return None
         use_w8 = bool(getattr(_pair_trans_pb, "W8", False))
         pb_kw = {}
