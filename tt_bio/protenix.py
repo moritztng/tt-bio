@@ -653,7 +653,96 @@ MOL1_WH_G11 = frozenset({
     "trimul_bres_wh_dram", "trimul_t1_or",
     "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
 })
-MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11
+# Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, 33 levers + _MOL1_WH_FAST_KNOBS, graded PASS on S11 and S512,
+# 44/44 paired folds each, 0 failed/non-finite, AICLK med 1000.0 MHz, state/whx/DDEV2-MOL1-W2.md):
+# - S512: warm med 130.22 -> 105.95 s (9TH6_512 105.38 s, 1.554x/1.562x vs pre-WHX fast 164.60 s),
+#   DockQ -0.0155, CA-lDDT +0.0010, TM -0.0081, pLDDT +0.0029, ipTM +0.0235, docking 32/44 -> 31/44.
+# - S11: warm med 192.43 -> 166.69 s, DockQ -0.0511, CA-lDDT -0.0042, TM -0.0097, pLDDT -0.0048, ipTM -0.0333.
+MOL1_WH_W2 = frozenset({
+    "atom_dit_fuse", "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_bf16", "dit_qkvg_sig",
+    "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4",
+    "triatt_head_groups", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8",
+    "triatt_tail_free", "triatt_tail_pg", "triatt_tail_wh_gpt", "triatt_tail_zt",
+    "trimul_bres_hifi2", "trimul_gin_hifi2", "trimul_t1_gwrp4", "trimul_t1_hrr",
+    "trimul_t1_il4", "trimul_t1_wpair", "trimul_t1_wstream",
+    "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1b8_near",
+    "trimul_t2_w8", "trimul_t2_wmc", "trimul_t2pk", "trunk_hifi2",
+})
+_MOL1_WH_FAST_T1_NB = {
+    (4, 8, 4): 8, (8, 16, 8): 8, (10, 20, 10): 8,
+    (12, 16, 12): 8, (14, 28, 14): 8, (16, 32, 16): 8,
+}
+_MOL1_WH_FAST_KNOBS = (
+    ("triatt_ln", "LN_MMRED_FAST", True),
+    ("triatt_ln", "W_STREAM", True),
+    ("triatt_ln", "WS_BUFS", 2),
+    ("triatt_ln", "MV_CACHE", True),
+    ("triatt_ln", "BBLK", 4),
+    ("triatt_ln", "LN_BLK", 4),
+    ("triatt_ln", "R_PACE", 4),
+    ("triatt_ln", "LN_OP_FID", "HiFi2"),
+    ("triatt_ln", "FINE_SPLIT", {"wormhole": True, "blackhole": True}),
+    ("triatt_sdpa_tail", "GATE_LUT2", True),
+    ("triatt_sdpa_tail", "WO_B8", True),
+    ("triatt_sdpa_tail", "READ_PACE", 8),
+    ("triatt_sdpa_tail", "WH_KV_TRID", True),
+    ("triatt_sdpa_tail", "WH_READ_PACE", 4),
+    ("triatt_sdpa_tail", "WH_H2", True),
+    ("triatt_sdpa", "_STREAMING", 1),
+    ("triatt_sdpa", "_FAST_READ", 1),
+    ("trimul_tail", "T2_STAGE_DBL", True),
+    ("trimul_tail", "T2_RD_GZ", 1),
+    ("trimul_tail", "T2_PSIG_FIRST", True),
+    ("trimul_tail", "T2_WOVERLAP", True),
+    ("trimul_tail", "T2_WMC_512", True),
+    ("trimul_tail", "T2_MV_CACHE", True),
+    ("trimul_tail", "T2_XPACE", 4),
+    ("trimul_tail", "T2_GPACE", 4),
+    ("trimul_tail", "T2_WPACE", 4),
+    ("trimul_tail", "T2_DROP_VAR", 1),
+    ("trimul_tail", "T2_LN_FAST", True),
+    ("trimul_tail", "T2_RETILE_BATCH", 0),
+    ("trimul_tail", "T2_LN_BATCH", True),
+    ("trimul_tail", "T2_LN_FUSED", 1),
+    ("trimul_tail", "T2_MR_ALIAS", 1),
+    ("trimul_tail", "T2_RT_ALIAS", 1),
+    ("trimul_tail", "T2_XC_P_ALIAS", 1),
+    ("trimul_tail", "T2_Z_SINGLE", 1),
+    ("trimul_tail", "T2PK_EXACT_MB_CB", True),
+    ("trimul_tail", "T1_ZPRE", 4),
+    ("trimul_tail", "T1_FGD", 4),
+    ("trimul_tail", "T1_GOUT_FL", 3),
+    ("trimul_tail", "T1_PSIG_NOSTALL", True),
+    ("trimul_tail", "T1_WFL", 1),
+    ("trimul_tail", "T1_LN_FUSED", 3),
+    ("trimul_tail", "T1_LN_BLK", 4),
+    ("trimul_tail", "T1_ZPIPE", 2),
+    ("trimul_tail", "T1_WPAIR_OP", 1),
+    ("pair_swiglu_ws", "WH_PSILU_NOSTALL", True),
+    ("pair_swiglu_ws", "WH_STAGGER", True),
+    ("pair_swiglu_ws", "WH_MERGE_RD", True),
+    ("pair_swiglu_ws", "WH_RD_PACE", 2),
+    ("pair_swiglu_ws", "WS_LN_FAST", True),
+    ("pair_swiglu_ws", "WS_LN_BLK", 4),
+    ("bmm_res", "W_TRID", True),
+    ("bmm_res", "WH_AMC384", True),
+    ("bmm_res", "WH_AMC_ALL", True),
+    ("bmm_res", "WH_EXT", True),
+    ("dit_mcast", "SIG_POLY", True),
+    ("dit_mcast", "SILU_POLY", True),
+    ("dit_mcast", "WH_QKVG_384", True),
+    ("protenix", "_DIT_FC12G_LOFI", True),
+    ("protenix", "_DIT_SHOIST_GX", 12),
+    ("protenix", "_DIT_SHOIST_LOFI", True),
+    ("protenix", "_DIT_SHOIST_SBW", 4),
+    ("protenix", "_ATOM_LIN_HIFI2", False),
+    ("protenix", "_ATOM_DIT_B8", False),
+    ("tenstorrent", "_ADALN_FSIG", True),
+    ("tenstorrent", "_ADALN_G1_FAST", True),
+    ("tenstorrent", "_DIT_GRES_LOFI", True),
+    ("tenstorrent", "_DIT_QKVG_LOFI", True),
+)
+MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11 | MOL1_WH_W2
 # Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
 # kernel_ierisc.ld:88 24*1024; 44 paired folds/set, seed 101 + 3 warm, 160 W):
 # S11 PASS (DockQ -0.0060 [-0.0134, +0.0008], CA-lDDT -0.0005, TM -0.0038, pLDDT +0.0004, worst -0.002,
@@ -675,6 +764,9 @@ _DIT_SHOIST_LOFI = False
 _DIT_SHOIST_FP32 = None
 _DIT_SHOIST_SBW = 4
 _DIT_SHOIST_W8 = False
+_DIT_FC12G_W8_WH = False
+_ATOM_LIN_HIFI2 = True
+_ATOM_DIT_B8 = False
 _ZB_BF16 = False
 _MOL1_BH_FAST_3X = frozenset({
     "dit_bias8", "dit_cond_l1", "dit_fc12g_b2a_120", "dit_fc12g_fpu", "dit_gres_10x12",
@@ -1901,6 +1993,152 @@ class AtomTransformer(_KeyedWeights, Module):
             memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
         return memo[ctb]
 
+    def _adf_weights(self, b, w_dt):
+        """Device weights for `atom_dit_fuse` on block `b`, uploaded lazily (never during trace capture)."""
+        cache = self.__dict__.setdefault("_adf_w", _T.LazyWeights())
+        key = (b, str(w_dt))
+        wf = cache.get(key)
+        if wf is not None:
+            return wf
+        if _T.CAPTURING[0]:
+            return None
+        apb, ctb = self._prefixes(b)
+        w = self._w
+        # Check expected AtomTransformer shapes (D=128, hidden=256).
+        if (tuple(w[ctb + "linear_nobias_a1.weight"].shape) != (256, 128)
+                or tuple(w[ctb + "linear_nobias_a2.weight"].shape) != (256, 128)
+                or tuple(w[ctb + "linear_nobias_b.weight"].shape) != (128, 256)):
+            return None
+        dev = self.device
+        up = lambda t, dt=w_dt: ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, device=dev, dtype=dt)
+        wf = cache[key] = {
+            "w_qkvg": up(torch.cat([
+                w[apb + "attention.linear_q.weight"],
+                w[apb + "attention.linear_k.weight"],
+                w[apb + "attention.linear_v.weight"],
+                w[apb + "attention.linear_g.weight"],
+            ], dim=0).t()),
+            "qb_rep": up(w[apb + "attention.linear_q.bias"].unsqueeze(0).expand(32, -1), ttnn.bfloat16),
+            # post_trans_compute.cpp TWO_PROD computes DST0 * silu(DST1): pack [a2, a1] so a1 gets silu.
+            "w12": up(torch.cat([
+                w[ctb + "linear_nobias_a2.weight"],
+                w[ctb + "linear_nobias_a1.weight"],
+            ], dim=0).t()),
+            "wo": (up(w[apb + "attention.linear_o.weight"].t())
+                   if w_dt == ttnn.bfloat8_b else self._w_tt(apb + "attention.linear_o.weight")),
+            "wb2a": (up(w[ctb + "linear_nobias_b.weight"].t())
+                     if w_dt == ttnn.bfloat8_b else self._w_tt(ctb + "linear_nobias_b.weight")),
+        }
+        return wf
+
+    def _adf_terms(self, terms, N, NP):
+        """Pad `cond_terms` to `(1, NP, 128)` and apply sigmoid to scales/gates once per fold for `atom_dit_fuse`."""
+        memo = self.__dict__.setdefault("_adf_terms_memo", {})
+        key = (id(terms), N, NP)
+        hit = memo.get(key)
+        if hit is not None and hit[0] is terms:
+            return hit[1]
+        if _T.CAPTURING[0]:
+            return None
+        for _, old in memo.values():
+            for d in old:
+                for v in d.values():
+                    if isinstance(v, tuple):
+                        for t in v:
+                            ttnn.deallocate(t)
+                    else:
+                        ttnn.deallocate(v)
+        memo.clear()
+
+        def prep(t, do_sig=False):
+            x = ttnn.pad(t, [[0, 0], [0, NP - N], [0, 0]], 0.0) if NP != N else t
+            own = (x is not t) and (x.buffer_address() != t.buffer_address())
+            if do_sig:
+                y = ttnn.sigmoid(x, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                if own:
+                    ttnn.deallocate(x)
+                return y
+            if not own:
+                return ttnn.clone(t, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return x
+
+        out = []
+        for tb in terms:
+            out.append({
+                "a": (prep(tb["a"][0], True), prep(tb["a"][1], False)),
+                "kv": (prep(tb["kv"][0], True), prep(tb["kv"][1], False)),
+                "ctb": (prep(tb["ctb"][0], True), prep(tb["ctb"][1], False)),
+                "gate": prep(tb["gate"], True),
+                "cg": prep(tb["cg"], True),
+            })
+        memo[key] = (terms, out)
+        return out
+
+    def _try_atom_dit_fuse(self, a, terms, bias_cache, N, NP, M):
+        """Opt-in `atom_dit_fuse` path for Protenix bf16 AtomTransformer (`SEQ_DUAL_ADALN` + `TWO_PROD`)."""
+        if not (_T.lever("atom_dit_fuse") and self.dtype == ttnn.bfloat16 and _ATOM_SUPERSET
+                and self._sdpa and self._tile_heads and self._kvwin
+                and terms is not None and bias_cache is not None
+                and self.N_HEADS == 4 and self.HEAD_DIM == 32 and self.N_QUERIES == 32
+                and int(a.shape[-1]) == 128 and a.dtype == ttnn.bfloat16):
+            return None
+        adf_b8 = env_flag("TT_BIO_ATOM_DIT_B8", bool(_ATOM_DIT_B8))
+        w_dt = ttnn.bfloat8_b if adf_b8 else ttnn.bfloat16
+        wfs = [self._adf_weights(b, w_dt) for b in range(self.n_blocks)]
+        if any(wf is None for wf in wfs):
+            return None
+        ft = self._adf_terms(terms, N, NP)
+        if ft is None:
+            return None
+        from . import atom_dit_fuse as _adf, sdpa_generic as _sg
+        nb = NP // self.N_QUERIES
+        lead, W = self._superset()
+        H, dh = self.N_HEADS, self.HEAD_DIM
+        if env_flag("TT_BIO_ATOM_LIN_LOFI", False):
+            lin_ckc = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
+                fp32_dest_acc_en=True, packer_l1_acc=True)
+        elif env_flag("TT_BIO_ATOM_LIN_HIFI2", bool(_ATOM_LIN_HIFI2)):
+            lin_ckc = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
+                fp32_dest_acc_en=True, packer_l1_acc=True)
+        else:
+            lin_ckc = self.compute_kernel_config
+        sdpa_ckc = _ATOM_SDPA_CKC if env_flag("TT_BIO_ATOM_SDPA_BF16", True) else _ATOM_SDPA32_CKC
+        gs = self.device.compute_with_storage_grid_size()
+        out_mc = ttnn.DRAM_MEMORY_CONFIG
+        x = ttnn.pad(a, [[0, 0], [0, NP - N], [0, 0]], 0.0) if NP != N else a
+        own_x = (x is not a) and (x.buffer_address() != a.buffer_address())
+        for b in range(self.n_blocks):
+            wf = wfs[b]
+            tb = ft[b]
+            zs = bias_cache[0][b]
+            qkv, g_out = _adf.adaln_qkvg(
+                x, tb["a"][0], tb["a"][1], wf["w_qkvg"], wf["qb_rep"],
+                M, nb, 128, lead, out_mc, lin_ckc,
+                sc_k=tb["kv"][0], sh_k=tb["kv"][1], seq_dual=True)
+            o = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([M, 1, nb * self.N_QUERIES, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, out_mc)
+            _sg.sdpa(self.device, qkv, qkv, qkv, zs, o, self.N_QUERIES, W, (gs.x, gs.y),
+                     sdpa_ckc, dh ** -0.5, atom_frame=(nb, W, lead, H))
+            ttnn.deallocate(qkv)
+            a_out = _adf.post_sdpa_trans(
+                o, g_out, x, tb["gate"], tb["ctb"][0], tb["ctb"][1], tb["cg"],
+                wf["wo"], wf["w12"], wf["wb2a"], M, nb, 128, out_mc, lin_ckc, two_prod=True)
+            ttnn.deallocate(o)
+            ttnn.deallocate(g_out)
+            if own_x:
+                ttnn.deallocate(x)
+            x = ttnn.reshape(a_out, (M, NP, 128))
+            own_x = True
+        ATOM_SUPERSET_STATS[0] += self.n_blocks
+        if NP != N:
+            y = ttnn.slice(x, [0, 0, 0], [M, N, 128])
+            if y.buffer_address() != x.buffer_address():
+                ttnn.deallocate(x)
+            return y
+        return x
+
     def __call__(self, a, s, p, mask_trunked, bias_cache=None, multiplicity=1, terms=None):
         """a,s: (1,N,c_atom) at M=1, (M,N,c_atom) at M>1; p: (nb,nq,nk,c_atompair) shared;
         mask_trunked: (nb,nq,nk) host. bias_cache = optional (per-block z_pre, pad_bias)
@@ -1913,6 +2151,9 @@ class AtomTransformer(_KeyedWeights, Module):
         N = a.shape[1] if multiplicity == 1 else a.shape[1]
         NP = ((N + self.N_QUERIES - 1) // self.N_QUERIES) * self.N_QUERIES
         if _ATOM_SUPERSET:
+            fused = self._try_atom_dit_fuse(a, terms, bias_cache, N, NP, multiplicity)
+            if fused is not None:
+                return fused
             # One path for every M: the superset bias is (1 or M, H*nb, nq, W) and broadcasts
             # over the samples in the score add, and only s needs a real M dim (AdaLN).
             s_m = s if (terms is not None or s.shape[0] == multiplicity) else ttnn.to_layout(
@@ -2240,6 +2481,8 @@ class DiffusionModule(_KeyedWeights):
                         self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                 else:
                     self._dit_w2_8(Cc, ttnn.bfloat8_b)
+                    if env_flag("TT_BIO_DIT_FC12G_W8_WH", bool(_DIT_FC12G_W8_WH)):
+                        self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=ttnn.bfloat8_b)
 
 
     def _up_dit(self, t):
@@ -3046,11 +3289,6 @@ class DiffusionModule(_KeyedWeights):
                     b_m = ttnn.multiply(b_p, head_dim0 ** -0.5)
                     ttnn.deallocate(b_p)
                     b_p = b_m
-            if to != NT:
-                b_pad = _T.pad_dit_bias(b_p, NT, to)
-                if b_pad is not b_p:
-                    ttnn.deallocate(b_p)
-                    b_p = b_pad
             # dit_bias8: cast fused bf16 biases to bfp8 when unpadded keys stay 16-aligned (matches tenstorrent.py).
             use_b8 = (
                 _T.lever("dit_bias8")
@@ -3058,12 +3296,29 @@ class DiffusionModule(_KeyedWeights):
                 and (to == NT or NT % 16 == 0)
                 and raw_nt % 16 == 0
             )
-            if use_b8:
-                b_8 = ttnn.typecast(b_p, ttnn.bfloat8_b)
+            if to != NT:
+                # Slice into per-block [1, H, NT, NT] buffers and free b_p before
+                # padding/casting so we never hold 3 full [1, n*H, to, to] buffers
+                # at once (avoids cold DRAM fragmentation OOM, e.g. 9W8A NT=1504 -> 1536).
+                raw_biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
                 ttnn.deallocate(b_p)
-                b_p = b_8
-            biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
-            ttnn.deallocate(b_p)
+                biases = []
+                for fb in raw_biases:
+                    bp = _T.pad_dit_bias(fb, NT, to)
+                    if bp is not fb and bp.buffer_address() != fb.buffer_address():
+                        ttnn.deallocate(fb)
+                    if use_b8 and bp.dtype == ttnn.bfloat16:
+                        b8 = ttnn.typecast(bp, ttnn.bfloat8_b)
+                        ttnn.deallocate(bp)
+                        bp = b8
+                    biases.append(bp)
+            else:
+                if use_b8:
+                    b_8 = ttnn.typecast(b_p, ttnn.bfloat8_b)
+                    ttnn.deallocate(b_p)
+                    b_p = b_8
+                biases = [b_p[:, i * H:(i + 1) * H, :, :] for i in range(len(self._dit))]
+                ttnn.deallocate(b_p)
         else:
             raw_nt = int(z_dev.shape[-2])
             use_b8 = (
@@ -3179,14 +3434,15 @@ class DiffusionModule(_KeyedWeights):
                     and int(self._w[Cc + "linear_nobias_a2.weight"].shape[0]) == 1536
                     and int(self._w[Cc + "linear_nobias_b.weight"].shape[0]) == 768):
                 from . import dit_mcast
-                _fc_w_dt = (ttnn.bfloat8_b if (_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
+                _fc_w_dt = (ttnn.bfloat8_b if ((_use_fc12_96 and _T.lever("dit_w8") and not self._dit_fp32
                                                 and (_DIT_FC12G_W8 or env_flag("TT_BIO_DIT_FC12G_W8", False)))
+                                               or (_use_fc12_64 and env_flag("TT_BIO_DIT_FC12G_W8_WH", bool(_DIT_FC12G_W8_WH))))
                             else self._dit_dtype)
                 w_b_fc = (self._w_tt_dit(Cc + "linear_nobias_b.weight", dtype=_fc_w_dt)
                           if (self._dit_fp32 or _fc_w_dt != self._dit_dtype)
                           else wtt(Cc + "linear_nobias_b.weight"))
-                fc_fid = (ttnn.MathFidelity.LoFi if (not _T.is_wormhole() and (_DIT_FC12G_LOFI or env_flag("TT_BIO_DIT_FC12G_LOFI", False)
-                                                     or (_T.lever("dit_lofi") and (_DIT_MC_LOFI or env_flag("TT_BIO_DIT_MC_LOFI", False)))))
+                fc_fid = (ttnn.MathFidelity.LoFi if (_DIT_FC12G_LOFI or env_flag("TT_BIO_DIT_FC12G_LOFI", False)
+                                                     or (not _T.is_wormhole() and _T.lever("dit_lofi") and (_DIT_MC_LOFI or env_flag("TT_BIO_DIT_MC_LOFI", False))))
                           else (ttnn.MathFidelity.HiFi2 if (_T.lever("dit_hifi2") and _T.hifi2_allowed())
                                 else getattr(ckc_b, "math_fidelity", ttnn.MathFidelity.HiFi4)))
                 # fc12g_b2a_{8x8,8x12} require fp32 DST accumulation; keep it on even under acc_off.
@@ -3259,8 +3515,8 @@ class DiffusionModule(_KeyedWeights):
         w8 = bool(_T.lever("dit_lp_w8") and not _T.is_wormhole() and self._dit_lp is not None)
         w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(dt)
         ckc = self._dit_lp.ckc if w8 else self._dit_ckc
-        w8 = w8 or (_sh_w8 and not _T.is_wormhole())
-        if _sh_lofi and not _T.is_wormhole():
+        w8 = w8 or (_sh_w8 and not _T.is_wormhole()) or (_T.is_wormhole() and env_flag("TT_BIO_DIT_SHOIST_W8_WH", False))
+        if _sh_lofi:
             _sh_fp32_env = os.environ.get("TT_BIO_DIT_SHOIST_FP32", "")
             _sh_fp32 = (bool(getattr(ckc, "fp32_dest_acc_en", True)) if _DIT_SHOIST_FP32 is None else bool(_DIT_SHOIST_FP32)) if _sh_fp32_env == "" else (_sh_fp32_env == "1")
             _sh_pl1_env = os.environ.get("TT_BIO_DIT_SHOIST_PL1", "")
@@ -3309,7 +3565,8 @@ class DiffusionModule(_KeyedWeights):
     def _dit_shoist_weights(self, dt):
         """`_dit_shoist`'s five device weights at `dt` (bfp8 matrices under `dit_lp_w8`), uploaded once."""
         _sh_w8 = _DIT_SHOIST_W8 or env_flag("TT_BIO_DIT_SHOIST_W8", False)
-        w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole())
+        w8 = bool(((_T.lever("dit_lp_w8") and self._dit_lp is not None) or _sh_w8) and not _T.is_wormhole()) or (
+            _T.is_wormhole() and env_flag("TT_BIO_DIT_SHOIST_W8_WH", False))
         ck = (dt, w8)
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if ck not in ws:
@@ -4225,36 +4482,74 @@ class Protenix:
             and bool(_widths and _widths <= WS_NORMAL_WIDTHS and 448 in _widths)
             and _MOL1_BH_FAST_3X <= self._levers
         )
+        self._mol1_wh_fast_knobs = (
+            _TT.is_wormhole()
+            and bool(_widths and _widths <= WS_NORMAL_WIDTHS and 448 in _widths)
+            and MOL1_WH_W2 <= self._levers
+        )
         with _TT.levers(self._levers, also=self._size_levers), self.mol1_bh_fast_scope():
             self._build(model_state_dict, compute_kernel_config, device, c_z, msa_update_first,
                         diffusion_fp32, gated_move, softmax_scope)
 
     @contextlib.contextmanager
     def mol1_bh_fast_scope(self):
-        """Apply verified Mol-1 Blackhole --fast module knobs for the duration of a build or fold."""
-        if not getattr(self, "_mol1_bh_fast_knobs", False):
+        """Apply verified Mol-1 Blackhole or Wormhole --fast module knobs (or opt-in WH tail drop_levers)."""
+        wh_drop_start = int(os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_START", "0") or 0)
+        is_bh = bool(getattr(self, "_mol1_bh_fast_knobs", False))
+        is_wh = bool(getattr(self, "_mol1_wh_fast_knobs", False))
+        if not is_bh and not is_wh:
+            if wh_drop_start > 0:
+                trunk = getattr(self, "trunk", None)
+                pf = getattr(trunk, "PF", None) if trunk is not None else None
+                if pf is not None and len(pf.blocks) > wh_drop_start:
+                    drop_s = os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_LEVERS", "triatt_ln_b8,triatt_ln_b8g")
+                    drop = frozenset(s.strip() for s in drop_s.split(",") if s.strip())
+                    saved = []
+                    for i in range(wh_drop_start, len(pf.blocks)):
+                        blk = pf.blocks[i]
+                        saved.append((blk, blk.drop_levers))
+                        blk.drop_levers = blk.drop_levers | drop
+                    try:
+                        yield
+                    finally:
+                        for blk, prev in reversed(saved):
+                            blk.drop_levers = prev
+                    return
             yield
             return
         saved = []
-        for mod_name, attr, value in _MOL1_BH_FAST_KNOBS:
+        knobs = _MOL1_WH_FAST_KNOBS if is_wh else _MOL1_BH_FAST_KNOBS
+        t1_nb = _MOL1_WH_FAST_T1_NB if is_wh else _MOL1_BH_FAST_T1_NB
+        for mod_name, attr, value in knobs:
             mod = importlib.import_module(f"tt_bio.{mod_name}")
             saved.append((mod, attr, getattr(mod, attr)))
             setattr(mod, attr, value)
         tt_mod = importlib.import_module("tt_bio.trimul_tail")
         prev_nb = tt_mod.T1_NB
         saved.append((tt_mod, "T1_NB", prev_nb))
-        tt_mod.T1_NB = {**dict(prev_nb), **_MOL1_BH_FAST_T1_NB}
-        tal_mod = importlib.import_module("tt_bio.triatt_ln")
-        saved.append((tal_mod, "LN_FIDELITY", tal_mod.LN_FIDELITY))
-        tal_mod.LN_FIDELITY = ttnn.MathFidelity.LoFi
-        trunk = getattr(self, "trunk", None)
-        pf = getattr(trunk, "PF", None) if trunk is not None else None
-        if pf is not None and len(pf.blocks) >= _MOL1_BH_TAIL_DROP[0]:
-            start, drop = _MOL1_BH_TAIL_DROP
-            for i in range(start, len(pf.blocks)):
-                blk = pf.blocks[i]
-                saved.append((blk, "drop_levers", blk.drop_levers))
-                blk.drop_levers = drop
+        tt_mod.T1_NB = {**dict(prev_nb), **t1_nb}
+        if is_bh:
+            tal_mod = importlib.import_module("tt_bio.triatt_ln")
+            saved.append((tal_mod, "LN_FIDELITY", tal_mod.LN_FIDELITY))
+            tal_mod.LN_FIDELITY = ttnn.MathFidelity.LoFi
+            trunk = getattr(self, "trunk", None)
+            pf = getattr(trunk, "PF", None) if trunk is not None else None
+            if pf is not None and len(pf.blocks) >= _MOL1_BH_TAIL_DROP[0]:
+                start, drop = _MOL1_BH_TAIL_DROP
+                for i in range(start, len(pf.blocks)):
+                    blk = pf.blocks[i]
+                    saved.append((blk, "drop_levers", blk.drop_levers))
+                    blk.drop_levers = drop
+        elif wh_drop_start > 0:
+            trunk = getattr(self, "trunk", None)
+            pf = getattr(trunk, "PF", None) if trunk is not None else None
+            if pf is not None and len(pf.blocks) > wh_drop_start:
+                drop_s = os.environ.get("TT_BIO_MOL1_WH_TAIL_DROP_LEVERS", "triatt_ln_b8,triatt_ln_b8g")
+                drop = frozenset(s.strip() for s in drop_s.split(",") if s.strip())
+                for i in range(wh_drop_start, len(pf.blocks)):
+                    blk = pf.blocks[i]
+                    saved.append((blk, "drop_levers", blk.drop_levers))
+                    blk.drop_levers = blk.drop_levers | drop
         try:
             yield
         finally:
@@ -6011,7 +6306,8 @@ class Trunk(_KeyedWeights):
 
     def _pairformer_traced(self, s, z, pair_mask, attn_mask, *, same_masks=False, allow_noclone=False):
         from .tenstorrent import TraceScratch, _PROGRAM_CACHE_GEN, device_generation, dram_rise, is_wormhole, trace_region_size
-        if is_wormhole() or trace_region_size() <= 0 or ops.taping():
+        wh_ok = env_flag("TT_BIO_PTX_PF_TRACE_WH", False)
+        if (is_wormhole() and not wh_ok) or trace_region_size() <= 0 or ops.taping():
             return self.PF(s, z, pair_mask, attn_mask, attn_mask)
         dev = s.device()
         gen = device_generation()
@@ -6057,6 +6353,7 @@ class Trunk(_KeyedWeights):
             return self.PF(s, z, pair_mask, attn_mask, attn_mask)
         try:
             from . import tenstorrent as TT
+
             def _run_span(a, b, s_, z_, pm_, am_):
                 if a == 0 and b == n_blk:
                     return self.PF(s_, z_, pm_, am_, am_)
@@ -6064,13 +6361,17 @@ class Trunk(_KeyedWeights):
                             and z_.dtype == ttnn.bfloat16 and int(z_.shape[-1]) in (128, 512)
                             and int(z_.shape[-2]) % 32 == 0)
                 if _cast_z8:
-                    z8 = ttnn.typecast(z_, ttnn.bfloat8_b); ttnn.deallocate(z_); z_ = z8
+                    z8 = ttnn.typecast(z_, ttnn.bfloat8_b)
+                    ttnn.deallocate(z_)
+                    z_ = z8
                 for i in range(a, b):
                     if i in self.PF.adapters:
                         z_ = self.PF._adapt(z_, i)
                     s_, z_ = self.PF.blocks[i](s_, z_, pm_, am_, am_, None, None, None)
                 if _cast_z8 and z_.dtype == ttnn.bfloat8_b:
-                    z16 = ttnn.typecast(z_, ttnn.bfloat16); ttnn.deallocate(z_); z_ = z16
+                    z16 = ttnn.typecast(z_, ttnn.bfloat16)
+                    ttnn.deallocate(z_)
+                    z_ = z16
                 return s_, z_
             scratch = self.__dict__.get("_pf_trace_scratch")
             if scratch is None or scratch.dev is not dev:
@@ -6083,8 +6384,10 @@ class Trunk(_KeyedWeights):
                 z_buf = ttnn.clone(z_cur)
                 pm_buf = ttnn.clone(pair_mask) if pair_mask is not None else None
                 am_buf = ttnn.clone(attn_mask) if attn_mask is not None else None
+
                 def _probe(a=a, b=b, sb=s_buf, zb=z_buf, pb=pm_buf, ab=am_buf):
                     return _run_span(a, b, ttnn.clone(sb), ttnn.clone(zb), pb, ab)
+
                 ttnn.synchronize_device(dev)
                 out_p, rise = dram_rise(dev, _probe)
                 max_rise = max(max_rise, rise)
@@ -6208,8 +6511,13 @@ class Trunk(_KeyedWeights):
         z_init, tpl_a = host_park(z_init), host_park(tpl_a)
 
         self.__dict__.pop("_pf_borrowed", None)
+        use_c0_id = env_flag("TT_BIO_PTX_CYCLE0_ZERO", False) and not ops.taping()
 
         def start():
+            # Cycle 0's inputs are mathematically all-zero (z3 = 0, s = 0).
+            # Returning None lets cycle() apply the exact LayerNorm(0, w, b) == b identity.
+            if use_c0_id:
+                return None
             # Cycle 0's inputs, rebuilt from z_init and s_init whenever the trunk (re)starts.
             zi = host_unpark(z_init)
             z3 = ttnn.reshape(ttnn.mul(zi, 0.0), (1, N, N, self.C_Z))
@@ -6221,32 +6529,49 @@ class Trunk(_KeyedWeights):
             # Unpacked and cleared, so the cycle's input pair dies at its first rebind exactly as
             # it did inline. `rows` marks a cycle's own row draw, freed with its mask once the
             # MSA module has read it.
-            z3, s = carry
-            carry.clear()
-            # The previous pair, its norm, zc and an unparked z_init are each a whole pair tensor
-            # (2 GiB in bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle:
-            # the add held four of them and --fast died on the fourth on a 12 GiB Wormhole chip.
-            # The old pair goes once it is normed, so the projection lands in the block it leaves:
-            # held across it, 1920 tokens with a 16,384-row MSA was refused zc on Wormhole, 157.3 MiB
-            # a bank against a 156.8 MiB largest block with 546 free. zc and the upload go right
-            # after the add. Still `ttnn.add`: `add_` into the upload saves one more pair but moved
-            # exact's l2048 digest on Blackhole.
             free = not ops.taping()
             _pf_b = self.__dict__.pop("_pf_borrowed", None)
-            zn = self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias")
-            if free and (_pf_b is None or z3 is not _pf_b[1]):
-                ttnn.deallocate(z3)
-            zc = self._lin(zn, "linear_no_bias_z_cycle.weight")
-            if free:
-                ttnn.deallocate(zn)
-            del zn
-            zi = host_unpark(z_init)
-            z3 = ttnn.add(ttnn.reshape(zi, (1, N, N, self.C_Z)), zc)
-            if zi is not z_init:
-                ttnn.deallocate(zi)
-            if free:
-                ttnn.deallocate(zc)
-            del zc
+            c0_zero = (carry is None)
+            if c0_zero:
+                bz = self._w.get("layernorm_z_cycle.bias")
+                if bz is not None and bool(torch.count_nonzero(bz).item()):
+                    zc0 = F.linear(bz.float(), self._w["linear_no_bias_z_cycle.weight"].float())
+                    zc0_tt = self._up(zc0.reshape(1, 1, 1, self.C_Z))
+                else:
+                    zc0_tt = None
+                zi = host_unpark(z_init)
+                zi4 = ttnn.reshape(zi, (1, N, N, self.C_Z))
+                z3 = ttnn.add(zi4, zc0_tt) if zc0_tt is not None else ttnn.clone(zi4)
+                if zc0_tt is not None and free:
+                    ttnn.deallocate(zc0_tt)
+                if zi is not z_init:
+                    ttnn.deallocate(zi)
+                s = None
+            else:
+                z3, s = carry
+                carry.clear()
+                # The previous pair, its norm, zc and an unparked z_init are each a whole pair tensor
+                # (2 GiB in bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle:
+                # the add held four of them and --fast died on the fourth on a 12 GiB Wormhole chip.
+                # The old pair goes once it is normed, so the projection lands in the block it leaves:
+                # held across it, 1920 tokens with a 16,384-row MSA was refused zc on Wormhole, 157.3 MiB
+                # a bank against a 156.8 MiB largest block with 546 free. zc and the upload go right
+                # after the add. Still `ttnn.add`: `add_` into the upload saves one more pair but moved
+                # exact's l2048 digest on Blackhole.
+                zn = self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias")
+                if free and (_pf_b is None or z3 is not _pf_b[1]):
+                    ttnn.deallocate(z3)
+                zc = self._lin(zn, "linear_no_bias_z_cycle.weight")
+                if free:
+                    ttnn.deallocate(zn)
+                del zn
+                zi = host_unpark(z_init)
+                z3 = ttnn.add(ttnn.reshape(zi, (1, N, N, self.C_Z)), zc)
+                if zi is not z_init:
+                    ttnn.deallocate(zi)
+                if free:
+                    ttnn.deallocate(zc)
+                del zc
             if nse_d is not None:
                 z3 = ttnn.add(z3, self._noisy_structure(z3, nse_d))
             # Gate on BOTH the feature's template slots and the checkpoint's own template
@@ -6270,8 +6595,19 @@ class Trunk(_KeyedWeights):
                     ttnn.deallocate(m_feat)
                 ttnn.deallocate(rows[0])
                 del m_feat, rows
-            sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
-            s = ttnn.add(s_init, sc, dtype=ttnn.float32)
+            if c0_zero:
+                bs = self._w.get("layernorm_s.bias")
+                if bs is not None and bool(torch.count_nonzero(bs).item()):
+                    sc0 = F.linear(bs.float(), self._w["linear_no_bias_s.weight"].float())
+                    sc0_tt = self._up(sc0.reshape(1, self.C_S))
+                    s = ttnn.add(s_init, sc0_tt, dtype=ttnn.float32)
+                    if free:
+                        ttnn.deallocate(sc0_tt)
+                else:
+                    s = ttnn.clone(s_init, dtype=ttnn.float32)
+            else:
+                sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
+                s = ttnn.add(s_init, sc, dtype=ttnn.float32)
             if (getattr(self, "PF_TRACE", False) or env_flag("TT_BIO_PTX_PF_TRACE", False)) and not ops.taping():
                 s, z3 = self._pairformer_traced(
                     ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt,
