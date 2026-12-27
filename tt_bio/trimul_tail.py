@@ -3707,14 +3707,16 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 break
     base_grid = tuple(T1_GRID_OVERRIDE) if T1_GRID_OVERRIDE else grid
     is_wormhole = _tt().is_wormhole
-    fg_b8 = (os.environ["TT_BIO_T1_FG_B8"] == "1" if "TT_BIO_T1_FG_B8" in os.environ else T1_FG_B8) and not is_wormhole() and pkey == (4, 8, 4)
-    fg_g8 = (os.environ["TT_BIO_T1_FG_G8"] == "1" if "TT_BIO_T1_FG_G8" in os.environ else T1_FG_G8) and not is_wormhole() and pkey == (4, 8, 4)
+    # TT_BIO_T1_FG_WH=1 (spd-m-boltz2-9 bench arm, off by default) lets Wormhole take the Blackhole fg kernel path.
+    fg_wh = env_flag("TT_BIO_T1_FG_WH", False)
+    fg_b8 = (os.environ["TT_BIO_T1_FG_B8"] == "1" if "TT_BIO_T1_FG_B8" in os.environ else T1_FG_B8) and (fg_wh or not is_wormhole()) and pkey == (4, 8, 4)
+    fg_g8 = (os.environ["TT_BIO_T1_FG_G8"] == "1" if "TT_BIO_T1_FG_G8" in os.environ else T1_FG_G8) and (fg_wh or not is_wormhole()) and pkey == (4, 8, 4)
     fg_ab = (os.environ["TT_BIO_T1_FG_AB"] == "1" if "TT_BIO_T1_FG_AB" in os.environ else T1_FG_AB)
     fg_gl1 = (os.environ["TT_BIO_T1_FG_GL1"] == "1" if "TT_BIO_T1_FG_GL1" in os.environ else T1_FG_G_L1)
     fg_il_env = int(os.environ.get("TT_BIO_T1_FG_IL", "0") or 0) or int(T1_FG_IL)
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS or fg_g8
     sp_sig = _sigpoly(True, allow_lut2z=True)
-    bh_fg = (device is not None and not is_wormhole() and pkey == (4, 8, 4)
+    bh_fg = (device is not None and (fg_wh or not is_wormhole()) and pkey == (4, 8, 4)
              and groups == 1 and not pair and stats is None and (not (b8 or T1_B8) or fg_b8) and not w8
              and not T1_ABL and not T1_GMASK and T1_L1_OUTPUT in ("auto", "")
              and t1_fgate(pkey, mask, fg, mask01) and sp_sig in (2, 4))
