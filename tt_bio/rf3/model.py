@@ -90,7 +90,19 @@ _FAST_BASE = frozenset({"acc_off", "diffusion_bf16", "dit_sdpa", "transition_b8"
 # Blackhole fast, grade against the base on p150a at 1350 MHz, 32 paired folds of 8 complexes: same-seed
 # top pose median 0.249 A against the 0.60 A bar (A/A floor 2.550 A), CA-lDDT -0.0002 [-0.0008, +0.0006],
 # docking 24 -> 24 of 32. ws_lofi on top bought no time and moved the pose 0.373 A.
-LEVERS_FAST = _FAST_BASE | _TRUNK | {"trimul_t2cm"}
+# On top, the shared-Pairformer levers OpenBind's Blackhole fast set took, with trimul_bres_bh in place of
+# trimul_t2cm and without ws_resid / ws_ln_resid (no time on this panel; ws_resid failed CA-lDDT on RF3 WH normal in
+# spd-m-rf3-5): 11-set grade against the set above on p150a, AICLK >= 1262 MHz, 33 paired warm folds, PASS (the
+# panel's own A/A floor sits above the 0.60 A bar on every complex; same-seed deviation exceeds its own A/A on 0 of
+# 11; per-complex pLDDT and DockQ change within +-0.02). Every complex folds faster; warm fold time over the panel
+# 1528.8 -> 1427.1 s (-6.7 %) (spd-m-rf3-9 g9f, 2026-12-27).
+LEVERS_FAST = _FAST_BASE | _TRUNK | {
+    "pair_ln", "pair_ln_hm", "pair_trans_pb", "opm_fused_chunked", "apb_ln", "apb_qkvf_bf16",
+    "triatt_sdpa_tail", "triatt_sdpa_f32s", "triatt_tail_t_pipe", "triatt_tail_wmc", "triatt_ln_b8",
+    "triatt_ln_b8g", "triatt_q10", "triatt_hifi2", "trimul_bres", "trimul_bres_bh", "trimul_bres_hifi2",
+    "trimul_ibw", "trimul_ln_fused", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_fgate", "trimul_t1_fgmask",
+    "trimul_t1_gwrp4", "trimul_t1_hrr", "trimul_t1_il4", "trimul_t1_lut2z", "trimul_t1_psig", "trimul_t1_wstream",
+    "trimul_t1_xn8", "trimul_t2_psig", "trimul_t2_wmc", "trimul_tail", "ws_lut2", "ws_psilu"}
 # Wormhole fast, 11-set grade against the base, 44 paired folds: same-seed top pose median 0.230 A
 # against the 0.60 A bar (A/A floor 2.796 A), CA-lDDT -0.0002 [-0.0009, +0.0005], docking 28 -> 28 of
 # 44. cdk2x2_512 on a Galaxy chip at AICLK 1000: 48.1 -> 36.1 s (2026-10-26).
