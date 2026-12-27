@@ -299,11 +299,18 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # [-0.0003, +0.0040], CA-lDDT +0.0001 [-0.0000, +0.0003], pLDDT -0.0000 [-0.0001, +0.0001], ipTM +0.0000 [-0.0001, +0.0001].
 # Paired warm folds at AICLK 1000 MHz: cdk2x2 512 x 1 46.546 -> 44.956 s (-1.590 s, -3.41%), set512 5-sample median
 # -7.14 s (-8.84%, 11/11 faster), c730 (protenix-v2-deep normal) warm mean 151.39 -> 141.61 s (-9.78 s, -6.46%).
+# Wormhole normal trunk stack (opm_prologue, opm_fused_chunked, triatt_ln_w8, trimul_t2_w8, trimul_t2_wmc, trimul_t2fold,
+# trimul_t2_psig): Wormhole 512-token normal grade (spd-m-protenix-12 wh_grade_w2, 2026-12-23, 11 complexes, 44 paired
+# folds, PASS): same-seed top pose median 0.445 A vs 0.6 A bar (1.233 A A/A floor), docking 36/44 -> 37/44, pLDDT
+# +0.0017, ipTM +0.0424. Paired warm folds at AICLK 1000 MHz: cdk2x2 512 x 1 ABBA x4 median -1.05 s (-2.34%), c730
+# (protenix-v2-deep normal) warm mean of seeds 102/103 -4.45 s (-3.22%).
 WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram",
                           "pz_device",
                           "adaln32", "adaln_mod", "atom_adaln32", "atom_frame", "atom_kvcat", "atom_l1",
                           "dit_gres", "dit_kv_res", "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast",
-                          "dit_mmgate", "dit_adaln_m5", "dit_rec_k", "dit_kc", "edm_device"})
+                          "dit_mmgate", "dit_adaln_m5", "dit_rec_k", "dit_kc", "edm_device",
+                          "opm_prologue", "opm_fused_chunked", "triatt_ln_w8", "trimul_t2_w8",
+                          "trimul_t2_wmc", "trimul_t2fold", "trimul_t2_psig"})
 # Wormhole --fast diffusion + S15/S15b/S16 bit-identical stack (dit_gres, atom_ws, atom_gres, atom_kvcat, edm_device,
 # triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast): Wormhole 512-token fast grade (spd-m-protenix-10 wh_grade_512,
 # 2026-12-03, 11 complexes, 41 paired folds, PASS): same-seed top pose median 0.289 A vs 1.484 A A/A floor, docking
