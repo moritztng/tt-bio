@@ -1608,15 +1608,13 @@ void sdpa_ring_v2(
     }
 }
 
-#if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
-    defined(TRIATT_STREAMING)
-// Lever ST (tt_bio.triatt_sdpa._STREAMING): Blackhole streaming SDPA for single-K-chunk triangle attention
+#if defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && defined(TRIATT_STREAMING)
+// Lever ST (tt_bio.triatt_sdpa._STREAMING): streaming SDPA for single-K-chunk triangle attention
 // with persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2 (no
 // K-split L1-acc, bit-exact K accumulation order), and batched fused normalization.
-// Lever STX (TRIATT_STREAMING >= 3): balances Phase 1 between MATH and PACK by running M = (3 or 4) of the
-// 8 exponentials on TRISC_MATH (via slots 0..15, disjoint from matmul's 16..31) and 8-M on TRISC_PACK,
-// synchronized with PACK_DONE (math->pack) and UNPACK_OPERAND_SYNC (pack->math) so FPU_SFPU stays free for
-// reduce_trigger. Phase 2 stays 0/8 on PACK because PV fills MATH.
+// On Blackhole: uses matmul_block_no_mop, custom sub_bcast_cols, llk_pack_mop_config, and modes 1..12.
+// On Wormhole B0: uses standard mm_block_init_short/matmul_block, sub_bcast_cols, per-tile pack_tile,
+// recip_tile_first_column, and supports modes 1, 2, 5, 8 (STX_SPLIT_EXP and 11/12 stay BH-only).
 // Preconditions (enforced on host): k_num_chunks == 1, Sq_chunk_t >= 2, qk_subblock_h == 1,
 // Sk_chunk_t % qkt_subblock_w == 0, uniform bf16, cb_identity_scale_in / cb_col_identity / cb_mask_in fronted.
 constexpr uint32_t st_valid_granularity(uint32_t n, uint32_t max_g) {
@@ -1627,9 +1625,13 @@ constexpr uint32_t st_valid_granularity(uint32_t n, uint32_t max_g) {
     return g > 0 ? g : 1;
 }
 
+#ifdef ARCH_BLACKHOLE
 #define STX_SPLIT_EXP \
     (TRIATT_STREAMING == 3 || TRIATT_STREAMING == 4 || TRIATT_STREAMING == 6 || TRIATT_STREAMING == 7 || \
      TRIATT_STREAMING == 9 || TRIATT_STREAMING == 10)
+#else
+#define STX_SPLIT_EXP 0
+#endif
 
 #if STX_SPLIT_EXP
 #ifdef TRISC_MATH
@@ -1768,12 +1770,22 @@ SDPA_NOINLINE void sub_exp_block_bcast_cols_nosum(
     uint32_t q_subblock,
     uint32_t global_col_base,
     uint32_t sbw) {
+#ifdef ARCH_BLACKHOLE
     sub_bcast_cols_init_short_custom(inout_cb, max_cb, sbw);
+#else
+    sub_bcast_cols_init_short(inout_cb, max_cb);
+#endif
     PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
     cb_wait_front(max_cb, q_subblock + 1);
 
     tile_regs_acquire();
+#ifdef ARCH_BLACKHOLE
     sub_tiles_bcast_cols_custom(inout_cb, max_cb, q_subblock * cols_in_row + global_col_base, q_subblock, 0, sbw);
+#else
+    for (uint32_t j = 0; j < sbw; ++j) {
+        sub_tiles_bcast_cols(inout_cb, max_cb, q_subblock * cols_in_row + global_col_base + j, q_subblock, j);
+    }
+#endif
 #if STX_SPLIT_EXP
     if constexpr (math_exp_tiles > 0) {
         MATH((stx_math_take_sfpu()));
@@ -1803,9 +1815,12 @@ SDPA_NOINLINE void sub_exp_block_bcast_cols_nosum(
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     }
 
+#ifdef ARCH_BLACKHOLE
     if constexpr (blocked_pack) {
         pack_tile<true>(0, inout_cb, q_subblock * cols_in_row + global_col_base);
-    } else {
+    } else
+#endif
+    {
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < sbw; ++j) {
             pack_tile<true>(j, inout_cb, q_subblock * cols_in_row + global_col_base + j);
@@ -1816,7 +1831,7 @@ SDPA_NOINLINE void sub_exp_block_bcast_cols_nosum(
     PACK((llk_pack_relu_config(ReluType::NO_RELU)));
 }
 
-#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+#if defined(ARCH_BLACKHOLE) && (TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12)
 #ifdef TRISC_PACK
 inline void st_pack_wait_for_math_sfpu() {
     using namespace ckernel;
@@ -1960,7 +1975,11 @@ void sdpa_triatt_streaming(
     constexpr bool reduce_trigger = (TRIATT_STREAMING >= 2) && (kt_blocks >= 4) && ((Sk_chunk_t % 2) == 0);
     constexpr bool st_no_l1acc_sum = (TRIATT_STREAMING >= 5) && (vDHt == 1);
     constexpr bool st_elwadd_rsum = (TRIATT_STREAMING >= 8) && st_no_l1acc_sum && ((Sk_chunk_t % 2) == 0);
+#ifdef ARCH_BLACKHOLE
     constexpr bool st_fast_pack_exp = (TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12) && st_no_l1acc_sum;
+#else
+    constexpr bool st_fast_pack_exp = false;
+#endif
     constexpr bool st_pack_exp_pipe4 = (TRIATT_STREAMING == 11) && st_fast_pack_exp && (sbw >= 4) && ((sbw % 2) == 0);
     constexpr uint32_t qk_pack_w = st_pack_exp_pipe4 ? (sbw >> 1) : sbw;
     constexpr uint32_t stx_math_tiles_cfg =
@@ -1968,7 +1987,7 @@ void sdpa_triatt_streaming(
         (TRIATT_STREAMING == 4) ? 4u :
         (TRIATT_STREAMING == 6 || TRIATT_STREAMING == 9) ? 2u :
         (TRIATT_STREAMING == 7 || TRIATT_STREAMING == 10) ? 1u : 0u;
-    constexpr uint32_t stx_math_tiles = (stx_math_tiles_cfg < sbw) ? stx_math_tiles_cfg : (sbw / 2u);
+    constexpr uint32_t stx_math_tiles = STX_SPLIT_EXP ? ((stx_math_tiles_cfg < sbw) ? stx_math_tiles_cfg : (sbw / 2u)) : 0u;
 #if STX_SPLIT_EXP
     MATH((stx_sem_init()));
 #endif
@@ -1977,14 +1996,20 @@ void sdpa_triatt_streaming(
     if constexpr (!st_no_l1acc_sum) {
         cb_reserve_back(cb_sum_B, Sq_chunk_t);
     }
+#ifdef ARCH_BLACKHOLE
     PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, qk_pack_w)));
+#endif
     cb_wait_front(cb_kt_in, DHt * Sk_chunk_t);
 
     // ========== PHASE 1: Row-pipelined QK (with SrcB mask seed) + SUBEXP (pack-thread exp) + MAX ==========
     for (uint32_t q = 0; q < Sq_chunk_t; ++q) {
         cb_wait_front(cb_q_in, (q + 1) * DHt);
 
+#ifdef ARCH_BLACKHOLE
         mm_no_mop_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
+#else
+        mm_block_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
+#endif
         MATH((seed_addrmod_init()));
 #if STX_SPLIT_EXP
         if (q > 0) {
@@ -1996,7 +2021,7 @@ void sdpa_triatt_streaming(
 #endif
         if (q == 1) {
             exp_packthread_tile_init<true, true, scale_fp32, InputClamping::None>();
-#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+#if defined(ARCH_BLACKHOLE) && (TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12)
             if constexpr (st_fast_pack_exp) {
                 PACK((st_pack_exp_addrmod_init()));
             }
@@ -2008,7 +2033,7 @@ void sdpa_triatt_streaming(
 
         for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
             if (q > 0) {
-#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+#if defined(ARCH_BLACKHOLE) && (TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12)
                 if constexpr (st_fast_pack_exp) {
                     sub_exp_block_bcast_cols_fast<scale_fp32, true /*blocked_pack*/, st_pack_exp_pipe4>(
                         cb_qkt_im, cb_max_B, Sk_chunk_t, q - 1, kt * sbw, sbw);
@@ -2026,10 +2051,14 @@ void sdpa_triatt_streaming(
                         cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, q - 1, kt * sbw, 1, sbw);
 #endif
                 }
+#ifdef ARCH_BLACKHOLE
 #if TRIATT_STREAMING >= 2
                 mm_no_mop_reinit_after_sub(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
 #else
                 mm_no_mop_reinit_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
+#endif
+#else
+                mm_block_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
 #endif
             }
 
@@ -2047,16 +2076,27 @@ void sdpa_triatt_streaming(
             }
 #endif
             for (uint32_t inner = 0; inner < DHt; ++inner) {
+#ifdef ARCH_BLACKHOLE
                 matmul_block_no_mop(
                     cb_q_in, cb_kt_in, q * DHt + inner, kt * sbw + inner * Sk_chunk_t, 0, true, sbw, 1, DHt);
+#else
+                matmul_block(
+                    cb_q_in, cb_kt_in, q * DHt + inner, kt * sbw + inner * Sk_chunk_t, 0, true, sbw, 1, DHt);
+#endif
             }
             tile_regs_commit();
 
             tile_regs_wait();
+#ifdef ARCH_BLACKHOLE
             pack_tile<true>(0, cb_qkt_im, mask_off);
             if constexpr (st_pack_exp_pipe4) {
                 pack_tile<true>(qk_pack_w, cb_qkt_im, mask_off + qk_pack_w);
             }
+#else
+            for (uint32_t c = 0; c < sbw; ++c) {
+                pack_tile<true>(c, cb_qkt_im, mask_off + c);
+            }
+#endif
             if constexpr (reduce_trigger) {
                 if (kt == kt_blocks - 1) {
                     PACK((t6_semaphore_post<p_stall::NONE>(semaphore::FPU_SFPU)));
@@ -2068,11 +2108,15 @@ void sdpa_triatt_streaming(
         cb_push_back_hold_wr_ptr(cb_qkt_im, Sk_chunk_t);
 
         cb_reserve_back(cb_max_B, 1);
+#ifdef ARCH_BLACKHOLE
         PACK((llk_pack_mop_config<false, false, false>(cb_max_B, 1)));
+#endif
         reduce_c_row_group<cb_qkt_im, cb_identity_scale_in, Sk_chunk_t>(
             cb_max_B, cb_max_B, q, false /*do_eltwise_max*/, 1, Sk_chunk_t, reduce_trigger);
         cb_push_back(cb_max_B, 1);
+#ifdef ARCH_BLACKHOLE
         PACK((llk_pack_mop_config<false, false, false>(cb_max_B, qk_pack_w)));
+#endif
     }
 
 #if STX_SPLIT_EXP
@@ -2085,14 +2129,20 @@ void sdpa_triatt_streaming(
 
     // ========== PHASE 2: Drain last row's sub_exp overlapped with FULL-ROW PV, then remaining PV ==========
     cb_reserve_back(cb_out_im_B, Sq_chunk_t * vDHt);
+#ifdef ARCH_BLACKHOLE
     PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, 1)));
+#endif
 
     auto run_pv_rows = [&](uint32_t row_start, uint32_t rows_h) {
         tile_regs_acquire();
         uint32_t in0_idx = row_start * Sk_chunk_t;
         uint32_t in1_idx = 0;
         for (uint32_t inner = 0; inner < Sk_chunk_t; ++inner) {
+#ifdef ARCH_BLACKHOLE
             matmul_block_no_mop(cb_qkt_im, cb_v_in, in0_idx, in1_idx, 0, false, vDHt, rows_h, Sk_chunk_t);
+#else
+            matmul_block(cb_qkt_im, cb_v_in, in0_idx, in1_idx, 0, false, vDHt, rows_h, Sk_chunk_t);
+#endif
             in0_idx++;
             in1_idx += vDHt;
         }
@@ -2112,7 +2162,7 @@ void sdpa_triatt_streaming(
     for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
         pv_ran_last = false;
         // Pack-thread exp writes row Sq-1; rows 0..Sq-2 are already finalized in L1 after Phase 1's cur.max push.
-#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+#if defined(ARCH_BLACKHOLE) && (TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12)
         if constexpr (st_fast_pack_exp) {
             sub_exp_block_bcast_cols_fast<scale_fp32, false /*blocked_pack*/, st_pack_exp_pipe4>(
                 cb_qkt_im, cb_max_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, sbw);
@@ -2135,12 +2185,17 @@ void sdpa_triatt_streaming(
             pv_h = (avail < pv_rows_per_kt) ? avail : pv_rows_per_kt;
         }
         if (pv_h > 0) {
+#ifdef ARCH_BLACKHOLE
             if (pv_h != last_pv_h) {
                 mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, pv_h, Sk_chunk_t);
                 last_pv_h = pv_h;
             } else {
                 mm_no_mop_reinit_short(cb_qkt_im, cb_v_in, false, vDHt, pv_h, Sk_chunk_t);
             }
+#else
+            mm_block_init_short(cb_qkt_im, cb_v_in, false, vDHt, pv_h, Sk_chunk_t);
+            last_pv_h = pv_h;
+#endif
             run_pv_rows(pv_done, pv_h);
             pv_done += pv_h;
             pv_ran_last = true;
@@ -2156,7 +2211,11 @@ void sdpa_triatt_streaming(
     }
 
     if (!pv_ran_last || rem_h != last_pv_h) {
+#ifdef ARCH_BLACKHOLE
         mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, rem_h, Sk_chunk_t);
+#else
+        mm_block_init_short(cb_qkt_im, cb_v_in, false, vDHt, rem_h, Sk_chunk_t);
+#endif
     }
     for (uint32_t r = pv_done; r < Sq_chunk_t; r += rem_h) {
         if (r + rem_h == Sq_chunk_t) {
@@ -2204,16 +2263,32 @@ void sdpa_triatt_streaming(
         }
         if constexpr (st_no_l1acc_sum && !st_elwadd_rsum) {
             for (uint32_t base = 0; base < Sq_chunk_t; base += norm_g) {
+#ifdef ARCH_BLACKHOLE
                 mm_no_mop_init_short(cb_qkt_im, cb_col_identity, false, 1, norm_g, Sk_chunk_t);
+#else
+                mm_block_init_short(cb_qkt_im, cb_col_identity, false, 1, norm_g, Sk_chunk_t);
+#endif
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < Sk_chunk_t; ++k) {
+#ifdef ARCH_BLACKHOLE
                     matmul_block_no_mop(
                         cb_qkt_im, cb_col_identity, base * Sk_chunk_t + k, 0, 0, false, 1, norm_g, Sk_chunk_t);
+#else
+                    matmul_block(
+                        cb_qkt_im, cb_col_identity, base * Sk_chunk_t + k, 0, 0, false, 1, norm_g, Sk_chunk_t);
+#endif
                 }
+#ifdef ARCH_BLACKHOLE
                 recip_tile_init<false>();
                 for (uint32_t j = 0; j < norm_g; ++j) {
                     MATH((recip_tile<false>(j, (int)VectorMode::C)));
                 }
+#else
+                recip_tile_init();
+                for (uint32_t j = 0; j < norm_g; ++j) {
+                    MATH((recip_tile_first_column(j)));
+                }
+#endif
                 tile_regs_commit();
                 cb_reserve_back(cb_sum_B, norm_g);
                 tile_regs_wait();
@@ -2229,10 +2304,17 @@ void sdpa_triatt_streaming(
                 mm_block_init_short(cb_sum_B, cb_col_identity, 0, 1, norm_g, 1);
                 tile_regs_acquire();
                 matmul_block(cb_sum_B, cb_col_identity, 0, 0, 0, 0, 1, norm_g, 1);
+#ifdef ARCH_BLACKHOLE
                 recip_tile_init<false>();
                 for (uint32_t j = 0; j < norm_g; ++j) {
                     MATH((recip_tile<false>(j, (int)VectorMode::C)));
                 }
+#else
+                recip_tile_init();
+                for (uint32_t j = 0; j < norm_g; ++j) {
+                    MATH((recip_tile_first_column(j)));
+                }
+#endif
                 tile_regs_commit();
                 cb_pop_front(cb_sum_B, norm_g);
                 cb_reserve_back(cb_sum_B, norm_g);
