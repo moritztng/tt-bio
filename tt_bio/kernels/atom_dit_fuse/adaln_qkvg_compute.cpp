@@ -51,6 +51,14 @@ struct LnCbs {
         rstd = cb_rstd, xc = cb_xc, tmp = cb_tmp;
 };
 
+#if defined(SEQ_DUAL_ADALN) && SEQ_DUAL_ADALN
+struct LnCbsK {
+    static constexpr uint32_t Kt = KT, x = cb_bink, gamma = cb_sck, beta = cb_shk,
+        scaler = cb_scaler, eps = cb_eps, mean = cb_mean, var = cb_var,
+        rstd = cb_rstd, xc = cb_xck, tmp = cb_tmp;
+};
+#endif
+
 void kernel_main() {
     const uint32_t nr = get_arg_val<uint32_t>(0);
     if (nr == 0) {
@@ -71,6 +79,68 @@ void kernel_main() {
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_rstd, 1);
 
+#if defined(SEQ_DUAL_ADALN) && SEQ_DUAL_ADALN
+        // Sequential dual AdaLN (Protenix AtomTransformer):
+        //   q_norm  = round_bf16_rne(LN(x) * sc + sh)
+        //   kv_norm = round_bf16_rne(LN(q_norm) * sck + shk)
+        cb_wait_front(cb_tmp, KT);
+        cb_wait_front(cb_sc, KT);
+        ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tmp, cb_sc, cb_xc);
+        cb_pop_front(cb_tmp, KT);
+        cb_pop_front(cb_sc, KT);
+
+        cb_wait_front(cb_xc, KT);
+        cb_wait_front(cb_sh, KT);
+        reconfig_data_format(cb_xc, cb_sh);
+        pack_reconfig_data_format(cb_bin);
+        add_tiles_init(cb_xc, cb_sh);
+        cb_reserve_back(cb_bin, KT);
+        cb_reserve_back(cb_bink, KT);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < KT; ++c) {
+            add_tiles(cb_xc, cb_sh, c, c, c);
+            round_bf16_rne_tile(c);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bin);
+        for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bink);
+        tile_regs_release();
+        cb_push_back(cb_bin, KT);
+        cb_push_back(cb_bink, KT);
+        cb_pop_front(cb_xc, KT);
+        cb_pop_front(cb_sh, KT);
+
+        ln_prologue::row_stats<LnCbsK, true>();
+        ln_prologue::stage<LnCbsK, ln_prologue::MUL_COL, 4>(cb_xck, cb_rstd, cb_tmp);
+        cb_pop_front(cb_xck, KT);
+        cb_pop_front(cb_rstd, 1);
+
+        cb_wait_front(cb_tmp, KT);
+        cb_wait_front(cb_sck, KT);
+        ln_prologue::stage<LnCbsK, ln_prologue::MUL, 4>(cb_tmp, cb_sck, cb_xck);
+        cb_pop_front(cb_tmp, KT);
+        cb_pop_front(cb_sck, KT);
+
+        cb_wait_front(cb_xck, KT);
+        cb_wait_front(cb_shk, KT);
+        reconfig_data_format(cb_xck, cb_shk);
+        pack_reconfig_data_format(cb_bink);
+        add_tiles_init(cb_xck, cb_shk);
+        cb_reserve_back(cb_bink, KT);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < KT; ++c) {
+            add_tiles(cb_xck, cb_shk, c, c, c);
+            round_bf16_rne_tile(c);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < KT; ++c) pack_tile(c, cb_bink);
+        tile_regs_release();
+        cb_push_back(cb_bink, KT);
+        cb_pop_front(cb_xck, KT);
+        cb_pop_front(cb_shk, KT);
+#else
         cb_wait_front(cb_tmp, KT);
         cb_wait_front(cb_sc, KT);
         ln_prologue::stage<LnCbs, ln_prologue::MUL, 4>(cb_tmp, cb_sc, cb_xc);
@@ -142,6 +212,7 @@ void kernel_main() {
         cb_push_back(cb_bin, KT);
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_sh, KT);
+#endif
 #endif
 
         if (r == 0) {
