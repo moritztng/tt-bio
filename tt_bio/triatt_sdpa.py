@@ -840,9 +840,13 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
             return _gate_reject("l1_budget", shape)
     lever = _tt().lever
     streaming_mode = int(_STREAMING) or (8 if lever("triatt_stream") else 0)
+    wh_stream_ok = not is_wormhole() or bool(_STREAMING) or env_flag("TT_BIO_TRIATT_WH_STREAM", False)
+    if is_wormhole() and streaming_mode in (3, 4, 6, 7, 9, 10, 11, 12):
+        # STX_SPLIT_EXP and st_fast_pack_exp remain BH-only; fall back to mode 8 (elwadd_rsum) on WH.
+        streaming_mode = 8
     use_streaming = (
         bool(streaming_mode)
-        and not is_wormhole()
+        and wh_stream_ok
         and QK_MASK_PRELOAD
         and gate is None
         and p["k_num_chunks"] == 1

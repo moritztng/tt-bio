@@ -632,7 +632,7 @@ void kernel_main() {
             noc_semaphore_wait(sender_semaphore_addr_ptr, 1);
             noc_semaphore_set(sender_semaphore_addr_ptr, 0);
             uint64_t k_unicast_data_addr = get_noc_addr(next_physical_x, next_physical_y, cb_k_start_address);
-#if KV_TRID && defined(ARCH_BLACKHOLE)
+#if KV_TRID
             constexpr uint32_t TRID_KV = 1;
             constexpr uint32_t k_total_bytes = k_chunk_tiles * k_tile_bytes;
             for (uint32_t off = 0; off < k_total_bytes; off += NOC_MAX_BURST_SIZE) {
@@ -691,7 +691,7 @@ void kernel_main() {
             noc_semaphore_wait(sender_semaphore_addr_ptr, 1);
             noc_semaphore_set(sender_semaphore_addr_ptr, 0);
             uint64_t v_unicast_data_addr = get_noc_addr(next_physical_x, next_physical_y, cb_v_start_address);
-#if KV_TRID && defined(ARCH_BLACKHOLE)
+#if KV_TRID
             constexpr uint32_t TRID_KV = 1;
             constexpr uint32_t v_total_bytes = v_chunk_tiles * v_tile_bytes;
             for (uint32_t off = 0; off < v_total_bytes; off += NOC_MAX_BURST_SIZE) {
@@ -763,7 +763,7 @@ void kernel_main() {
     noc_async_write_barrier();
 #endif
 #else
-#if KV_TRID && defined(ARCH_BLACKHOLE)
+#if KV_TRID
     noc_async_write_barrier();
 #endif
 #endif
