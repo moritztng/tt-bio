@@ -38,6 +38,13 @@ _COMPUTE_SRC = str(_KERNEL_DIR / "compute" / "sdpa.cpp")
 
 _CACHE: dict = {}
 STATS = [0, 0]  # [served, declined]
+DECLINE_WHY: dict = {}
+
+
+def _decline(why: str):
+    STATS[1] += 1
+    DECLINE_WHY[why] = DECLINE_WHY.get(why, 0) + 1
+    return None
 
 # Bench-only ablation masks (TAIL_ABL: 1 skip Wo+resid, 2 skip AG, 4 skip g+gate, 8 skip z_in/out, 16 skip AG data,
 # 32 skip resid add, 64 skip z^T pkts, 128 skip z^T L1 copy, 256 skip g read only)
@@ -107,6 +114,13 @@ WH_ZIN_EARLY = env_flag("TT_BIO_TRIATT_WH_ZIN_EARLY", False)
 WH_READ_PACE = int(os.environ.get("TT_BIO_TRIATT_WH_READ_PACE", "0"))
 WH_QK_SEED_SRCB = int(os.environ.get("TT_BIO_TRIATT_WH_QK_SEED_SRCB", "0"))
 WH_GATE_PACK_THREAD = env_flag("TT_BIO_TRIATT_WH_GATE_PACK_THREAD", False)
+WH_KV_TRID = False
+WH_TAIL_STREAMING = False  # opt-in WH B0 test of TAIL_STREAMING=4 (100% PACK-thread exp, zero-reconfig v4)
+WH_H2 = False  # opt-in H=2 support (1x2 pairs, RING_STEPS=0)
+
+
+def _h2_enabled() -> bool:
+    return env_flag("TT_BIO_TRIATT_TAIL_H2", bool(WH_H2))
 
 
 def max_s() -> int:
@@ -122,7 +136,7 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     In every rectangle, ring_pos -> (ring_pos - 1) % (H // 2) is a 1-hop -Y (or -X) step on
     NOC_1 with zero inter-cluster sharing along the ring axis.
     """
-    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA), bool(PACK_H14_EXTRA))
+    ckey = (grid, H, bool(PACK_ODD_EDGE), bool(PACK_H16_EXTRA), bool(PACK_H14_EXTRA), _h2_enabled())
     cached = _CORE_GROUPS_CACHE.get(ckey)
     if cached is not None:
         return cached
@@ -173,6 +187,10 @@ def _build_core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[in
             for x0 in range(0, gx - 3, 4):
                 groups.append([(x0 + r, y0 + lane) for r in range(4) for lane in range(2)])
         return groups
+    if H == 2 and _h2_enabled():
+        if gx < 2 or gy < 1:
+            return []
+        return [[(2 * g, y), (2 * g + 1, y)] for y in range(gy) for g in range(gx // 2)]
     if H == 4:
         if gx < 2 or gy < 2:
             return []
@@ -293,12 +311,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     H = int(q.shape[1])
     S = int(rows) if rows is not None else int(q.shape[2])
     DH = int(q.shape[3])
-    assert H in (4, 8, 10, 12, 14, 16) and DH == 32, (H, DH)
+    valid_h = (2, 4, 8, 10, 12, 14, 16) if _h2_enabled() else (4, 8, 10, 12, 14, 16)
+    assert H in valid_h and DH == 32, (H, DH)
     groups = core_groups(grid, H)
     wh = is_wormhole()
+    wh_stream = wh and (bool(WH_TAIL_STREAMING) or env_flag("TT_BIO_TRIATT_TAIL_WH_STREAM", False))
     can_q_loop = (
         TAIL_STREAMING == 4
-        and not wh
+        and (not wh or wh_stream)
         and QK_SEED_SRCB > 0
         and mask.dtype == q.dtype
         and not (TAIL_ABL & 4)
@@ -315,7 +335,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     want_streaming = (
         TAIL_STREAMING > 0
-        and not wh
+        and (not wh or wh_stream)
         and QK_SEED_SRCB > 0
         and mask.dtype == q.dtype
         and not (TAIL_ABL & 4)
@@ -354,7 +374,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     use_zt_split = bool(out_t) and (ZT_NCRISC_TILES > 0) and (not wh or wh_noc or WH_ZT_SPLIT) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zt_var_blk = bool(ZT_VAR_BLK) and bool(out_t) and (not out_t_b8 or bool(ZT_SPLIT_B8))
     zin_early = bool(ZIN_EARLY) and (not wh or wh_noc or WH_ZIN_EARLY)
-    kv_trid = bool(KV_TRID) and (not wh)
+    kv_trid = bool(KV_TRID) and (not wh or WH_KV_TRID)
     read_pace = (int(WH_READ_PACE) if WH_READ_PACE else (int(READ_PACE) if wh_noc else 0)) if wh else int(READ_PACE)
     zin_prefetch = bool(ZIN_PREFETCH) and (not wh or wh_noc or WH_ZIN_PREFETCH)
     q_loop_groups = bool(Q_LOOP_GROUPS) and use_v4 and (q_pf == 1) and (p["q_num_chunks"] > 1) and (S % q_chunk == 0)
@@ -587,18 +607,18 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
     if WO_B8:
         compute_defs["WO_B8"] = "1"
-    if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB):
+    if QK_SEED_SRCB and mask.dtype == q.dtype and (not is_wormhole() or wh_seed or WH_QK_SEED_SRCB or use_v4):
         wh_sv = int(WH_QK_SEED_SRCB) if isinstance(WH_QK_SEED_SRCB, int) and not isinstance(WH_QK_SEED_SRCB, bool) else 1
         sv = (wh_sv if wh_sv in (1, 3) else 1) if is_wormhole() else int(QK_SEED_SRCB)
         compute_defs["QK_SEED_SRCB"] = str(sv)
     if use_v4:
         compute_defs["TRIATT_STREAMING"] = "12"
         compute_defs["TAIL_STREAMING"] = "4"
-        compute_defs["SUBEXP_MATH_TILES"] = str(int(SUBEXP_MATH_TILES))
+        compute_defs["SUBEXP_MATH_TILES"] = "0" if wh else str(int(SUBEXP_MATH_TILES))
         compute_defs["TAIL_MATH_APPROX"] = "1" if p["math_approx"] else "0"
-        if EXP_CONT:
+        if EXP_CONT and not wh:
             compute_defs["EXP_CONT"] = "1"
-        if FAST_RECIP:
+        if FAST_RECIP and not wh:
             compute_defs["FAST_RECIP"] = str(int(FAST_RECIP))
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))
@@ -707,20 +727,17 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             or not _dram_tile(wo, (ttnn.bfloat16, ttnn.bfloat8_b))
             or not _dram_tile(z_in, (ttnn.bfloat16, ttnn.bfloat8_b))
             or not _dram_tile(z_out, (ttnn.bfloat16, ttnn.bfloat8_b) if (not out_t or OUT_T_B8) else (ttnn.bfloat16,))):
-        STATS[1] += 1
-        return None
+        return _decline(f"dt_mem:ot={int(out_t)}:q={q.dtype}:wo={wo.dtype}:zi={z_in.dtype}:zo={z_out.dtype}")
     if out_t and z_in.buffer_address() == z_out.buffer_address():
-        STATS[1] += 1
-        return None
+        return _decline("alias_out_t")
     B, H, S_raw, DH = (int(d) for d in q.shape)
     S = int(rows) if rows is not None else S_raw
     groups = core_groups(grid, H)
-    if H not in (4, 8, 10, 12, 14, 16) or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
-        STATS[1] += 1
-        return None
+    valid_h = (2, 4, 8, 10, 12, 14, 16) if _h2_enabled() else (4, 8, 10, 12, 14, 16)
+    if H not in valid_h or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
+        return _decline(f"shape:B={B}:H={H}:S={S}:DH={DH}:ng={len(groups)}")
     if int(wo.shape[-2]) != H * TILE or int(wo.shape[-1]) != H * TILE:
-        STATS[1] += 1
-        return None
+        return _decline(f"wo_shape:{tuple(wo.shape)}:H={H}")
 
     # Default ckc: HiFi2 (or LoFi when `triatt_lofi`, or `triatt_lofi_sn` on a starting-node call, is
     # active on Blackhole), math_approx=True, fp32_dest_acc=False. `ending` is the caller's variant,
@@ -743,15 +760,16 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
            bool(EXP_CONT), int(FAST_RECIP), bool(GATE_LUT2), bool(PACK_ODD_EDGE), bool(PACK_H14_EXTRA), bool(WO_B8),
            wh_noc, wh_seed, wh_gpt,
            bool(WH_ZT_SPLIT), bool(WH_ZIN_PREFETCH), bool(WH_ZIN_EARLY), int(WH_READ_PACE),
-           int(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD),
+           int(WH_QK_SEED_SRCB), bool(WH_GATE_PACK_THREAD), bool(WH_KV_TRID),
+           bool(WH_TAIL_STREAMING) or env_flag("TT_BIO_TRIATT_TAIL_WH_STREAM", False),
+           _h2_enabled(),
            struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid,
                              wh_noc=wh_noc, wh_seed=wh_seed, wh_gpt=wh_gpt)
     e = _CACHE[key]
     if e is None:
-        STATS[1] += 1
-        return None
+        return _decline(f"build_none:B={B}:H={H}:S={S}:ot={int(out_t)}:zo={z_out.dtype}")
     dev = q.device()
     addrs = (q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address(),
              wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address())

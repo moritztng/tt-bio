@@ -127,8 +127,7 @@ void kernel_main() {
 
         // Wait once for identity scale; v2 removes per-call waits inside reduce_c_row_group
         cb_wait_front(cb_identity_scale_in, 1);
-#if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
-    defined(TRIATT_STREAMING)
+#if defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && defined(TRIATT_STREAMING)
 #ifdef TRIATT_LINEAR_WORK
         (void)local_nh_start;
         (void)local_nh_end;
