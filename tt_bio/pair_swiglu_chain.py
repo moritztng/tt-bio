@@ -10,13 +10,13 @@ and ``pack_silu=True``.
 from __future__ import annotations
 
 from pathlib import Path
-import os
 import struct
 
 import ttnn
 
 from . import core_split
 from . import mm_generic as _MMG
+from .envflags import env_flag
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "pair_swiglu_chain"
 _TILE = 32 * 32 * 2
@@ -126,14 +126,14 @@ def _build(z0, stages, z3, z4, device, mt, kt, ct, nhs, fidelity, silu_poly, row
         defs.append(("WS_SILU_LUT2", "1"))
     if not wh:
         defs.append(("WS_PSILU_NOSTALL", "1"))
-    fv2 = v2 or os.environ.get("RFD3_PAIR_CHAIN_FV2", "0") == "1"
-    no_gamma = v2 or os.environ.get("RFD3_PAIR_CHAIN_NO_GAMMA", "0") == "1"
-    silu_batch = v2 or os.environ.get("RFD3_PAIR_CHAIN_SILU_BATCH", "0") == "1"
-    hoist_reconfig = v2 or os.environ.get("RFD3_PAIR_CHAIN_HOIST_RECONFIG", "0") == "1"
-    all_bf16 = v2 or os.environ.get("RFD3_PAIR_CHAIN_ALL_BF16", "0") == "1"
-    fast_rsqrt = v2 or os.environ.get("RFD3_PAIR_CHAIN_FAST_RSQRT", "0") == "1"
-    w1_half = v2 or os.environ.get("RFD3_PAIR_CHAIN_W1_HALF", "0") == "1"
-    ln_lofi = os.environ.get("RFD3_PAIR_CHAIN_LN_LOFI", "0") == "1"
+    fv2 = v2 or env_flag("RFD3_PAIR_CHAIN_FV2", False)
+    no_gamma = v2 or env_flag("RFD3_PAIR_CHAIN_NO_GAMMA", False)
+    silu_batch = v2 or env_flag("RFD3_PAIR_CHAIN_SILU_BATCH", False)
+    hoist_reconfig = v2 or env_flag("RFD3_PAIR_CHAIN_HOIST_RECONFIG", False)
+    all_bf16 = v2 or env_flag("RFD3_PAIR_CHAIN_ALL_BF16", False)
+    fast_rsqrt = v2 or env_flag("RFD3_PAIR_CHAIN_FAST_RSQRT", False)
+    w1_half = v2 or env_flag("RFD3_PAIR_CHAIN_W1_HALF", False)
+    ln_lofi = env_flag("RFD3_PAIR_CHAIN_LN_LOFI", False)
     if fv2:
         defs += [
             ("CHAIN_FAST_VAR_V2", "1"),
@@ -248,14 +248,14 @@ def run(z0, stages, z3, z4, fidelity=ttnn.MathFidelity.HiFi4, silu_poly=2, rows=
     kt = ct = ps[-1] // 32
     nhs = tuple(int(w3.shape[0]) // 32 for _, w3, _ in stages)
     rshape = None if rows is None else tuple(rows[0].shape)
-    fv2 = v2 or os.environ.get("RFD3_PAIR_CHAIN_FV2", "0") == "1"
-    no_gamma = v2 or os.environ.get("RFD3_PAIR_CHAIN_NO_GAMMA", "0") == "1"
-    silu_batch = v2 or os.environ.get("RFD3_PAIR_CHAIN_SILU_BATCH", "0") == "1"
-    hoist_reconfig = v2 or os.environ.get("RFD3_PAIR_CHAIN_HOIST_RECONFIG", "0") == "1"
-    all_bf16 = v2 or os.environ.get("RFD3_PAIR_CHAIN_ALL_BF16", "0") == "1"
-    fast_rsqrt = v2 or os.environ.get("RFD3_PAIR_CHAIN_FAST_RSQRT", "0") == "1"
-    w1_half = v2 or os.environ.get("RFD3_PAIR_CHAIN_W1_HALF", "0") == "1"
-    ln_lofi = os.environ.get("RFD3_PAIR_CHAIN_LN_LOFI", "0") == "1"
+    fv2 = v2 or env_flag("RFD3_PAIR_CHAIN_FV2", False)
+    no_gamma = v2 or env_flag("RFD3_PAIR_CHAIN_NO_GAMMA", False)
+    silu_batch = v2 or env_flag("RFD3_PAIR_CHAIN_SILU_BATCH", False)
+    hoist_reconfig = v2 or env_flag("RFD3_PAIR_CHAIN_HOIST_RECONFIG", False)
+    all_bf16 = v2 or env_flag("RFD3_PAIR_CHAIN_ALL_BF16", False)
+    fast_rsqrt = v2 or env_flag("RFD3_PAIR_CHAIN_FAST_RSQRT", False)
+    w1_half = v2 or env_flag("RFD3_PAIR_CHAIN_W1_HALF", False)
+    ln_lofi = env_flag("RFD3_PAIR_CHAIN_LN_LOFI", False)
     key = (device.id(), tuple(ps), nhs, fidelity, silu_poly, rshape, el_fid,
            fv2, no_gamma, silu_batch, hoist_reconfig, all_bf16, fast_rsqrt, w1_half, ln_lofi)
     ent = _CACHE.get(key)
