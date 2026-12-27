@@ -44,6 +44,15 @@ inline uint32_t row_of(uint32_t r0, uint32_t i) {
 #ifndef NQ
 #define NQ 0      // triatt_ln_b8: the first nq tiles (runtime arg 5: q, k, v) come bfp8 from c_2, the rest bf16 from c_4
 #endif
+#ifndef W_STREAM
+#define W_STREAM 0
+#endif
+#ifndef WS_H
+#define WS_H 0
+#endif
+#ifndef WS_MB
+#define WS_MB 2
+#endif
 
 // The H = 0 build has one output accessor and must never instantiate the five-accessor body. Outside a
 // template `if constexpr` checks its untaken branch, and inside one a body whose accessor offsets do not
@@ -87,6 +96,66 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
     constexpr uint32_t EFACE = 16, EHALF = 32, MROW = 16, MFACE = 256, MHALF = 512, B8HALF = EHALF + MHALF;
     const uint32_t hm = HM ? get_arg_val<uint32_t>(8) : 0;
     const uint32_t stage = HM ? get_write_ptr(tt::CBIndex::c_15) : 0;
+#if W_STREAM
+    constexpr uint32_t P = MT + HP;
+    for (uint32_t i0 = 0; i0 < nrows; i0 += WS_MB) {
+        const uint32_t B = (nrows - i0 < WS_MB) ? (nrows - i0) : WS_MB;
+        for (uint32_t c = 0; c < 4; ++c) {
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t i = i0 + b;
+                const uint32_t r = row_of(r0, i);
+                cb_wait_front(out_cb, WS_H);
+                uint32_t src = get_read_ptr(out_cb);
+                const uint32_t base = (r / MT) * H * P + r % MT;
+                for (uint32_t h = 0; h < WS_H; ++h, src += tb) {
+                    if constexpr (ABL_W) continue;
+                    const uint32_t page = base + h * P;
+                    switch (c) {
+                        case 0: noc_async_write_page(page, oq, src); break;
+                        case 1: noc_async_write_page(page, ok, src); break;
+                        case 2: noc_async_write_page(page, ov, src); break;
+                        case 3: noc_async_write_page(page, og, src); break;
+                    }
+                }
+                if (c == 3 && hm) {
+                    cb_wait_front(hi_cb, 1);
+                    const uint32_t s = get_read_ptr(hi_cb);
+                    const uint32_t k = (r0 + i) & 15, st = stage + (((r0 + i) >> 4) & 1) * hm * B8HALF;
+                    for (uint32_t h = 0; h < hm; ++h) {
+                        const uint32_t hst = st + h * B8HALF;
+                        const uint32_t ef = (h >> 4) * EHALF + (h & 15);
+                        const uint32_t mf = 64 + (h >> 4) * MHALF + (h & 15) * MROW;
+                        reinterpret_cast<uint8_t*>(hst)[k] = reinterpret_cast<const uint8_t*>(s)[ef];
+                        reinterpret_cast<uint8_t*>(hst + EFACE)[k] = reinterpret_cast<const uint8_t*>(s)[ef + EFACE];
+                        const auto* p0 = reinterpret_cast<const uint32_t*>(s + mf);
+                        auto* q0 = reinterpret_cast<uint32_t*>(hst + EHALF + k * MROW);
+                        const auto* p1 = reinterpret_cast<const uint32_t*>(s + mf + MFACE);
+                        auto* q1 = reinterpret_cast<uint32_t*>(hst + EHALF + MFACE + k * MROW);
+                        q0[0] = p0[0]; q0[1] = p0[1]; q0[2] = p0[2]; q0[3] = p0[3];
+                        q1[0] = p1[0]; q1[1] = p1[1]; q1[2] = p1[2]; q1[3] = p1[3];
+                    }
+                    const uint32_t t = r0 + i;
+                    if ((t & 15) == 15 || i + 1 == nrows) {
+                        const uint32_t u = t >> 4, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
+                        const uint32_t st_u = stage + (u & 1) * hm * B8HALF;
+                        for (uint32_t h = 0; h < hm; ++h) {
+                            if constexpr (ABL_W) continue;
+                            const uint64_t d = ob.get_noc_addr((h * MT + bt) * MT + jt);
+                            noc_async_write(st_u + h * B8HALF, d + (u & 1) * EHALF, EHALF);
+                            noc_async_write(st_u + h * B8HALF + EHALF, d + 64 + (u & 1) * MHALF, MHALF);
+                        }
+                    }
+                    noc_async_writes_flushed();
+                    cb_pop_front(hi_cb, 1);
+                } else {
+                    noc_async_writes_flushed();
+                }
+                cb_pop_front(out_cb, WS_H);
+            }
+        }
+    }
+    return;
+#endif
     for (uint32_t i = 0; i < nrows; ++i) {
         const uint32_t r = row_of(r0, i);
         cb_wait_front(out_cb, NQ ? nq : NW);
