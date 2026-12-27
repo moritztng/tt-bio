@@ -60,7 +60,9 @@ def test_bh_t2pk_l1_budgets():
 
 def test_bh_t2_rt_alias_kernel_invariants():
     compute = (ROOT / "tt_bio/kernels/trimul_tail_res/compute_ln.cpp").read_text()
-    assert "#if defined(T2_RT_ALIAS) && T2_RT_ALIAS" in compute
+    # The RT alias guard follows the WH T2_RT_ALIAS_SPLIT branch, so it may be an #elif.
+    assert ("#if defined(T2_RT_ALIAS) && T2_RT_ALIAS" in compute
+            or "#elif defined(T2_RT_ALIAS) && T2_RT_ALIAS" in compute)
     assert "constexpr uint32_t cb_tz = tt::CBIndex::c_28;" in compute
     # Inside layer_norm_block_batched under T2_LN_FUSED & 1, cb_var must not be used.
     start = compute.index("ALWI void layer_norm_block_batched()")
