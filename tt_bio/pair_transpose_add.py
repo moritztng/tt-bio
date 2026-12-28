@@ -38,6 +38,12 @@ QR = None
 # (calls served, calls declined)
 STATS = [0, 0]
 _CACHE: dict = {}
+_REFUSED: set = set()
+
+
+def refuse(u) -> None:
+    """Retire this (shape, u buffer type): its circular buffers clashed with live L1 buffers."""
+    _REFUSED.add((tuple(PT._dims(u)), u.memory_config().buffer_type))
 
 
 def eligible(u, z) -> bool:
@@ -46,8 +52,12 @@ def eligible(u, z) -> bool:
           and u.dtype == ttnn.bfloat16 and z.dtype == ttnn.bfloat16)
     if ok:
         s, t = PT._dims(u), PT._dims(z)
-        ok = t == [s[1], s[0], s[2]] and all(
-            x.memory_config().buffer_type == ttnn.BufferType.DRAM for x in (u, z))
+        # z is read and written through its accessor in DRAM; u may sit in L1 (the output projection's
+        # l1_out) or DRAM, the reader's TensorAccessor addresses either. A program whose circular
+        # buffers clash with an L1 u is refused at launch (see `refuse`) and that (shape, u buffer)
+        # then takes the plain transpose+add without trying again.
+        ok = (t == [s[1], s[0], s[2]] and z.memory_config().buffer_type == ttnn.BufferType.DRAM
+              and (tuple(s), u.memory_config().buffer_type) not in _REFUSED)
     if not ok:
         STATS[1] += 1
     return ok
@@ -101,7 +111,7 @@ def transpose_add(u, z):
     S1, S2, C = PT._dims(u)
     g_ = device.compute_with_storage_grid_size()
     qr = _qr(C)
-    key = (device.id(), S1, S2, C, g_.x, g_.y, qr, GRAN)
+    key = (device.id(), S1, S2, C, g_.x, g_.y, qr, GRAN, u.memory_config().buffer_type)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(u, z, device, S1 // 32, S2 // 32, C // 32, qr)
