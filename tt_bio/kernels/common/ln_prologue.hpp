@@ -71,6 +71,41 @@
 #ifndef LN_FUSE_RSTD
 #define LN_FUSE_RSTD 0
 #endif
+// LN_FAST_COL_RSQRT (opt-in, requires LN_FUSE_RSTD=1, LN_MMRED=1, LN_EPS_BITS): single-pass SFPU
+// rsqrt(max(v, 0) + eps) with one Newton step (~20-bit fp32) instead of binop_with_scalar + rsqrt_tile.
+#ifndef LN_FAST_COL_RSQRT
+#define LN_FAST_COL_RSQRT 0
+#endif
+#if LN_FAST_COL_RSQRT && LN_FUSE_RSTD && defined(TRISC_MATH)
+namespace ln_sfpu {
+ALWI void init_rstd_eps() {
+    sfpi::vConstIntPrgm0 = 0x5f0b3892;
+    sfpi::vConstFloatPrgm1 = 1.89099014875f;
+    union { uint32_t u; float f; } eb{LN_EPS_BITS};
+    sfpi::vConstFloatPrgm2 = eb.f;
+}
+ALWI void rstd_eps_rows() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; ++d) {
+        sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::vFloat lo = 0.0f;
+        sfpi::vec_min_max(lo, v);
+        v = v + sfpi::vConstFloatPrgm2;
+        sfpi::vInt i = sfpi::reinterpret<sfpi::vInt>(sfpi::reinterpret<sfpi::vUInt>(v) >> 1);
+        sfpi::vFloat y = sfpi::reinterpret<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i);
+        sfpi::vFloat c = v * y;
+        sfpi::vFloat ny = -y;
+        y = y * (sfpi::vConstFloatPrgm1 + ny * c);
+        sfpi::vFloat xy = v * y;
+        ny = -y;
+        sfpi::vFloat err = sfpi::vConst1 + ny * xy;
+        sfpi::vFloat half_y = sfpi::addexp(y, -1);
+        sfpi::dst_reg[0] = err * half_y + y;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ln_sfpu
+#endif
 #if LN_ONEPASS
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_binary_sfpu.h"
@@ -322,10 +357,16 @@ ALWI void row_stats() {
         MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(C::tmp, C::scaler, 0)));
         UNPACK((llk_unpack_AB_matmul(C::tmp, C::scaler, 0, 0)));
         MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));
+#if LN_FAST_COL_RSQRT
+        rsqrt_tile_init();
+        MATH((ln_sfpu::init_rstd_eps()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ln_sfpu::rstd_eps_rows, 0, static_cast<int>(VectorMode::C))));
+#else
         binop_with_scalar_tile_init();
         add_unary_tile(0, LN_EPS_BITS);
         rsqrt_tile_init();
         rsqrt_tile(0);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, C::rstd);

@@ -394,7 +394,7 @@ def pool_layout_bytes(
 
     p1_b = 2 * sp * BFP8_TILE_BYTES
     p1_a = 2 * s_tiles * (BF16_TILE_BYTES if transpose_a else BFP8_TILE_BYTES)
-    p1_araw = (2 * s_tiles * BFP8_TILE_BYTES) if transpose_a else 0
+    p1_araw = ((1 if persist_w else 2) * s_tiles * BFP8_TILE_BYTES) if transpose_a else 0
     p1_out = 2 * s_tiles * BFP8_TILE_BYTES
     p1_total = _align_up(_align_up(_align_up(_align_up(p1_b) + p1_a) + p1_araw) + p1_out)
 

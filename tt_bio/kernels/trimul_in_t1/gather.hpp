@@ -47,6 +47,12 @@
 #ifndef T1_WPAIR4_TILE
 #define T1_WPAIR4_TILE 0
 #endif
+#ifndef T1_EXP_SWAR
+#define T1_EXP_SWAR 0
+#endif
+#ifndef T1_IL32_ONE_PKT
+#define T1_IL32_ONE_PKT 0
+#endif
 
 // T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
 // and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
@@ -482,6 +488,31 @@ struct Gather {
             // Exponent 4x4 transpose overlapped with the in-flight local mantissa reads/writes.
             if constexpr (!(SKIP & 32)) {
                 const uint32_t hq_off = T1_PAIR4 ? hq * HB : 0u;
+#if T1_EXP_SWAR
+                for (uint32_t side = 0; side < 2; ++side)
+                    for (uint32_t c = 0; c < 32; c += 4) {
+                        const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
+                        const uint32_t doff = hq_off + side * 16 + hl * 8;
+                        uint32_t* d0p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 0) * h_stride + doff);
+                        uint32_t* d1p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 1) * h_stride + doff);
+                        uint32_t* d2p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 2) * h_stride + doff);
+                        uint32_t* d3p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 3) * h_stride + doff);
+                        #pragma GCC unroll 2
+                        for (uint32_t iq = 0; iq < 2; ++iq) {
+                            const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + (iq * 4) * TB8 + so);
+                            const uint32_t w0 = sp[0], w1 = sp[TB8 / 4], w2 = sp[2 * TB8 / 4], w3 = sp[3 * TB8 / 4];
+                            const uint32_t a0 = (w0 & 0x00FF00FFu) | ((w1 & 0x00FF00FFu) << 8);
+                            const uint32_t a1 = ((w0 >> 8) & 0x00FF00FFu) | (w1 & 0xFF00FF00u);
+                            const uint32_t b0 = (w2 & 0x00FF00FFu) | ((w3 & 0x00FF00FFu) << 8);
+                            const uint32_t b1 = ((w2 >> 8) & 0x00FF00FFu) | (w3 & 0xFF00FF00u);
+                            d0p[iq] = (a0 & 0x0000FFFFu) | ((b0 & 0x0000FFFFu) << 16);
+                            d1p[iq] = (a1 & 0x0000FFFFu) | ((b1 & 0x0000FFFFu) << 16);
+                            d2p[iq] = (a0 >> 16) | (b0 & 0xFFFF0000u);
+                            d3p[iq] = (a1 >> 16) | (b1 & 0xFFFF0000u);
+                        }
+                    }
+                asm volatile("" ::: "memory");
+#else
                 for (uint32_t side = 0; side < 2; ++side)
                     for (uint32_t c = 0; c < 32; c += 4) {
                         const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
@@ -495,6 +526,7 @@ struct Gather {
                                     hold_p4 + (c + j) * h_stride + hq_off + side * 16 + hl * 8 + i0) = o[j];
                         }
                     }
+#endif
             }
             T1P_ADD(GATH, tg);
             T1P_T(tb);
@@ -752,6 +784,35 @@ struct Gather {
                     }
                     asm volatile("" ::: "memory");
                 } else if constexpr ((NB & 3u) == 0u) {
+#if T1_EXP_SWAR
+                    for (uint32_t j = 0; j < NB; j += 4) {
+                        const uint32_t c = c0 + j;
+                        const uint32_t bo = (c >> 4) * 32 + (c & 15);
+                        uint32_t* d0p = reinterpret_cast<uint32_t*>(gbase + (j + 0) * SB);
+                        uint32_t* d1p = reinterpret_cast<uint32_t*>(gbase + (j + 1) * SB);
+                        uint32_t* d2p = reinterpret_cast<uint32_t*>(gbase + (j + 2) * SB);
+                        uint32_t* d3p = reinterpret_cast<uint32_t*>(gbase + (j + 3) * SB);
+                        for (uint32_t side = 0; side < 2; ++side) {
+                            const uint32_t so = bo + side * 16;
+                            for (uint32_t iq = 0; iq < IL / 4; ++iq) {
+                                const uint32_t i0 = iq * 4;
+                                const uint32_t r = r0 + i0;
+                                const uint32_t ewi = (((r >> 4) * 2 + side) * 16 + (r & 15)) >> 2;
+                                const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + i0 * TB8 + so);
+                                const uint32_t w0 = sp[0], w1 = sp[TB8 / 4], w2 = sp[2 * TB8 / 4], w3 = sp[3 * TB8 / 4];
+                                const uint32_t a0 = (w0 & 0x00FF00FFu) | ((w1 & 0x00FF00FFu) << 8);
+                                const uint32_t a1 = ((w0 >> 8) & 0x00FF00FFu) | (w1 & 0xFF00FF00u);
+                                const uint32_t b0 = (w2 & 0x00FF00FFu) | ((w3 & 0x00FF00FFu) << 8);
+                                const uint32_t b1 = ((w2 >> 8) & 0x00FF00FFu) | (w3 & 0xFF00FF00u);
+                                d0p[ewi] = (a0 & 0x0000FFFFu) | ((b0 & 0x0000FFFFu) << 16);
+                                d1p[ewi] = (a1 & 0x0000FFFFu) | ((b1 & 0x0000FFFFu) << 16);
+                                d2p[ewi] = (a0 >> 16) | (b0 & 0xFFFF0000u);
+                                d3p[ewi] = (a1 >> 16) | (b1 & 0xFFFF0000u);
+                            }
+                        }
+                    }
+                    asm volatile("" ::: "memory");
+#else
                     for (uint32_t j = 0; j < NB; j += 4) {
                         const uint32_t c = c0 + j;
                         for (uint32_t side = 0; side < 2; ++side) {
@@ -768,6 +829,7 @@ struct Gather {
                             }
                         }
                     }
+#endif
                 } else {
                     // NB < 4 (e.g. GIN_MOVE_NB == 2 on ESMFold2 c_z 256): byte-wise copy as pre-6d1e8cb905.
                     volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
@@ -870,7 +932,11 @@ struct Gather {
                         noc_async_write(st + eo, out.get_noc_addr(page, eo), HB);
                         noc_async_write(st + mo, out.get_noc_addr(page, mo), 2 * FB8);
                     } else if constexpr (B8) {
+#if T1_IL32_ONE_PKT
+                        noc_async_write_one_packet(st, out.get_noc_addr(page), TB8);
+#else
                         noc_async_write(st, out.get_noc_addr(page), TB8);
+#endif
                     } else {
                         const uint64_t dst = out.get_noc_addr(page, off0);
 #if T1_GATH_WR == 1 || T1_GATH_WR == 2
