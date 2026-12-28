@@ -5658,7 +5658,8 @@ _BMM_CFG_REFUSED: set = set()
 LATCH_STATS: dict = {n: {"served": 0, "refused": 0, "blocked": 0, "declined": 0, "why": []}
                      for n in ("l1_out", "narrow_l1_out", "transpose_l1", "transpose_stage",
                                "pair_bias_ln_l1", "bmm_cfg", "sdpa_q_chunk", "transition_bw",
-                               "transition_shard", "swiglu_fc12g", "dit_shard", "dit_fc123g", "dit_cond_steps", "dit_l1")}
+                               "transition_shard", "swiglu_fc12g", "dit_shard", "dit_fc123g", "dit_cond_steps", "dit_l1",
+                               "pair_tr_add")}
 
 
 def _latch(name: str, field: str, why: object = None) -> None:
@@ -15524,7 +15525,16 @@ class TriangleAttention(Module):
                                  resid_t=x_in if add_to_input and self.ending else None)
             if x is x_in:
                 return x_in
-        if self.ending and add_to_input and _pair_tr_add.eligible(x, x_in):
+        tr_add = self.ending and add_to_input and _pair_tr_add.eligible(x, x_in)
+        if self.ending and not tr_add:
+            # Why the one-program transpose+add was skipped: the plain transpose below is the
+            # site RF3's p150a census found refusing L1 on every call (rf3_tl_bh cen).
+            _latch("pair_tr_add", "declined", "add=%s u=%s/%s/%s z=%s/%s/%s" % (
+                add_to_input, tuple(x.padded_shape), x.dtype, x.memory_config().buffer_type,
+                tuple(x_in.padded_shape) if x_in is not None else None,
+                x_in.dtype if x_in is not None else None,
+                x_in.memory_config().buffer_type if x_in is not None else None))
+        if tr_add:
             # The update goes back to z's orientation and into z in one program (3P instead of the
             # transpose's 2P and the caller's add_ 3P), the bytes pair_transpose + add_ wrote.
             try:
@@ -15533,7 +15543,9 @@ class TriangleAttention(Module):
                 if "circular buffers" not in str(exc):
                     raise
                 _pair_tr_add.STATS[1] += 1
+                _latch("pair_tr_add", "refused", exc)
             else:
+                _latch("pair_tr_add", "served")
                 ttnn.deallocate(x)
                 return x_in
         if self.ending:
