@@ -79,7 +79,15 @@ LEVERS_NORMAL = _TRUNK | _NORMAL_EXTRA | {"pair_ln", "pair_ln_hm", "pair_trans_p
 # grade against the set above, 44 paired folds, PASS: same-seed top pose median 0.222 A against the 0.60 A bar (A/A
 # floor 2.959 A), CA-lDDT -0.0002 [-0.0008, +0.0002], docking 28 -> 28 of 44. Every complex folds faster, median
 # -2.2 % at AICLK 1000; cdk2x2_512 34.85 -> 33.49 s (spd-m-rf3-6 gx1, 2026-11-23).
-WH_LEVERS_NORMAL = _TRUNK | _NORMAL_EXTRA | {"trimul_bres", "trimul_x8", "pair_x8t", "apb_ln", "ws_psilu"}
+# On top, the shared-Pairformer levers OpenFold3/OpenBind's Wormhole sets promoted since (without ws_resid, which failed
+# CA-lDDT on RF3 WH normal in spd-m-rf3-5): cdk2x2_512 on a Galaxy chip at AICLK 1000, base and arm in separate
+# processes, 33.73 -> 26.42 s (-21.7 %, that arm also carried ws_resid) (spd-m-rf3-9 rf3_pf_wh, 2026-12-28). 11-set
+# grade gwn pending.
+WH_LEVERS_NORMAL = _TRUNK | _NORMAL_EXTRA | {"trimul_bres", "trimul_x8", "pair_x8t", "apb_ln", "ws_psilu"} | {
+    "apb_qkvf_bf16", "opm_fused_chunked", "pair_ln", "pair_ln_hm", "pair_trans_pb", "transition_b8",
+    "triatt_head_groups", "triatt_ln_w8", "triatt_sdpa_f32s", "triatt_sdpa_tail", "triatt_tail_bias",
+    "triatt_tail_t_pipe", "triatt_tail_wh_noc", "triatt_tail_wmc", "trimul_sig6", "trimul_skip_ones_mask",
+    "trimul_t1_il4", "trimul_t1b8", "trimul_t2_wmc", "ws_ln", "ws_ln_t1l1"}
 # The shared fast set's precision levers without the three trimul levers. Alone on Blackhole p300c
 # against exact, 40 paired folds: same-seed top pose median 0.304 A against the 0.60 A bar (A/A floor
 # 2.802 A), CA-lDDT +0.0009 [+0.0001, +0.0022] (spd-gap-inv, 2026-10-11).
@@ -110,8 +118,16 @@ LEVERS_FAST = _FAST_BASE | _TRUNK | {
 # opm_b8cfg): 11-set grade against the set above, 44 paired folds, PASS: same-seed top pose median 0.293 A against
 # the 0.60 A bar (A/A floor 3.148 A), CA-lDDT -0.0002 [-0.0012, +0.0006], docking 28 -> 28 of 44. Every complex
 # folds faster, median -3.2 % at AICLK 1000; cdk2x2_512 34.34 -> 33.0 s (spd-m-rf3-5 gf5, 2026-11-19).
+# On top, the shared-Pairformer levers OpenFold3/OpenBind's Wormhole fast sets promoted since: cdk2x2_512 on a Galaxy
+# chip at AICLK 1000, separate processes, 33.32 -> 26.54 s (-20.3 %) (spd-m-rf3-9 rf3_pf_wh, 2026-12-28). 11-set grade
+# gwf pending.
 WH_LEVERS_FAST = _FAST_BASE | _TRUNK | {"trimul_bres", "trimul_ibw", "trimul_tail", "apb_ln", "trimul_sig6",
-                                        "ws_psilu", "ws_resid", "opm_b8cfg"}
+                                        "ws_psilu", "ws_resid", "opm_b8cfg"} | {
+    "apb_qkvf_bf16", "opm_fused_chunked", "pair_bfp8z", "pair_trans_pb", "t1_lut2z_ns", "t2_ln_fold_gb",
+    "t2_sig_lut2", "t2_wh_h3_m4", "triatt_head_groups", "triatt_hifi2", "triatt_ln_b8", "triatt_ln_b8g",
+    "triatt_ln_w8", "triatt_q10", "triatt_sdpa_f32s", "triatt_sdpa_tail", "triatt_tail_bias", "triatt_tail_t_pipe",
+    "triatt_tail_wh_gpt", "triatt_tail_wh_noc", "trimul_ln_fused", "trimul_skip_ones_mask", "trimul_t1_psig",
+    "trimul_t1b8", "trimul_t2_psig", "trimul_t2_w8", "trimul_t2fold", "trimul_t2pk", "ws_ln", "ws_ln_t1l1"}
 
 
 def _pairformer_stack(scope: WeightScope, n_blocks: int, cfg, prefix: str
