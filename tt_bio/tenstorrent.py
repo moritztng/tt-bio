@@ -15543,6 +15543,7 @@ class TriangleAttention(Module):
                 if "circular buffers" not in str(exc):
                     raise
                 _pair_tr_add.STATS[1] += 1
+                _pair_tr_add.refuse(x)
                 _latch("pair_tr_add", "refused", exc)
             else:
                 _latch("pair_tr_add", "served")
