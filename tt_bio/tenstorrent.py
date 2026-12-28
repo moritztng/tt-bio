@@ -7207,8 +7207,14 @@ def _pair_transpose(t: ttnn.Tensor, memory_config: ttnn.MemoryConfig,
     separate opt-in from the L1 DESTINATION because the caller whose consumer cannot take an
     L1 operand can still take this.
     """
+    # A refusal retires the route for this shape AT THIS CALL SITE only. What refuses is the
+    # transpose program's circular buffers against whatever else that site keeps resident in L1,
+    # so one site's clash says nothing about the others. Keyed on shape alone, RF3's 512 aa fold
+    # on p150a served 41 L1 transposes, refused once (CB region 29 184 B short per core) and then
+    # sent the other 1046 to DRAM (rf3_pf_bh bn_cen census). Bit-exact either way.
+    site = sys._getframe(1).f_lineno
     if memory_config.buffer_type == ttnn.BufferType.L1:
-        key = (tuple(t.padded_shape), str(t.dtype))
+        key = (tuple(t.padded_shape), str(t.dtype), site)
         if key in _TRANSPOSE_L1_REFUSED:
             _latch("transpose_l1", "blocked")
         else:
@@ -7218,13 +7224,13 @@ def _pair_transpose(t: ttnn.Tensor, memory_config: ttnn.MemoryConfig,
                 return out
             except Exception as e:                                              # noqa: BLE001
                 _TRANSPOSE_L1_REFUSED.add(key)
-                note_l1_clash("tri_att/transpose_l1", e)
+                note_l1_clash(f"tri_att/transpose_l1@{site}", e)
                 _latch("transpose_l1", "refused", e)
         memory_config = ttnn.DRAM_MEMORY_CONFIG
     if (l1_stage_reserve
             and _l1_memory_config_if_it_fits(
                 t, 1.0, reserve_per_core=l1_stage_reserve).buffer_type == ttnn.BufferType.L1):
-        key = ("stage", tuple(t.padded_shape), str(t.dtype))
+        key = ("stage", tuple(t.padded_shape), str(t.dtype), site)
         if key in _TRANSPOSE_L1_REFUSED:
             _latch("transpose_stage", "blocked")
         else:
