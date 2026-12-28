@@ -41,3 +41,19 @@ def test_real_fast_fails_still_count():
     fs = [_fail(50, tail="Traceback ... ValueError"), _fail(52, tail="Traceback ... ValueError")]
     own = feed.own_fails(fs)
     assert len(own) == 2 and sum(f["dur"] < feed.FAST_S for f in own) == 2
+
+
+def test_orphan_ledger_entries_go_lost():
+    P = {"qb1": {}, "qb2": {}}
+    st = {"qb1": {"jobs": {"live-job": {}}}}
+    ledger = {
+        "kept": {"state": "queued", "host": "qb1", "name": "a"},
+        "live": {"state": "running", "host": "qb1", "name": "live-job"},
+        "gone": {"state": "queued", "host": "qb1", "name": "ghost"},
+        "dark": {"state": "queued", "host": "zz", "name": "x"},
+        "unprobed": {"state": "queued", "host": "qb2", "name": "y"},
+        "done": {"state": "done", "host": "qb1", "name": "ghost2"},
+    }
+    feed.orphans_lost(ledger, {"kept"}, st, P)
+    got = {k: v["state"] for k, v in ledger.items()}
+    assert got == {"kept": "queued", "live": "running", "gone": "lost", "dark": "lost", "unprobed": "queued", "done": "done"}

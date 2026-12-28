@@ -766,6 +766,17 @@ def wake_done(cs, before, log, wake_row):
             wake_row(group[0]["row"], f"{e}: all {len(group)} cell(s) done")
 
 
+def orphans_lost(ledger, keys, st, P):
+    """A ledger cell its row dropped from the grid is nobody's: when its box is dark, or was probed this pass and holds
+    no job of that name, it is not live (an orphan 'queued' entry otherwise pins the row's accounting forever)."""
+    for k, L in ledger.items():
+        if k in keys or L.get("state") not in ("queued", "running"):
+            continue
+        h = L.get("host")
+        if h not in P or (h in st and L.get("name") not in st[h].get("jobs", {})):
+            L["state"] = "lost"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=str(D), help="coworker dir: ALLOC.json, grids, ledger, QUARANTINE.md, notbefore")
@@ -850,9 +861,7 @@ def main(argv=None):
     if not a.dry_run:
         wake_done(cs, before, log, lambda row, why: wake(R, row, why, log))
     keys = {c["key"] for c in cs}           # a cell its row dropped from the grid while its box was dark: nobody's now
-    for k, L in ledger.items():
-        if k not in keys and L.get("state") in ("queued", "running") and L.get("host") not in P:
-            L["state"] = "lost"
+    orphans_lost(ledger, keys, st, P)
     # a box back from dark still queues the cells placed elsewhere or dropped meanwhile: withdraw those before they run
     owner = {L["name"]: L["host"] if L.get("state") in ("queued", "running") else None for L in ledger.values() if L.get("name")}
     for n, s in st.items():
