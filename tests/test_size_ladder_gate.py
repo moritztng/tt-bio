@@ -1065,7 +1065,7 @@ def test_an_extra_rung_belongs_to_one_model_only(rg_fresh):
     assert 1088 in rg_fresh._size_ladder_model_rungs("rf3", card=wh)
     assert 1088 not in rg_fresh.SIZE_LADDER_RUNGS
     for m in rg_fresh.SIZE_LADDER_MODELS:
-        if m != "rf3":
+        if m != "rf3" and m not in rg_fresh.SIZE_LADDER_CARD_ONLY:   # card-only: own test
             assert rg_fresh._size_ladder_model_rungs(m, card=wh) == rg_fresh.SIZE_LADDER_RUNGS, m
     # and --size-ladder-rungs FILTERS each model's ladder rather than selecting from one
     # shared tuple, so a resume pass naming 1088 is a no-op for the models that lack it
@@ -1782,3 +1782,16 @@ def test_an_out_of_memory_fold_error_names_no_hung_chip():
     log = "\u2717 x: TT_THROW @ bank_manager.cpp:439: tt::exception\n  Out of Memory: Not enough space\n"
     release_gate = _gate_for_hung_tests()
     assert release_gate._fold_error(log) == "\u2717 x: TT_THROW @ bank_manager.cpp:439: tt::exception"
+
+
+def test_opendde_v2_ladder_is_wormhole_galaxy_only(rg_fresh):
+    """opendde-v2 is on the ladder on the serving Galaxy only: its weights are non-public, so the
+    p150a/p300c gate boxes owe no cell, and the Galaxy's 1280 rung is what sizes the 513-1280
+    token jobs users submit (gate-fix-ttbio-size-opendde-v2)."""
+    rg = rg_fresh
+    wh = "tt-galaxy-wh-l"
+    assert "opendde-v2" in rg.SIZE_LADDER_MODELS
+    assert "opendde-v2" not in rg.SIZE_LADDER_EXEMPT
+    assert max(rg._size_ladder_model_rungs("opendde-v2", card=wh)) >= 1280
+    for card in ("p150a", "p300c"):
+        assert rg._size_ladder_model_rungs("opendde-v2", card=card) == ()

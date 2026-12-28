@@ -739,9 +739,6 @@ SIZE_LADDER_EXEMPT = {
                      "chain list is refused by its reader at every rung. Its perf cell is "
                      "perf_regression.py's own af2ig SPECS entry on the committed example; a "
                      "ladder needs a designed complex walked up in size, a fixture of its own.",
-    "opendde-v2":    "Non-public checkpoint (Aureka Research); public gate trees do not carry "
-                     "its weights (TT_BIO_OPENDDE_V2 is unset on shared gate hosts), matching "
-                     "its exemption in perf_regression.py, ux_regression.py, and capacity_gate.py.",
     "bioemu2":       "Equilibrium-ensemble conformational sampler merged without a recorded "
                      "p150a/tt-galaxy-wh-l size-ladder baseline; exempted until the initial "
                      "size-ladder sweep is recorded, matching capacity_gate.py and "
@@ -832,6 +829,13 @@ SIZE_LADDER_EXTRA_RUNGS = {"rf3": (1088,)}
 #: This release_gate checks one PART of a ladder (--size-ladder-part); gate_fanout.py splits a
 #: ladder into rung-group legs only when the tree under test sets it.
 SIZE_LADDER_PARTS = True
+# A model walked on SOME boards only. opendde-v2's weights are non-public (Aureka Research) and sit
+# on the serving Wormhole Galaxies (TT_BIO_OPENDDE_V2 in the rel-train hosts.json), not on the
+# p150a/p300c gate boxes, so the ladder walks it where users fold it: tt-galaxy-wh-l, whose
+# 4165 jobs above 512 tokens (buckets to 1280) nothing else sizes. On any other board its ladder
+# is empty and the leg is not scheduled there. Weights absent on a listed board are a loud
+# precondition failure, never a skip.
+SIZE_LADDER_CARD_ONLY = {"opendde-v2": ("tt-galaxy-wh-l",)}
 SIZE_LADDER_CARD_RUNGS = {"p150a": (1152, 1280, 1408, 1536),
                           "tt-galaxy-wh-l": (1280, 1536)}
 # Every rung any board's ladder walks. This is the `rungs` key in the shared json, which
@@ -3392,6 +3396,13 @@ def _size_ladder_precondition(model: str):
     which is what "before any device work" was always for. What still fails by name is the
     case nobody can fix by waiting: no file on disk and no way to fetch one.
     """
+    if model == "opendde-v2":
+        from tt_bio import weights
+        miss = [k for k in ("opendde-v2", "opendde-v2-ccd") if not Path(weights.resolve(k)).exists()]
+        return (f"opendde-v2 precondition: {', '.join(miss)} absent on this host -- set "
+                f"TT_BIO_OPENDDE_V2 / TT_BIO_OPENDDE_V2_CONFORMERS or stage them under "
+                f"<cache>/opendde-v2/; the ladder FAILS rather than skips, a skip is how "
+                f"this model went unsized") if miss else None
     if model != "nesso1":
         return None
     try:
@@ -4140,6 +4151,15 @@ def _size_ladder_model_rungs(model: str, want=None, card: str | None = None) -> 
     so a resume pass naming 1088 measures rf3 there and measures nothing for the models whose
     ladder has no such rung, instead of folding them at a size they have no fixture for.
     """
+    if model in SIZE_LADDER_CARD_ONLY:
+        board = card
+        if board is None:
+            try:
+                board = _size_ladder_card_type()
+            except Exception:                                                # noqa: BLE001
+                board = ""
+        if board not in SIZE_LADDER_CARD_ONLY[model]:
+            return ()
     if model in SIZE_LADDER_DESIGN:
         ladder = tuple(SIZE_LADDER_DESIGN[model]["rungs"])
     else:
@@ -5435,6 +5455,9 @@ def run_size_ladder(keep: bool, record: bool, baseline_path: Path,
                          "without reading the rungs where a lever most often goes dark, "
                          "which is the arm's whole purpose.", "legs": []}
     card = _size_ladder_card_type()
+    if not subset:      # a card-only model has no ladder on this board; nothing is owed here
+        models = [m for m in models if m not in SIZE_LADDER_CARD_ONLY
+                  or card in SIZE_LADDER_CARD_ONLY[m]]
     workdir = SIZE_LADDER_WORKDIR
     # Only on a full run: --size-ladder-models is for a debug or single-model record and
     # must not be blocked by a gap it is not trying to close.
