@@ -44,35 +44,6 @@ def to_device(x: torch.Tensor, device) -> ttnn.Tensor:
     return T.upload(x.float(), device=device)
 
 
-class UploadOnUse:
-    """A read-only sequence of host tensors, each uploaded through `to_device` the first time
-    it is indexed and kept on the chip after that.
-
-    The per-recycle MSA samples are the bulk of `HostInputs.build`'s upload (11 x [1, n_msa,
-    I, c_msa] at 512 aa: 0.4 s of a 17 s p150a fold, host bf16 cast plus the write, all of it
-    before the first trunk op). Indexed from the recycle loop instead, recycle i's sample is
-    cast and written while the chip still runs the ops already queued, and a draw the loop
-    never reaches (an early stop, a caller passing fewer recycles) is never sent. Same bytes,
-    same ops: bit-identical to uploading them all up front.
-    """
-
-    def __init__(self, tensors, device):
-        self._host = list(tensors)
-        self._dev = [None] * len(self._host)
-        self._device = device
-
-    def __len__(self) -> int:
-        return len(self._host)
-
-    def __getitem__(self, i: int) -> ttnn.Tensor:
-        if self._dev[i] is None:
-            self._dev[i] = to_device(self._host[i], self._device)
-        return self._dev[i]
-
-    def __iter__(self):
-        return (self[i] for i in range(len(self)))
-
-
 @dataclass
 class HostInputs:
     """Everything the device model needs that does not change between steps."""
@@ -101,9 +72,8 @@ class HostInputs:
     bond_feat: ttnn.Tensor
     template_feats: ttnn.Tensor
 
-    #: [n_recycle] of [1, n_msa, I, c_msa]; the featurizer draws one per recycle. Uploaded
-    #: when the recycle loop first reads it (`UploadOnUse`), not here.
-    msa_stack: UploadOnUse
+    #: [n_recycle] of [1, n_msa, I, c_msa]; the featurizer draws one per recycle
+    msa_stack: list[ttnn.Tensor]
 
     #: kept on host: the sampler and the chirality gradients need them per step
     atom_to_token_map: torch.Tensor
@@ -157,8 +127,8 @@ class HostInputs:
                 relpos_features(ff, r_max=r_max, s_max=s_max).unsqueeze(0), device),
             bond_feat=to_device(token_bond_features(ff).unsqueeze(0), device),
             template_feats=to_device(template_features(ff).unsqueeze(0), device),
-            msa_stack=UploadOnUse(
-                (msa_stack[i].unsqueeze(0) for i in range(msa_stack.shape[0])), device),
+            msa_stack=[to_device(msa_stack[i].unsqueeze(0), device)
+                       for i in range(msa_stack.shape[0])],
             atom_to_token_map=ff["atom_to_token_map"],
             chiral_centers=ff["chiral_centers"],
             chiral_dihedrals=ff["chiral_center_dihedral_angles"],
