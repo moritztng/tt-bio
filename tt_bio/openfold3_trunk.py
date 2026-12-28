@@ -708,9 +708,16 @@ class OF3Trunk(Module):
             if clone_out:
                 return ttnn.clone(s), ttnn.clone(z)
             return s, z
+        # Capture only once this bucket has finished one whole fold in this process
+        # (num_cycles eager calls). A cold one-shot fold never amortizes the probe +
+        # capture: BH openbind/256 census fold 12.5 s eager vs 14.5 s capturing on
+        # cycle 1 (qb1 card 2, 1350 MHz), and no cold win at 512 either. Warm folds
+        # (serving, warm-median benches) replay every cycle as before.
+        # TT_BIO_OF3_PF_TRACE_AFTER=1 restores capture on the second call.
         warm = self.__dict__.setdefault("_pf_trace_warm", {})
         warm[key] = warm.get(key, 0) + 1
-        if warm[key] < 2:
+        after = int(os.environ.get("TT_BIO_OF3_PF_TRACE_AFTER", "0") or 0) or self.num_cycles
+        if warm[key] <= after:
             return self.pairformer(s, z, pair_mask, attn_mask, attn_mask)
         # Release any stale shape/span traces before capturing a new one.
         if traces:
