@@ -289,6 +289,7 @@ void kernel_main() {
                     cb_wait_front(CB_P1_B, SP_TILES);
                     for (uint32_t r = 0; r < ST; ++r) {
                         if constexpr (TA) {
+                            reconfig_data_format_srca(CB_P1_A_RAW);
                             transpose_wh_init_short(CB_P1_A_RAW);
                             pack_reconfig_data_format(CB_P1_A);
                             cb_wait_front(CB_P1_A_RAW, ST);

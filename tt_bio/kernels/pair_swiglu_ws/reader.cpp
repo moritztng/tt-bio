@@ -116,8 +116,13 @@ void kernel_main() {
     }
 
     // Weights in page order: w12 is [KT, W12] tiles, w3 is [NH, CT].
+#ifdef WS_B1_SAME_CB
+    constexpr uint32_t W12_TILES = (KT + 1) * W12;
+#else
+    constexpr uint32_t W12_TILES = KT * W12;
+#endif
     const uint32_t t12 = get_tile_size(cb_w12), t3 = get_tile_size(cb_w3), tx = get_tile_size(cb_x);
-    cb_reserve_back(cb_w12, KT * W12);
+    cb_reserve_back(cb_w12, W12_TILES);
     cb_reserve_back(cb_w3, NH * CT);
     const uint32_t a12 = get_write_ptr(cb_w12), a3 = get_write_ptr(cb_w3);
 #ifdef WS_MCAST
@@ -134,6 +139,11 @@ void kernel_main() {
         for (uint32_t p = 0; p < KT * W12; ++p, wp += t12) {
             noc_async_read_page(p, s12, wp);
         }
+#ifdef WS_B1_SAME_CB
+        for (uint32_t p = 0; p < NH; ++p, wp += t12) {
+            noc_async_read_page(p, sb1, wp);
+        }
+#endif
         wp = a3;
         for (uint32_t p = 0; p < NH * CT; ++p, wp += t3) {
             noc_async_read_page(p, s3, wp);
@@ -146,7 +156,7 @@ void kernel_main() {
                                           : get_noc_multicast_addr(x1, y1, x0, y0, 0);
         noc_semaphore_wait(ready, ncores - 1);
         noc_semaphore_set(ready, 0);
-        noc_async_write_multicast(a12, m | a12, KT * W12 * t12, ncores - 1);
+        noc_async_write_multicast(a12, m | a12, W12_TILES * t12, ncores - 1);
         noc_async_write_multicast(a3, m | a3, NH * CT * t3, ncores - 1, true);
         *valid = 1;
         noc_semaphore_set_multicast(get_semaphore(1), m | get_semaphore(1), ncores - 1);
@@ -181,19 +191,22 @@ void kernel_main() {
     for (uint32_t p = 0; p < KT; ++p, w += tg) noc_async_read_page(p, sb, w);
 #endif
 #endif
-#if defined(WS_RELU) || defined(WS_RELU_BW)
+#if (defined(WS_RELU) && !defined(WS_B1_SAME_CB)) || defined(WS_RELU_BW)
     const uint32_t tb = get_tile_size(cb_b1);
     cb_reserve_back(cb_b1, NH);
     w = get_write_ptr(cb_b1);
     for (uint32_t p = 0; p < NH; ++p, w += tb) noc_async_read_page(p, sb1, w);
 #endif
 #ifdef WS_RELU
+#ifdef WS_B1_SAME_CB
+    const uint32_t tb = get_tile_size(cb_b3);
+#endif
     cb_reserve_back(cb_b3, CT);
     w = get_write_ptr(cb_b3);
     for (uint32_t p = 0; p < CT; ++p, w += tb) noc_async_read_page(p, sb3, w);
 #endif
     noc_async_read_barrier();
-#if defined(WS_RELU) || defined(WS_RELU_BW)
+#if (defined(WS_RELU) && !defined(WS_B1_SAME_CB)) || defined(WS_RELU_BW)
     cb_push_back(cb_b1, NH);
 #endif
 #ifdef WS_RELU
@@ -205,8 +218,58 @@ void kernel_main() {
     cb_push_back(cb_beta, KT);
 #endif
 #endif
-    cb_push_back(cb_w12, KT * W12);
+#ifdef WS_B1_SAME_CB
+    {
+        // bfp8_b tile with 1.0 in column 0 placed at cb_x[KT]; single-buffered cb_x wraps modulo KT+1 every row.
+        constexpr uint32_t cb_act = 0;
+        volatile tt_l1_ptr uint8_t* p = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
+            get_write_ptr(cb_act) + KT * get_tile_size(cb_act));
+        volatile tt_l1_ptr uint32_t* p32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(p);
+        for (uint32_t i = 0; i < 272; ++i) p32[i] = 0;
+        for (uint32_t r = 0; r < 16; ++r) {
+            p[r] = 0x7Fu;
+            p[32 + r] = 0x7Fu;
+            p[64 + r * 16] = 0x40u;
+            p[576 + r * 16] = 0x40u;
+        }
+    }
+#endif
+    cb_push_back(cb_w12, W12_TILES);
     cb_push_back(cb_w3, NH * CT);
+#if (!defined(WS_B1_SAME_CB) && defined(WS_B1_MM)) || defined(WS_B3_MM)
+    {
+        // bfp8_b tile with 1.0 in column 0 of every row (1088 B = 272 u32: 64 B exp + 1024 B mant).
+        constexpr uint32_t cb_one_c0 = 26;
+        cb_reserve_back(cb_one_c0, 1);
+        volatile tt_l1_ptr uint8_t* p = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(get_write_ptr(cb_one_c0));
+        volatile tt_l1_ptr uint32_t* p32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(p);
+        for (uint32_t i = 0; i < 272; ++i) p32[i] = 0;
+        for (uint32_t r = 0; r < 16; ++r) {
+            p[r] = 0x7Fu;
+            p[32 + r] = 0x7Fu;
+            p[64 + r * 16] = 0x40u;
+            p[576 + r * 16] = 0x40u;
+        }
+        cb_push_back(cb_one_c0, 1);
+    }
+#endif
+#ifdef WS_B3_MM
+    {
+        // bfp8_b 32x32 identity tile (1088 B).
+        constexpr uint32_t cb_eye = 27;
+        cb_reserve_back(cb_eye, 1);
+        volatile tt_l1_ptr uint8_t* p = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(get_write_ptr(cb_eye));
+        volatile tt_l1_ptr uint32_t* p32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(p);
+        for (uint32_t i = 0; i < 272; ++i) p32[i] = 0;
+        for (uint32_t r = 0; r < 16; ++r) {
+            p[r] = 0x7Fu;
+            p[48 + r] = 0x7Fu;
+            p[64 + r * 16 + r] = 0x40u;
+            p[832 + r * 16 + r] = 0x40u;
+        }
+        cb_push_back(cb_eye, 1);
+    }
+#endif
 #ifdef WS_PB
     {   // WS_PB: W^T ([32, C], KT tiles, common arg WS_PB_WSLOT) to c_7 and a bf16 ones tile to c_15, both resident
         constexpr uint32_t cb_pw = 7, cb_one = 15;

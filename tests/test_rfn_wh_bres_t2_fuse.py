@@ -303,13 +303,17 @@ def test_phase2_steal_plan_and_runtime_args_abi():
 
 
 def test_compact_tz_unlocks_persist_w_on_wh_352():
-    pl_pw = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=False, ncores=72, b_chunk=1, persist_w=True)
-    pl_no = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=False, ncores=72, b_chunk=1, persist_w=False)
-    assert pl_no["rt_total"] == 409_600  # preserves BH test expectation when persist_w=False
-    assert pl_pw["rt_total"] == 348_160
-    assert pl_pw["pool_size"] == 348_160
-    assert pl_pw["p1_total"] <= pl_pw["pool_size"]
-    assert pl_pw["p2_total"] <= pl_pw["pool_size"]
-    assert pl_pw["total_l1"] <= F.default_l1_cap_85(72)
+    for ta in (False, True):
+        pl_pw = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=ta, ncores=72, b_chunk=1, persist_w=True)
+        pl_no = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=ta, ncores=72, b_chunk=1, persist_w=False)
+        assert pl_no["rt_total"] == 409_600  # preserves BH test expectation when persist_w=False
+        assert pl_pw["rt_total"] == 348_160
+        assert pl_pw["pool_size"] == 348_160
+        assert pl_pw["p1_total"] <= pl_pw["pool_size"]
+        assert pl_pw["p2_total"] <= pl_pw["pool_size"]
+        assert pl_pw["total_l1"] <= F.default_l1_cap_85(72)
+    pl_ta1_pw = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=True, ncores=72, b_chunk=1, persist_w=True)
+    assert pl_ta1_pw["p1_total"] == 344_256
+    assert pl_ta1_pw["total_l1"] == 1_149_024
 
 

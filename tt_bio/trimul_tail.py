@@ -1143,7 +1143,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0, retile=None, resid=None):
         return (0, 0, 0)
     is_wormhole = _tt().is_wormhole
     if is_wormhole():
-        ax, ag, aw = (0, 4, 4) if _t2_wh_h3_m4_ok(resid=resid, retile=retile) else (0, 0, 0)
+        ax, ag, aw = (8, 4, 4) if _t2_wh_h3_m4_ok(resid=resid, retile=retile) else (0, 0, 0)
     elif _t2_bh_v3_ok(resid=resid, retile=retile):
         ax, ag, aw = 4, 0, 0
     elif retile is not None and (kt, nt) == (8, 8) and int(retile.shape[2]) // TILE == 16:
@@ -2505,6 +2505,9 @@ def t1_rows(plan_il, units, ncores):
     """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units run as two
     16-row halves where balance_split says so (`units` of them on `ncores`). Under `trimul_t1_il4` a plan of
     16 or 8 rows halves the same way, down to 4 (T1_IL4). T1_ROWS forces it."""
+    _fil = int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0)
+    if _fil in (8, 16, 32):
+        return _fil
     if T1_ROWS:
         return min(plan_il, T1_ROWS)
     if plan_il == 32:
@@ -3580,6 +3583,10 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_ZPIPE", str(eff_zpipe)))
     if eff_gout_fl:
         abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
+    if os.environ.get("TT_BIO_T1_EXP_SWAR", "0") == "1":
+        abl.append(("T1_EXP_SWAR", "1"))
+    if os.environ.get("TT_BIO_T1_IL32_OP", "0") == "1":
+        abl.append(("T1_IL32_ONE_PKT", "1"))
     sp_sig = _sigpoly(True, allow_lut2z=True) if sigpoly_ov is None else int(sigpoly_ov)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
@@ -3886,7 +3893,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or l1_out not in ("a", "b")):
             raise ValueError("gather mask probe requires binary mask and single-group b placement")
         gm = mask is not None and (fg or T1_GMASK)
-        nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp, wstream=wstream, il=il, xn8=ws_xn8 if wstream else False)
+        if int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0) in (8, 16, 32):
+            _fnb = int(os.environ.get("TT_BIO_T1_FORCE_NB", "0") or 0)
+            _l1_dm = float(os.environ.get("TT_BIO_T1_L1_FRAC", "0.85") or 0.85) * _tt()._l1_bank_bytes()
+            nb, split = _fnb or _t1_nb_pref(pkey), False
+            for _n in ((_fnb,) if _fnb else (_t1_nb_pref(pkey), _t1_nb_pref(pkey) // 2, 4, 2)):
+                if _n >= 2 and t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=_n, w8=w8, split=True,
+                                           b8=b8, il=il, fg=fg, fgd=t1_opts[10], zpre=t1_opts[11],
+                                           no_gb=1 if (T1_LN_NO_GB or no_gb) else 0, xn8=bool(xn8 or T1_XN8),
+                                           g8=g8, x8=x.dtype == ttnn.bfloat8_b) <= _l1_dm:
+                    nb, split = _n, True
+                    break
+        else:
+            nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp, wstream=wstream, il=il, xn8=ws_xn8 if wstream else False)
         if l1_out:
             _free_l1 = _tq()._free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
@@ -3917,7 +3936,12 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         pi, pj = outer_res
         kt_or = int(x.padded_shape[-1]) // TILE
         gout_dt = ttnn.bfloat8_b if g8 else ttnn.bfloat16
-        l1_gate_or = (0.87 if (T1_PAIR4 and T1_ALLOW_PAIR4_L1) else 0.85) * _tt()._l1_bank_bytes()
+        _l1_frac_or = (
+            float(os.environ["TT_BIO_T1_L1_FRAC"])
+            if "TT_BIO_T1_L1_FRAC" in os.environ
+            else (0.87 if (T1_PAIR4 and T1_ALLOW_PAIR4_L1) else 0.85)
+        )
+        l1_gate_or = _l1_frac_or * _tt()._l1_bank_bytes()
         mask_tag = "gather" if gm else mask is not None
         ok_base = (
             stats is None and groups == 1 and not wstream and not pair
@@ -4007,6 +4031,9 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            eff_wpair_trid, int(want_wpt), T1_PROF is not None, use_or, lut2z_ns_req,
+           os.environ.get("TT_BIO_T1_EXP_SWAR", "0") == "1",
+           os.environ.get("TT_BIO_T1_IL32_OP", "0") == "1",
+           int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0),
            or_cfg if use_or else None,
            (int(or_opts["wr_mode"]), int(bool(or_opts["zo_op"])), int(or_opts["pfid"]), int(or_opts["qfid"]),
             int(bool(or_opts["no_pre"])), _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2], ln_mb_opt=or_opts["ln_mb"]),
