@@ -1136,6 +1136,13 @@ RF3_1024AA_XTAL_MEASURED = 1.9687
 # cell does before it knows whether it needs a reference. The same rollout measured 210 s
 # on an uncontended host, so a release host should see ~4 min. Same 1800 s bound the fold
 # legs carry, env-tunable for the same reason.
+# The warm-worker leg (scripts/rf3_port/warm_cell.py): a mixed-size queue in ONE process, because
+# every other rf3 leg folds one input in a fresh process and production does not. The sizes are the
+# size ladder's own cdk2x2 rungs, ordered so each is a new shape after a larger one.
+RF3_WARM_CELL = REPO_ROOT / "scripts" / "rf3_port" / "warm_cell.py"
+RF3_WARM_SIZES = (640, 1088, 256, 896, 512, 768)
+RF3_WARM_MAX_REPEAT_A = 1.0
+RF3_WARM_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RF3_WARM_TIMEOUT", "2400"))
 RF3_1024AA_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RF3_1024AA_TIMEOUT", "1800"))
 # The chip is opened the way a warm serving worker leaves it, not fresh. A JapanFold worker opens
 # its chip once, for whichever model it served first, and rf3 then folds inside that open
@@ -1174,7 +1181,7 @@ OPENDDE_V2_DSDNA_FLOOR = MODELS["opendde"]
 
 DEFAULT_ARMS = ("boltzgen", "rfd3", "opendde-abag", "capacity",
                 "l1-budget", "batch-position", "nesso1", "pxdesign",
-                "rf3-1024aa", "rfd3-fusion", "opendde-v2-dsdna")
+                "rf3-1024aa", "rf3-warm", "rfd3-fusion", "opendde-v2-dsdna")
 
 
 def default_arms() -> list:
@@ -2694,6 +2701,42 @@ def run_rf3_1024aa(keep: bool) -> dict:
         row["error"] = (f"device sits {row['xtal_a']:.3f} A from the crystal, floor "
                         f"<={RF3_1024AA_MAX_XTAL_A} A")
     if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
+def run_rf3_warm(keep: bool) -> dict:
+    """Fold a mixed-size rf3 queue in one warm process and fail on any refusal or drift."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "rf3_port"))
+    from warm_cell import warm_failures
+    row = {"model": "rf3-warm", "seconds": None, "gate": False, "error": None}
+    work = RUN_DIR / "perf" / "rf3" / "gate_warm"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    out_json = work / "report.json"
+    sizes = os.environ.get("RELEASE_GATE_RF3_WARM_SIZES") or ",".join(map(str, RF3_WARM_SIZES))
+    cmd = [sys.executable, str(RF3_WARM_CELL), "--sizes", sizes, "--out", str(out_json)]
+    print(f"\n{'='*70}\n[rf3-warm] one warm worker, sizes {sizes}, then the first size again"
+          f"\n{'='*70}", flush=True)
+    from tt_bio.tenstorrent import TRACE_REGIONS
+    region_mb = max(TRACE_REGIONS[RF3_1024AA_SERVING_CAPTURE].values()) >> 20
+    t0 = time.monotonic()
+    rc, timed_out = _run_fold(cmd, RF3_WARM_TIMEOUT_S, cwd=REPO_ROOT,
+                              env={**os.environ, "TT_BIO_TRACE_REGION_MB": str(region_mb)})
+    row["seconds"] = time.monotonic() - t0
+    if timed_out:
+        row["error"] = f"warm_cell timed out after {RF3_WARM_TIMEOUT_S}s"
+    elif rc != 0 or not out_json.exists():
+        row["error"] = f"warm_cell exited {rc} and wrote no report"
+    else:
+        rep = json.loads(out_json.read_text())
+        why = warm_failures(rep["rows"][:-1], rep["repeat_rmsd_A"], RF3_WARM_MAX_REPEAT_A)
+        for r in rep["rows"]:
+            print(f"[rf3-warm] {r['size']}: {r['error'] or 'ok'} ({r['seconds']} s)")
+        row["gate"] = not why
+        row["error"] = "; ".join(why) or None
+    if not keep and row["gate"]:
         shutil.rmtree(work, ignore_errors=True)
     return row
 
@@ -6242,6 +6285,7 @@ def main() -> int:
     want_batch_position = "batch-position" in models
     want_nesso1 = "nesso1" in models
     want_rf3_1024aa = "rf3-1024aa" in models
+    want_rf3_warm = "rf3-warm" in models
     want_rfd3_fusion = "rfd3-fusion" in models
     want_opendde_v2_dsdna = "opendde-v2-dsdna" in models
     want_size_ladder = "size-ladder" in models
@@ -6321,6 +6365,18 @@ def main() -> int:
             "GATE PASS — rf3 at 997 aa cleared the crystal floor",
             "GATE FAIL — rf3 at 997 aa missed the crystal floor (see above)",
             "rf3 at 997 aa"))
+
+    if want_rf3_warm:
+        wr = run_rf3_warm(args.keep)
+        wall = f"{wr['seconds']:.0f}s" if wr["seconds"] is not None else "-"
+        print(f"\n{'#'*78}\nRELEASE GATE — rf3 warm worker, sizes {RF3_WARM_SIZES}\n{'#'*78}")
+        print(f"{wr['model']:<15}{wall:>9}  {_verdict(wr)}\n{'#'*78}")
+        all_pass &= wr["gate"]
+        _headline("rf3-warm", _gate_line(
+            wr,
+            "GATE PASS — rf3 folded a mixed-size queue on one warm worker",
+            "GATE FAIL — rf3 failed a fold on a warm worker (see above)",
+            "rf3 on a warm worker"))
 
     if want_opendde_v2_dsdna:
         orow = run_opendde_v2_dsdna(args.keep)
