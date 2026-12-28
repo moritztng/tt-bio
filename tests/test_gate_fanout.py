@@ -726,6 +726,66 @@ def test_a_pool_leg_that_left_the_queue_and_went_quiet_past_its_cap_is_lost(tmp_
     assert rc == 1 and gf.VANISHED in (tmp_path / "leg.log").read_text()
 
 
+def _vanish_setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.05)
+    boot = tmp_path / "boot_id"
+    boot.write_text("first\n")
+    monkeypatch.setattr(gf, "BOOT_ID", str(boot))
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    h = gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "ssh": "localhost",
+                      "lock": str(tmp_path / "chip{card}.lock"), "python": sys.executable,
+                      "pool": {"queue": str(queue), "prio": 0}}, "b" * 40)
+    leg = gf.Leg("ux:x", ["PY", "-c", "pass"], "ux")
+    return queue, h, leg, tmp_path / "o" / "run1" / "wh" / "ux_x"
+
+
+def test_a_pool_job_that_vanished_before_starting_is_queued_again(tmp_path, monkeypatch):
+    """rel-146231960 (12-28): a retry vanished from the queue unstarted and the runner waited 5 h."""
+    queue, h, leg, rdir = _vanish_setup(tmp_path, monkeypatch)
+    seen = []
+
+    def pool():
+        while not (jobs := list(queue.glob("*.sh"))):
+            time.sleep(0.02)
+        jobs[0].unlink()            # lost without ever starting
+        seen.append("lost")
+        while not (jobs := list(queue.glob("*.sh"))):
+            time.sleep(0.02)
+        first = next(l for l in jobs[0].read_text().splitlines() if l.startswith("mkdir"))
+        subprocess.run(["bash", "-c", first], check=True)
+        jobs[0].unlink()
+        (rdir / "leg.log").write_text("ok\n")
+        (rdir / "rc").write_text("0\n")
+    t = threading.Thread(target=pool)
+    t.start()
+    with open(tmp_path / "leg.log", "w") as f:
+        rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
+    t.join()
+    log = (tmp_path / "leg.log").read_text()
+    assert rc == 0 and seen == ["lost"] and "queueing it again" in log and log.count("# queued") == 1
+
+
+def test_a_pool_job_that_keeps_vanishing_is_taken_back_for_another_worker(tmp_path, monkeypatch):
+    queue, h, leg, rdir = _vanish_setup(tmp_path, monkeypatch)
+    stop = threading.Event()
+
+    def pool():
+        while not stop.is_set():
+            for j in queue.glob("*.sh"):
+                j.unlink()
+            time.sleep(0.01)
+    t = threading.Thread(target=pool)
+    t.start()
+    try:
+        with open(tmp_path / "leg.log", "w") as f:
+            rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
+    finally:
+        stop.set()
+        t.join()
+    assert rc == gf.WITHDRAWN and not gf.QUEUED and "taken back" in (tmp_path / "leg.log").read_text()
+
+
 def test_a_pool_leg_sigkilled_by_recall_reads_pool_end_as_given_back(tmp_path, monkeypatch):
     """rel-2887809f9 (12-05): capacity:opendde got SIGKILLed on recall (`137 recall` in pool running/*.end),
     never wrote rdir/rc, and `# requeue: no` kept it out of queue/. Reading pool .end reports GIVEN_BACK

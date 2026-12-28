@@ -155,6 +155,8 @@ LOG_CAP = 20 << 20
 POOL = "pool"            # --workers host:pool, a slot in the host's chip pool
 POOL_CARD = "@@CARD@@"   # stands for $CHIP in a pool job, filled in when the pool starts it
 POOL_POLL_S = 30
+LOST_JOB_GRACE_POLLS = 2   # polls a pool job may be gone with no boot, rc or running entry before it counts as lost
+LOST_JOB_TRIES = 3         # jobs lost that way and re-queued before the leg is handed back to another worker
 #: A chip marked bad by hand. feed.py skips a chip with ~/spd/locks/chipN.BAD; fleet.sh skips a card
 #: with state/cardblock-<host>-<N>, on pc or on the host itself. A worker reads all three before
 #: each leg: rec-c2b4b898e (10-14) ran protenix-v2 on qb2:0, the chip it deadlocks on, because
@@ -1981,11 +1983,14 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
     # stale remote half can run after the retry wrote the job), and the short file it moved into the queue read as queued (rel-7f1c4334f, 11-27: WH ladder:mol1@1408-1536 sat 4 h as a
     # 0-byte job that pool.sh priced at 14400 s and so never started on a lent box). A short write is refused.
     body = pool_job(host, leg, rdir, name)
-    tmp = q(f"{job}.tmp")
-    r = host.ssh(f"mkdir -p {q(rdir)} && rm -f {q(rdir)}/rc {q(rdir)}/boot && cat > {tmp} && "
-                 f"{{ [ \"$(stat -c%s {tmp})\" = {len(body.encode())} ] || {{ rm -f {tmp}; echo 'short job write' >&2; exit 1; }}; }} && "
-                 f"mv {tmp} {q(job)}",
-                 input=body, capture_output=True, timeout=120)
+
+    def queue_job():
+        tmp = q(f"{job}.tmp")
+        return host.ssh(f"mkdir -p {q(rdir)} && rm -f {q(rdir)}/rc {q(rdir)}/boot && cat > {tmp} && "
+                        f"{{ [ \"$(stat -c%s {tmp})\" = {len(body.encode())} ] || {{ rm -f {tmp}; echo 'short job write' >&2; exit 1; }}; }} && "
+                        f"mv {tmp} {q(job)}",
+                        input=body, capture_output=True, timeout=120)
+    r = queue_job()
     if r.returncode:
         # ssh's own message on its own line, so a lost connection reads as one and is retried.
         f.write(f"cannot queue {job}:\n{r.stderr.strip()}\n")
@@ -1994,6 +1999,7 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
     f.flush()
     QUEUED[job] = host
     RUNNING[rdir] = host
+    gone_polls = losses = 0
     while True:
         time.sleep(POOL_POLL_S)
         host.read_lend()
@@ -2019,6 +2025,9 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
         try:
             r = host.ssh(f"cat {BOOT_ID}; echo \"$(cat {boot_f} 2>/dev/null)\"; "
                          f"[ -e {q(job)} ] && echo 0 || echo $(( $(date +%s) - $(stat -c %Y {q(rdir)}/leg.log 2>/dev/null || date +%s) )); "
+                         # a job gone from the queue that never started: no boot, no rc, no running/ entry, no .lent
+                         f"if [ ! -e {q(job)} ] && [ ! -e {q(job)}.lent ] && [ ! -s {boot_f} ] && [ ! -s {rc_f} ] && "
+                         f"! ls {q(running_dir)}/*-{q(name)}.sh >/dev/null 2>&1; then echo 1; else echo 0; fi; "
                          f"if [ -s {rc_f} ]; then sleep {REQUEUE_GRACE_S}; "
                          f"if [ -e {q(job)} ] && ! [ {rc_f} -nt {q(job)} ]; then rm -f {rc_f}; echo {REQUEUED}; else cat {rc_f}; fi; "
                          f"else echo; fi; "
@@ -2033,7 +2042,7 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
             continue        # a busy sshd; the job runs on regardless, ask again
         if r.returncode == 255:
             continue        # the connection, not the job
-        boot, started, idle, rc, ended = (r.stdout.split("\n") + ["", "", "", "", ""])[:5]
+        boot, started, idle, gone, rc, ended = (r.stdout.split("\n") + ["", "", "", "", "", ""])[:6]
         if rc.strip() == REQUEUED:
             f.write(f"# {REQUEUED}: {host.name} recalled the chip under this attempt; waiting for the rerun\n")
             f.flush()
@@ -2054,6 +2063,27 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
             else:
                 f.write(f"# the job {VANISHED}: pool .end says {ended.strip()} with no exit code\n")
             return 1
+        # rel-146231960 (12-28): a retry written to the queue vanished before the pool started it (no boot, no rc,
+        # no running/ entry) and the runner waited 5 h at 155/157. Re-queue it; after LOST_JOB_TRIES such losses
+        # take the leg back so execute() hands it to another worker.
+        gone_polls = gone_polls + 1 if gone.strip() == "1" else 0
+        if gone_polls >= LOST_JOB_GRACE_POLLS:
+            gone_polls = 0
+            losses += 1
+            if losses > LOST_JOB_TRIES:
+                QUEUED.pop(job, None)
+                RUNNING.pop(rdir, None)
+                f.write(f"# taken back: {host.name}'s pool lost {job} {losses} times before it started\n")
+                return WITHDRAWN
+            f.write(f"# the job {VANISHED} from {host.name}'s queue before it started (loss {losses}/{LOST_JOB_TRIES}); queueing it again\n")
+            f.flush()
+            r = queue_job()
+            if r.returncode:
+                QUEUED.pop(job, None)
+                RUNNING.pop(rdir, None)
+                f.write(f"cannot queue {job}:\n{r.stderr.strip()}\n")
+                return r.returncode if r.returncode == 255 else 1
+            continue
         if int(idle or 0) > leg.budget + 900:
             QUEUED.pop(job, None)
             RUNNING.pop(rdir, None)
