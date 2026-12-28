@@ -1007,12 +1007,12 @@
             "versions": "tt-bio main e7fafbb71 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
             "when": "2026-12-28T09:25:55Z",
             "fast": {
-              "s_per_design": 18.395,
+              "s_per_design": 16.928,
               "n": 4,
-              "spread_pct": 6.08,
+              "spread_pct": 10.62,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 8c24df91c + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
-              "when": "2026-12-27T12:55:55Z"
+              "versions": "tt-bio main c711aaa60 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 2",
+              "when": "2026-12-28T16:48:31Z"
             }
           },
           "h200": {
@@ -1636,13 +1636,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.10989,
+            "s_per_batch": 0.10251,
             "n": 7,
-            "spread_pct": 26.46,
+            "spread_pct": 43.44,
             "batch": 1,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main a45a4f615, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-12-28T02:09:51Z",
+            "versions": "tt-bio main c711aaa60, ttnn 0.68.0, qb1 p150a card 2",
+            "when": "2026-12-28T16:54:07Z",
             "fast": {
               "s_per_batch": 0.10033,
               "n": 7,
