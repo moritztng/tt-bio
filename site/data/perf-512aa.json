@@ -1644,13 +1644,13 @@
             "versions": "tt-bio main c711aaa60, ttnn 0.68.0, qb1 p150a card 2",
             "when": "2026-12-28T16:54:07Z",
             "fast": {
-              "s_per_batch": 0.10695,
+              "s_per_batch": 0.10428,
               "n": 7,
-              "spread_pct": 23.35,
+              "spread_pct": 44.15,
               "batch": 1,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main c711aaa60, ttnn 0.68.0, qb1 p150a card 2",
-              "when": "2026-12-28T16:58:13Z"
+              "versions": "tt-bio main 280ed5730, ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-28T20:04:22Z"
             }
           },
           "h200": {
@@ -1732,13 +1732,13 @@
             "when": "2026-12-28T17:09:34Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_batch": 0.016,
+              "s_per_batch": 0.01681,
               "n": 7,
-              "spread_pct": 51.87,
+              "spread_pct": 119.39,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main cf7feadab, ttnn 0.68.0, qb1 p150a card 1",
-              "when": "2026-12-27T17:58:49Z"
+              "versions": "tt-bio main 280ed5730, ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-28T20:04:44Z"
             }
           },
           "h200": {
