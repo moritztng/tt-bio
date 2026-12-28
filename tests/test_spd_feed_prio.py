@@ -26,3 +26,18 @@ def test_prio_clamped(tmp_path, prio, want):
 def test_non_numeric_prio_skipped(tmp_path):
     cells, logs = _grid(tmp_path, "high")
     assert cells == [] and "not a number" in logs[0]
+
+
+def _fail(dur, rc="1", tail=""):
+    return {"at": 1, "dur": dur, "rc": rc, "host": "qb1", "tail": tail}
+
+
+def test_bringup_fails_are_not_the_cells():
+    assert feed.own_fails([_fail(244), _fail(244, tail="RuntimeError: device bring-up failed the local-dispatch check")]) == []
+    assert feed.own_fails([_fail(30, tail="_DispatchProbeTimeout: no result")]) == []
+
+
+def test_real_fast_fails_still_count():
+    fs = [_fail(50, tail="Traceback ... ValueError"), _fail(52, tail="Traceback ... ValueError")]
+    own = feed.own_fails(fs)
+    assert len(own) == 2 and sum(f["dur"] < feed.FAST_S for f in own) == 2

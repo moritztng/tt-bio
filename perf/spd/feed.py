@@ -81,6 +81,25 @@ BH_POOLS = {
     "qb2": {"ssh": "qb2", "cards": [0, 1, 2, 3], "lock": "/home/ttuser/spd_qb2_chip{c}.lock"},
 }
 
+# A card whose bring-up dispatch probe times out (~244 s, rc 1, log "failed the local-dispatch check") is the card's
+# fault, not the cell's: 5 qb1 protenix/openbind cells were quarantined for it while the cards folded other cells fine.
+BRINGUP_FAIL = "failed the local-dispatch check|_DispatchProbeTimeout"
+BRINGUP_S = 240
+
+
+def bringup_fail(f):
+    t = str(f.get("tail", ""))
+    return bool(re.search(BRINGUP_FAIL, t)) or (not t.strip() and str(f["rc"]) == "1" and f["dur"] >= BRINGUP_S)
+
+
+def own_fails(fails):
+    """The fails billed to the cell itself: not a dirty card's (fastfail2), a waiter's (flockbusy), a signal from outside
+    the cap (130/143, "<rc> recall": JapanFold recalled the lent chip; a cap timeout ends 124), nor a bring-up fault."""
+    return [f for f in fails if "fastfail2" not in str(f["rc"]) and f["rc"] != "flockbusy"
+            and str(f["rc"]).split()[:1] not in (["130"], ["143"]) and "recall" not in str(f["rc"]).split()
+            and not bringup_fail(f)]
+
+
 # pgrep pattern for a release-gate leg on card %s, running or waiting for its flock. A leg that runs a perf script through
 # runpy (bc2_boundary, parity_*) names the gate only in its RELEASE_GATE_RUN_DIR env, so the pattern keys on that too.
 # Everything else that wants a card books it in the box's booking file (book.py: CFD windows, the gapboard column). A
@@ -817,8 +836,7 @@ def main(argv=None):
             # a dirty card's failure is not the cell's, nor is a waiter's that never took a card (flockbusy), nor a
             # signal from outside the cap (130/143, or pool.sh's "<rc> recall": JapanFold recalled the lent chip, and
             # python exits 1 on that SIGINT; a cap timeout ends 124)
-            own = [f for f in L["fails"] if "fastfail2" not in str(f["rc"]) and f["rc"] != "flockbusy"
-                   and str(f["rc"]).split()[:1] not in (["130"], ["143"]) and "recall" not in str(f["rc"]).split()]
+            own = own_fails(L["fails"])
             fast = sum(1 for f in own if f["dur"] < FAST_S)
             if fast >= 2 or len(own) >= MAX_FAILS:
                 L["quarantined"] = True
