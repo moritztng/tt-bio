@@ -1231,8 +1231,13 @@ RFD3_FUSION_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RFD3_FUSION_TIMEOUT", "
 # own folds and keeps gating the predicate where it still runs. RFD3_PAIR_WS (on since 14db1c230)
 # takes every rank-4 pair Transition ahead of the row-chunked path, so region 4 read 0 served and
 # 0 declined on every gate from 50bcbd42c; the arm turns it off for the same reason.
+# RFD3_SPARSE_ATOM_SDPA_V4 (on by default on Blackhole since 27a1d24ee) takes the 6080-key atom
+# attention ahead of the softmax + PV pair the same way, so on Blackhole region 1 read 0 served at
+# key 6080 and failed as "dark" on rel-e6cb5eddb and rel-146231960 while Wormhole passed. Off here
+# for the same reason; the PV guard still decides every fold run with it off and every Wormhole fold.
 RFD3_FUSION_ENV = {"RFD3_SOFTMAX_PV_FUSED": "1", "RFD3_FC1_SPLIT_SILU": "1",
-                   "RFD3_ATOM_SDPA": "0", "RFD3_DIT_SDPA": "0", "RFD3_PAIR_WS": "0"}
+                   "RFD3_ATOM_SDPA": "0", "RFD3_DIT_SDPA": "0", "RFD3_PAIR_WS": "0",
+                   "RFD3_SPARSE_ATOM_SDPA_V4": "0"}
 RFD3_FUSION_PV_DECLINE = "softmax kernel does not engage at this shape @ key 704"
 RFD3_FUSION_PV_SERVED_KEY = "@ key 6080"
 RFD3_FUSION_FC1_DECLINE = "tensor_rows=685 w=704 hidden=512 chunk-height-would-move 64->63"
