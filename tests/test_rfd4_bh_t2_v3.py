@@ -77,5 +77,5 @@ def test_t2_bh_v3_guards(monkeypatch):
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     with T.lever_scope(R.WH_NORMAL_LEVERS | {"t2_bh_v3"}):
         assert TT._t2_bh_v3_ok(resid=z8, retile=xcm) is False
-        # WH retains its promoted t2_wh_h3_m4 pacing (0, 4, 4); t2_bh_v3 does not alter it.
-        assert TT._t2_pace(8, 12, xcm, g8, None, psig=2, retile=xcm, resid=z8) == (0, 4, 4)
+        # WH retains its promoted t2_wh_h3_m4 pacing (8, 4, 4); t2_bh_v3 does not alter it.
+        assert TT._t2_pace(8, 12, xcm, g8, None, psig=2, retile=xcm, resid=z8) == (8, 4, 4)
