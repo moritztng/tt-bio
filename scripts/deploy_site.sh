@@ -32,21 +32,20 @@ echo "==> GitHub Pages (canonical)"
 gh workflow run pages.yml --repo moritztng/tt-bio --ref main
 
 echo "==> Cloudflare: re-assert the tt-bio.com redirect"
-if [ ! -r "$HOME/.coworker/cloudflare.env" ]; then
-  echo "missing ~/.coworker/cloudflare.env (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN)" >&2
-  exit 1
-fi
-set -a; . "$HOME/.coworker/cloudflare.env"; set +a
-npx --yes wrangler@latest pages deploy "$root/site-redirect" \
-  --project-name=tt-bio --branch=main --commit-dirty=true
-
-echo "==> Cloudflare: the contact form's Worker (site-contact/)"
-# Separate from the Pages project, so a site deploy cannot drop it, and redeployed here so it never
-# lags the form. It needs D1 and zone-route rights, which the Pages token lacks.
 if [ ! -r "$HOME/.coworker/cloudflare-admin.env" ]; then
   echo "missing ~/.coworker/cloudflare-admin.env (CLOUDFLARE_ADMIN_TOKEN)" >&2
   exit 1
 fi
+(
+  set -a; . "$HOME/.coworker/cloudflare-admin.env"; set +a
+  export CLOUDFLARE_API_TOKEN="$CLOUDFLARE_ADMIN_TOKEN"
+  npx --yes wrangler@latest pages deploy "$root/site-redirect" \
+    --project-name=tt-bio --branch=main --commit-dirty=true
+)
+
+echo "==> Cloudflare: the contact form's Worker (site-contact/)"
+# Separate from the Pages project, so a site deploy cannot drop it, and redeployed here so it never
+# lags the form. It needs D1 and zone-route rights as well as Pages.
 (
   set -a; . "$HOME/.coworker/cloudflare-admin.env"; set +a
   export CLOUDFLARE_API_TOKEN="$CLOUDFLARE_ADMIN_TOKEN"
