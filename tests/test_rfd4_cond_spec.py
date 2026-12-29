@@ -321,3 +321,31 @@ def test_pl_checkpoint_refuses_declared_dims_that_do_not_fit(tmp_path, monkeypat
     with pytest.raises(ValueError, match="expected"):
         N._apply_pl_checkpoint({}, _base_config(), ckpt,
                                conditioning={"channels": {"custom_a": 1, "custom_b": 2}})
+
+
+def test_the_spec_parser_imports_without_numpy_or_torch():
+    """`tt_bio.cond_spec` is what the API ships to validate a submitted cond_spec.
+
+    JapanFold's container carries a handful of engine files and no numpy (its
+    deploy/aws/image.sh list), so an import of numpy or torch at module scope here
+    would not fail a test on a developer box -- it would make the API fall back to a
+    shape-only check in production and let a spec the sampler cannot build be
+    accepted, billed, and die on a chip. Pinning the contract where it can be seen.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    probe = (
+        "import sys; sys.path.insert(0, %r);"
+        "import tt_bio.cond_spec as m;"
+        "assert m.ConditioningSpec.from_dict({'c': 3}).dims == {'c': 3};"
+        "print('numpy' in sys.modules, 'torch' in sys.modules)" % str(root)
+    )
+    # -I: no user site, no cwd on the path, so only the standard library and the
+    # engine checkout can answer an import.
+    r = subprocess.run([sys.executable, "-I", "-S", "-c", probe],
+                       capture_output=True, text=True, cwd="/")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "False False", r.stdout
