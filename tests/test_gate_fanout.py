@@ -1178,6 +1178,29 @@ def test_a_leg_that_died_opening_its_chip_runs_again(tmp_path, monkeypatch, card
     assert gf.INIT_FAILED.search("TT_FATAL: Read unexpected run_mailbox value from core (x=25,y=17)")
 
 
+def test_a_card_that_fails_bringup_is_retired_only_once_the_tree_ran_elsewhere(tmp_path, monkeypatch):
+    """qb1:3, 2026-12-29: 40 legs of three gates failed bring-up on one card, whose probe read it alive."""
+    err = "device bring-up failed the local-dispatch check"
+    assert err in (REPO / "tt_bio/tenstorrent.py").read_text()
+    calls = []
+
+    def fake_run(host, card, leg, rdir, f):
+        calls.append(card)
+        f.write("##LEG-START 5\n" + (f"RuntimeError: {err} (likely a remote-only init)\n" if card == 3 else "ok\n"))
+        return int(card == 3)
+    monkeypatch.setattr(gf, "run_over_ssh", fake_run)
+    h = gf.Host("g", {"arch": "bh", "card_type": "p", "root": "/r"}, "c" * 40)
+    h.card_dead = lambda c: None   # another gate held the card's flock, so the probe could not look
+    leg = gf.Leg("ux:x", ["PY"], "ux")
+    ex = gf.make_executor("c" * 40, tmp_path, gf.Ledger(tmp_path / "l"), {("ux:x", "bh"): "k"}, "o")
+    assert ex(h, 3, leg)["verdict"] == "FAIL"    # nothing passed yet: it may be the tree
+    assert len(calls) == gf.INIT_FAILED_TRIES + 1
+    assert ex(h, 1, leg)["verdict"] == "PASS"
+    with pytest.raises(gf.CardDead) as e:
+        ex(h, 3, leg)
+    assert err in e.value.why
+
+
 def test_a_leg_refused_for_host_load_starts_again_instead_of_failing(tmp_path, monkeypatch):
     monkeypatch.setattr(gf, "LOAD_RETRY_S", 0)
     calls = []

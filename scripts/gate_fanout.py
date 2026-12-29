@@ -234,6 +234,12 @@ CARD_STUCK = re.compile(r"a fold timed out and its card could not be reset")
 INIT_FAILED = re.compile(r"failed to initialize FW|ARC core .* failed to start|"
                          r"Failed to set initial power state|Read unexpected run_mailbox value")
 INIT_FAILED_TRIES = 2
+#: tt_bio's own bring-up check: the card opened, but its first program never answered. qb1:3 failed 40 legs of
+#: three gates this way on 2026-12-29 (04:50-12:42), about 4 min each, all recorded as the tree's FAIL: the other
+#: gates held the card's flock, so the probe after each leg could not look and read it alive. It retries like
+#: INIT_FAILED, and once the tries are spent the card is retired without a probe, but only when this tree has
+#: already passed a leg on another card of that arch: a tree that breaks bring-up everywhere must not retire them all.
+BRINGUP_FAILED = re.compile(r"device bring-up failed the local-dispatch check")
 #: A pool job notes the host's boot id when it starts. g114 rebooted under five legs of two gates on
 #: 2026-10-11 19:30Z; they never wrote an exit code and their runners waited for one for over an
 #: hour. A different boot id and no exit code means the leg died with the host: run it once more.
@@ -2149,6 +2155,8 @@ def record_fragment(model_file: str, written: str, card_type: str, model: str):
 
 
 def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: str, scopes: dict | None = None):
+    opened: dict = {}   # arch -> the cards a leg of this run passed on
+
     def execute(host: Host, card, leg: Leg) -> dict:
         tag = leg.tag
         log = out / "logs" / host.arch / f"{tag}.log"
@@ -2195,7 +2203,8 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
                 continue
             if rc and card == POOL and GIVEN_BACK in text:
                 continue
-            if rc and INIT_FAILED.search(text) and init_failed < INIT_FAILED_TRIES:
+            if (rc and (INIT_FAILED.search(text) or BRINGUP_FAILED.search(text))
+                    and init_failed < INIT_FAILED_TRIES):
                 init_failed += 1
                 continue
             if rc and card == POOL and CARD_STUCK.search(text) and not stuck:
@@ -2208,8 +2217,11 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
         # what a probe would guess at, and a probe can pass on that card (it reads None when it
         # cannot get the flock): qb2:1 passed one after ladder:opendde stopped this way on 10-13,
         # and ladder:boltz2, next on it, died at its first open with a sysmem TT_THROW.
-        dead = None if not rc or card in (None, POOL) else (
-            m[0] if (m := CARD_STUCK.search(text)) else host.card_dead(card))
+        if not rc and leg.card:
+            opened.setdefault(host.arch, set()).add((host.name, card))
+        proved = CARD_STUCK.search(text) or (
+            BRINGUP_FAILED.search(text) if opened.get(host.arch, set()) - {(host.name, card)} else None)
+        dead = None if not rc or card in (None, POOL) else (proved[0] if proved else host.card_dead(card))
         if dead:
             with open(log, "a") as f:
                 f.write(f"\n# {host.name}:{card} failed the card probe after this leg: {dead}\n")
