@@ -135,11 +135,29 @@ def _drifted(sha: str, paths, head="HEAD", cwd=REPO):
     carry content -- a conflict resolution, say -- because that merge is the only commit touching
     the file it changed.
     """
-    changed = (_git("diff", "--name-only", sha, head, "--", *paths, cwd=cwd) or "").split()
+    diff = _git("diff", "--name-only", sha, head, "--", *paths, cwd=cwd)
+    assert diff is not None, f"git could not compare {sha} with {head}"
+    changed = diff.split()
     if not changed:
         return [], []
     log = _git("log", "--format=%h %s", f"{sha}..{head}", "--", *changed, cwd=cwd)
     return changed, [line for line in (log or "").splitlines() if line]
+
+
+def _unconfirmed(sha, paths, head="HEAD", cwd=REPO):
+    """Why a recording at *sha* is unconfirmed at *head*, or None if it is confirmed.
+
+    Content decides. Ancestry does not: a rewrite of ``main`` gave 69d79883e2 a twin whose *paths*
+    were byte-identical, and requiring an ancestor rejected a recording that still described the
+    code. It is reported alongside real drift, because it explains a commit list that looks wrong.
+    """
+    changed, commits = _drifted(sha, paths, head=head, cwd=cwd)
+    if not changed:
+        return None
+    orphan = ("" if _git("merge-base", "--is-ancestor", sha, head, cwd=cwd) is not None else
+              f"\n{sha} is also not an ancestor of {head} (another branch, or rewritten history).")
+    return (f"{len(changed)} file(s) that feed it differ from what it was recorded against:\n  "
+            + "\n  ".join(changed) + "\nchanged by:\n  " + "\n  ".join(commits) + orphan)
 
 
 def _artifacts():
@@ -168,15 +186,10 @@ def test_recorded_artifact_is_not_stale(artifact, sha, script):
     assert (REPO / script).is_file(), f"{artifact} names a producing script that is gone: {script}"
     assert _git("cat-file", "-e", f"{sha}^{{commit}}") is not None, (
         f"{artifact} names commit {sha}, which is not in this repository")
-    assert _git("merge-base", "--is-ancestor", sha, "HEAD") is not None, (
-        f"{artifact} was recorded at {sha}, which is not an ancestor of HEAD. The numbers in it "
-        f"were produced by code this branch does not contain")
-    changed, commits = _drifted(sha, _closure(REPO / script))
-    assert not changed, (
-        f"{artifact} was recorded at {sha}, and {len(changed)} file(s) that feed it differ from "
-        f"what it was recorded against:\n  " + "\n  ".join(changed)
-        + f"\nchanged by:\n  " + "\n  ".join(commits)
-        + f"\nThe numbers are unconfirmed, not known wrong. Re-run {script} and update both the "
+    why = _unconfirmed(sha, _closure(REPO / script))
+    assert why is None, (
+        f"{artifact} was recorded at {sha}, and {why}"
+        f"\nThe numbers are unconfirmed, not known wrong. Re-run {script} and update both the "
         f"numbers and the RECORDED-AT line; until then the file is a historical measurement "
         f"rather than evidence about this branch. Expect this on a work branch: this "
         f"closure takes ~19 code-changing commits a day, so a recording goes unconfirmed within "
@@ -262,6 +275,29 @@ def test_a_merge_that_carries_nothing_is_not_staleness(tmp_path):
     assert len(commits) == 1 and "shared feeder" in commits[0], (
         f"the real change must be attributed to the commit that made it, not to the merge that "
         f"brought the recording's branch in: {commits}")
+
+
+def test_a_recording_off_the_ancestry_is_judged_by_content(tmp_path):
+    """A rewritten twin of the recorded commit passes; a changed closure behind it does not."""
+    def g(*args):
+        out = _git(*args, cwd=tmp_path)
+        assert out is not None, f"git {' '.join(args)} failed"
+        return out
+
+    g("init", "-q", "-b", "main")
+    g("config", "user.email", "t@t"), g("config", "user.name", "t")
+    (tmp_path / "feeder.py").write_text("F0")
+    g("add", "-A")
+    g("commit", "-q", "-m", "recorded here")
+    recorded = g("rev-parse", "HEAD")
+    g("commit", "-q", "--amend", "-m", "the same tree, rewritten")
+    assert _git("merge-base", "--is-ancestor", recorded, "HEAD", cwd=tmp_path) is None
+    assert _unconfirmed(recorded, ["feeder.py"], cwd=tmp_path) is None
+
+    (tmp_path / "feeder.py").write_text("F1")
+    g("commit", "-q", "-a", "-m", "the feeder moves")
+    why = _unconfirmed(recorded, ["feeder.py"], cwd=tmp_path)
+    assert why and "feeder.py" in why and "not an ancestor" in why, why
 
 
 #: ``[--flag value]`` in a docstring's run line.
