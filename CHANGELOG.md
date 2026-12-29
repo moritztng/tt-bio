@@ -5,6 +5,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Fixed
+- **RFD4 classifier-free guidance on hardware.** With `rfd4_pair_init` on the card, every guided RFD4 run
+  (`guidance_w`, per-channel CFG weights, `ablate_channels`, `cond_spec`) died in its first guided step on
+  `None.repeat` in `_pack_cfg_group`, because the CFG packer repeated `bins`/`scale` unconditionally and
+  dropped `coords`/`mask`. It now repeats whichever pair fields the step holds. Unguided runs are unchanged
+  (`tests/test_rfd4_cfg.py`).
+
 ## [0.63.0] - 2026-12-23
 
 ### Added
