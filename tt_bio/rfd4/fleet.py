@@ -129,7 +129,11 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
         if not use_ema:
             config["use_ema"] = False
     if conditioning is not None:
-        config["conditioning"] = str(conditioning)
+        # A cond spec file lives on this host only, so ship the declarations themselves;
+        # a 'module:callable' factory crosses as itself (tt_bio.conditioning.wire_conditioning).
+        from tt_bio.conditioning import wire_conditioning
+
+        config["conditioning"] = wire_conditioning(conditioning)
     if cond_values is not None:
         config["cond_values"] = cond_values
     if guidance_w != 1.0:

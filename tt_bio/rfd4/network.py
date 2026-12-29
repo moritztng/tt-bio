@@ -150,17 +150,20 @@ def resolve_conditioning(conditioning, config: dict):
     """Resolve a ConditioningRegistry (or `module:factory` spec) against the RFD4 config dims."""
     if conditioning is None:
         return None
-    from tt_bio.conditioning import ConditioningRegistry, load_registry
+    from tt_bio.conditioning import ConditioningRegistry, ConditioningSpec, is_factory_spec, load_registry
 
-    if isinstance(conditioning, str):
-        reg = load_registry(conditioning)
-    elif isinstance(conditioning, ConditioningRegistry):
+    if isinstance(conditioning, ConditioningRegistry):
         reg = conditioning
+    elif is_factory_spec(conditioning):
+        # A factory can attach extractors and pre-built projectors; it builds its own registry.
+        reg = load_registry(conditioning)
     else:
-        raise TypeError(
-            f"conditioning must be a ConditioningRegistry or 'module:callable' spec, "
-            f"got {type(conditioning).__name__}"
-        )
+        # A YAML/JSON file, a mapping, or a ConditioningSpec: declarations only, so the
+        # registry is built here with one zero-initialised projection per channel.
+        spec = ConditioningSpec.from_any(conditioning)
+        if spec is None:
+            return None
+        reg = spec.to_registry()
     if not len(reg):
         return None
     cfg = config["nn"]
@@ -262,18 +265,10 @@ def _declared_channel_dims(conditioning: Any) -> dict[str, int]:
     """Extract `{channel_name: in_dim}` from any conditioning spec/path/dict/registry if supplied."""
     if conditioning is None:
         return {}
-    from tt_bio.conditioning import ConditioningRegistry, ConditioningSpec
-    if isinstance(conditioning, ConditioningRegistry):
-        return {ch.spec.name: int(ch.spec.in_dim) for ch in conditioning._channels.values()}
-    if isinstance(conditioning, ConditioningSpec):
-        return {s.name: int(s.in_dim) for s in conditioning.channels}
-    if isinstance(conditioning, (str, Path)):
-        spec = ConditioningSpec.from_yaml(conditioning)
-        return {s.name: int(s.in_dim) for s in spec.channels}
-    if isinstance(conditioning, dict):
-        spec = ConditioningSpec.from_dict(conditioning)
-        return {s.name: int(s.in_dim) for s in spec.channels}
-    return {}
+    from tt_bio.conditioning import ConditioningSpec
+
+    spec = ConditioningSpec.from_any(conditioning)
+    return dict(spec.dims) if spec is not None else {}
 
 
 def _apply_pl_checkpoint(
