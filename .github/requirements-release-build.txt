@@ -1,4 +1,4 @@
-# Release build toolchain, hash-locked. Regenerate:
+# Release build toolchain, hash-locked (docutils pinned at or above the fixed 0.23.2). Regenerate:
 #   uv pip compile <(printf "build\ntwine\nsetuptools\nwheel\n") --generate-hashes --python-version 3.10 --python-platform x86_64-manylinux_2_28 --no-header -o .github/requirements-release-build.txt
 backports-tarfile==1.2.0 \
     --hash=sha256:77e284d754527b01fb1e6fa8a1afe577858ebe4e9dad8919e34c862cb399bc34 \
