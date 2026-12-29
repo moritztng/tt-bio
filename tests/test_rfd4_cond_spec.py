@@ -349,3 +349,35 @@ def test_the_spec_parser_imports_without_numpy_or_torch():
                        capture_output=True, text=True, cwd="/")
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "False False", r.stdout
+
+
+# A cond_spec.yaml that parses to something that is not a mapping used to reach
+# `from_dict` unguarded: an empty or comment-only file makes `yaml.safe_load`
+# return None, and a top-level list or scalar is just as wrong. Each must be
+# refused by name, so the API can turn it into a 4xx that names the field.
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ("", "is empty"),
+        ("# only a comment\n", "is empty"),
+        ("- esm_embed\n- charge\n", "must be a mapping"),
+        ("just-a-string\n", "must be a mapping"),
+        ("17\n", "must be a mapping"),
+    ],
+    ids=["empty", "comment-only", "list", "scalar-str", "scalar-int"],
+)
+def test_from_yaml_refuses_a_non_mapping_document(tmp_path, text, want):
+    p = tmp_path / "cond_spec.yaml"
+    p.write_text(text)
+    with pytest.raises(ValueError) as e:
+        ConditioningSpec.from_yaml(p)
+    msg = str(e.value)
+    assert want in msg, msg
+    # the refusal names the offending file, not just the shape
+    assert "cond_spec.yaml" in msg, msg
+
+
+def test_from_yaml_accepts_a_mapping(tmp_path):
+    p = tmp_path / "cond_spec.yaml"
+    p.write_text("esm_embed: 1280\ncharge: 1\n")
+    assert ConditioningSpec.from_yaml(p).dims == {"esm_embed": 1280, "charge": 1}

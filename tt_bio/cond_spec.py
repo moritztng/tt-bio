@@ -278,6 +278,11 @@ class ConditioningSpec:
                 raise ValueError(f"cond spec {p} is not valid YAML/JSON: {str(e).splitlines()[0]}")
         if data is None:
             raise ValueError(f"cond spec {p} is empty")
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"cond spec {p}: top level must be a mapping of channel name to "
+                f"channel spec, got {type(data).__name__}"
+            )
         return cls.from_dict(data, source=f"cond spec {os.path.basename(p)}")
 
     @classmethod
