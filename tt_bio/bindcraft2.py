@@ -3110,6 +3110,22 @@ def predictor(*, trunk: str = "device", card: int | str | None = None, checkpoin
     if trunk == "jax":
         yield _factory(trunk="jax", pool=None, exact=exact)
         return
+    if os.environ.get("TT_BIO_BC2_CARDPROC", "0") == "1":
+        # The card lives in another process (`tt_bio.bc2_cardproc serve`); this one opens no
+        # device. Off by default; nothing on the default path imports the module.
+        from tt_bio import bc2_cardproc
+        addr = bc2_cardproc.address()
+        if addr is None:
+            raise RuntimeError("TT_BIO_BC2_CARDPROC=1 needs TT_BIO_BC2_CARDPROC_ADDR, the card "
+                               "process's socket")
+        kw = dict(card=card, checkpoints=checkpoints, resident=resident, blocks=blocks,
+                  recompute=recompute, memory=memory, extra_msa=extra_msa, template=template,
+                  exact=exact, fast=fast, trace=trace, structure=structure)
+        if kw["checkpoints"] is not None and not isinstance(kw["checkpoints"], Mapping):
+            kw["checkpoints"] = str(kw["checkpoints"])
+        with bc2_cardproc.remote_predictor(addr, **kw) as build:
+            yield build
+        return
     if card is not None:
         pin_card(card)
     # After `pin_card`: importing autograd imports ttnn, and a pin after that raises.

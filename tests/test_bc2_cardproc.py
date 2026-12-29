@@ -4,6 +4,9 @@ A fake seam stands behind a real `CardServer`; trajectory clients reach it over 
 and shared memory, from a thread and from a separate process.
 """
 import ast
+import contextlib
+import json
+import time
 import multiprocessing as mp
 import pathlib
 import threading
@@ -218,3 +221,121 @@ def test_a_proxy_seam_differentiates_through_the_card_process(server):
     np.testing.assert_array_equal(np.asarray(g), np.full(6, 2.0))  # d sum(2x+c)/dx
     assert not seam.tapes
     cli.close()
+
+
+# ------------------------------------------------------------- the factory and the stand-ins
+
+class FakePool:
+    def __init__(self):
+        self.paths, self.absent, self.selections, self.used = {}, {}, {}, []
+
+    def require(self, names):
+        for n in names:
+            (self.paths if n.startswith("model") else self.absent)[n] = f"/w/{n}"
+
+    def use(self, name):
+        from tt_bio import duotraj
+        self.used.append((duotraj.slot(), name))
+        self.selections[name] = self.selections.get(name, 0) + 1
+
+    @property
+    def current(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(extra_blocks=4)
+
+
+def _fake_builder(seen):
+    def build(**kw):
+        seen.append(kw)
+        pool = FakePool()
+        evo = FakeSeam()
+        evo.calls = {"primal": 0}
+        modules = {"evoformer": evo}
+        modules["pool"] = C._PoolFace(pool, modules)
+        seen.append(pool)
+        info = {"blocks": 48, "exact": False, "extra_msa": False, "template": False,
+                "structure": False, "fast": {"MM_LAYOUT": "True"}}
+        return modules, info, contextlib.ExitStack()
+    return build
+
+
+def _serve_in_thread(tmp_path, clients, builder):
+    addr = str(tmp_path / "factory.sock")
+    out = {}
+    t = threading.Thread(target=lambda: out.update(C.serve(addr, clients=clients, builder=builder)),
+                         daemon=True)
+    t.start()
+    for _ in range(200):
+        if pathlib.Path(addr).exists():
+            break
+        time.sleep(0.01)
+    return addr, t, out
+
+
+def test_the_card_host_builds_once_and_refuses_a_different_predictor(tmp_path):
+    seen = []
+    addr, t, out = _serve_in_thread(tmp_path, 2, _fake_builder(seen))
+    a, b = C.CardClient(addr), C.CardClient(addr)
+    kw = json.dumps({"checkpoints": "/w", "exact": False}, sort_keys=True)
+    assert json.loads(a.call("card", "configure", kw))["blocks"] == 48
+    assert json.loads(b.call("card", "configure", kw))["blocks"] == 48
+    with pytest.raises(ValueError, match="already built"):
+        b.call("card", "configure", json.dumps({"exact": True}))
+    assert len([s for s in seen if isinstance(s, dict)]) == 1
+    a.close(); b.close()
+    t.join(timeout=5)
+    assert out["requests"] >= 3
+
+
+def test_pool_proxy_routes_names_and_binds_each_clients_slot_card_side(tmp_path):
+    pytest.importorskip("jax")
+    pytest.importorskip("torch")          # bindcraft2 imports torch at module level
+    seen = []
+    addr, t, _ = _serve_in_thread(tmp_path, 2, _fake_builder(seen))
+    clients = [C.CardClient(addr) for _ in range(2)]
+    proxies = []
+    for c in clients:
+        info = json.loads(c.call("card", "configure", "{}"))
+        proxies.append(C._seam_proxies(c, info))
+    pool_a, evo_a = proxies[0][0], proxies[0][1]
+    pool_a.require(["model_1_multimer_v3", "params_x"])
+    assert pool_a.holds("model_1_multimer_v3") and not pool_a.holds("params_x")
+    assert pool_a.absent == {"params_x": "/w/params_x"}
+    pool_a.use("model_1_multimer_v3")
+    pool_a.use("model_1_multimer_v3")           # cached: no second round trip
+    proxies[1][0].require(["model_1_multimer_v3"])
+    proxies[1][0].use("model_1_multimer_v3")
+    with pytest.raises(KeyError):
+        pool_a.use("params_x")
+    assert pool_a.current.extra_blocks == 4
+    card_pool = [s for s in seen if isinstance(s, FakePool)][0]
+    assert card_pool.used == [("c0", "model_1_multimer_v3"), ("c1", "model_1_multimer_v3")]
+    assert evo_a.blocks == 48 and evo_a.host_only is False
+    with evo_a.on_host("model_1_ptm"):
+        assert evo_a.host_only is True
+    assert evo_a.host_only is False and evo_a.host_folds == {"model_1_ptm": 1}
+    assert evo_a.calls == {"primal": 0}
+    assert proxies[0][2] is None and proxies[0][4] is None
+    for c in clients:
+        c.close()
+    t.join(timeout=5)
+
+
+def test_bfloat16_survives_the_segment():
+    ml = pytest.importorskip("ml_dtypes")
+    x = np.arange(12, dtype=np.float32).reshape(3, 4).astype(ml.bfloat16)
+    desc, need = C._layout([x])
+    buf = bytearray(max(need, 64))
+    C._write(memoryview(buf), desc, [x])
+    y = C._read(memoryview(buf), desc, copy=True)[0]
+    assert y.dtype == x.dtype and np.array_equal(y.view(np.uint16), x.view(np.uint16))
+
+
+def test_predictor_under_cardproc_without_an_address_says_so(monkeypatch):
+    pytest.importorskip("torch")
+    from tt_bio import bindcraft2 as B
+    monkeypatch.setenv("TT_BIO_BC2_CARDPROC", "1")
+    monkeypatch.delenv("TT_BIO_BC2_CARDPROC_ADDR", raising=False)
+    with pytest.raises(RuntimeError, match="CARDPROC_ADDR"):
+        with B.predictor():
+            pass

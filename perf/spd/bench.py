@@ -319,7 +319,9 @@ if a.model == "bindcraft2":
         settings={k: v for k, v in settings.items() if k != "targets"}, **HEAD)
     if a.dry:
         os._exit(0)
-    opened = []
+    # Under TT_BIO_BC2_CARDPROC=1 the card is open in the card process, not here, so name its node
+    # for the AICLK window rather than reading this process's /dev/tenstorrent fds (none).
+    opened = [int(os.environ["TT_BIO_BC2_CARDPROC_NODE"])] if os.environ.get("TT_BIO_BC2_CARDPROC_NODE") else []
 
     def emit(i):
         tr = traj[i]

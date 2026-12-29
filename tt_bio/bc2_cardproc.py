@@ -125,9 +125,23 @@ def _layout(values) -> "tuple[list, int]":
             desc.append(("py", v))
         else:
             a = np.asarray(v)
-            desc.append(("arr", off, a.shape, a.dtype.str))
+            desc.append(("arr", off, a.shape, _dtname(a.dtype)))
             off += -(-a.nbytes // ALIGN) * ALIGN
     return desc, off
+
+
+def _dtname(dt: np.dtype) -> str:
+    # ml_dtypes' bfloat16 reports `.str` as an opaque void ('<V2'); its name round-trips instead.
+    return dt.name if dt.kind == "V" and dt.names is None else dt.str
+
+
+def _dtype(s: str) -> np.dtype:
+    try:
+        dt = np.dtype(s)
+    except TypeError:
+        import ml_dtypes
+        return np.dtype(getattr(ml_dtypes, s))
+    return dt
 
 
 def _write(buf, desc, values) -> int:
@@ -135,7 +149,7 @@ def _write(buf, desc, values) -> int:
     for d, v in zip(desc, values):
         if d[0] == "arr":
             a = np.asarray(v)
-            dst = np.ndarray(d[2], np.dtype(d[3]), buffer=buf, offset=d[1])
+            dst = np.ndarray(d[2], _dtype(d[3]), buffer=buf, offset=d[1])
             np.copyto(dst, a, casting="no")
             n += a.nbytes
     return n
@@ -151,7 +165,7 @@ def _read(buf, desc, *, copy: bool) -> list:
         elif d[0] == "py":
             out.append(d[1])
         else:
-            dt = np.dtype(d[3])
+            dt = _dtype(d[3])
             view = np.ndarray(d[2], dt, buffer=buf, offset=d[1])
             if copy or view.nbytes < VIEW_MIN_BYTES:
                 out.append(view.copy())
@@ -450,3 +464,334 @@ class SeamProxy:
     def remote(self) -> Remote:
         """Any other method of the card-side seam, called explicitly (never by attribute read)."""
         return Remote(self._client, self._target)
+
+
+# ---------------------------------------------------------------------------------- card side
+
+#: `predictor` keywords the card process builds from. `trunk` is not one: a client that reaches
+#: the card process is by definition on the device trunk.
+PREDICTOR_KEYS = ("card", "checkpoints", "resident", "blocks", "recompute", "memory", "extra_msa",
+                  "template", "exact", "fast", "trace", "structure")
+
+
+def build_modules(**kw) -> "tuple[dict, dict, contextlib.ExitStack]":
+    """The card half of `bindcraft2.predictor(trunk="device", **kw)`: everything that touches ttnn.
+
+    Mirrors `predictor` line for line up to the `with`: the chip opens on THIS thread (the
+    server's dispatch thread is the main thread, which is also where the close at exit runs),
+    one `TrunkPool`, the four seams sharing one `_Memory`, and `StructureOnDevice(evo)` so the
+    Evoformer's final pair stays on card for the structure module exactly as in-process. The
+    process-wide levers that change which kernels run (`exact_training`, `block_traces`,
+    `fast_round`) are entered here and stay entered for the life of the server; the JAX splices
+    are the trajectory's and are entered there (`remote_predictor`).
+    """
+    from tt_bio import bindcraft2 as B
+    kw = {k: v for k, v in kw.items() if v is not None or k in ("fast", "trace", "structure")}
+    exact = bool(kw.get("exact", False))
+    if kw.get("card") is not None:
+        B.pin_card(kw["card"])
+    from tt_bio import autograd
+    from tt_bio.tenstorrent import get_device
+    trace = kw.get("trace")
+    traced = autograd.TRACE_RECOMPUTE or autograd.TRACE_FORWARD if trace is None else trace
+    get_device(trace="bc2" if traced else None)
+    template = kw.get("template", True)
+    pool = B.TrunkPool(kw.get("checkpoints"), resident=kw.get("resident"), template=template)
+    mem = B._Memory(kw.get("memory", "auto"))
+    recompute = kw.get("recompute", True)
+    evo = B.EvoformerOnDevice(pool, blocks=kw.get("blocks", B.EVOFORMER_BLOCKS),
+                              recompute=recompute, memory=mem)
+    extra = B.ExtraMsaOnDevice(pool, recompute=recompute, memory=mem) if kw.get("extra_msa", True) else None
+    tmpl = B.TemplateOnDevice(pool, recompute=recompute, memory=mem) if template else None
+    fast = kw.get("fast")
+    fast = not exact if fast is None else fast
+    structure = kw.get("structure")
+    if structure is None:
+        from tt_bio.tenstorrent import is_wormhole
+        structure = fast and not is_wormhole()
+    sm = B.StructureOnDevice(evo) if structure else None
+    stack = contextlib.ExitStack()
+    stack.enter_context(autograd.exact_training(exact))
+    if trace is not None:
+        stack.enter_context(autograd.block_traces(trace))
+    armed = stack.enter_context(B.fast_round()) if fast else None
+    modules = {"evoformer": evo}
+    if extra is not None:
+        modules["extra_msa"] = extra
+    if tmpl is not None:
+        modules["template"] = tmpl
+    if sm is not None:
+        modules["structure"] = sm
+    modules["pool"] = _PoolFace(pool, modules, mem)
+    info = {"blocks": evo.blocks, "exact": exact, "extra_msa": extra is not None,
+            "template": tmpl is not None, "structure": sm is not None,
+            "fast": {k: str(v) for k, v in (armed or {}).items()}}
+    return modules, info, stack
+
+
+class _PoolFace:
+    """What the trajectory side reads off the pool, answered card side. Strings in, JSON out."""
+
+    def __init__(self, pool, modules: dict, memory=None):
+        self.pool, self.modules, self.memory = pool, modules, memory
+
+    def require(self, names_json: str) -> str:
+        self.pool.require(json.loads(names_json))
+        return json.dumps({"paths": list(self.pool.paths), "absent": dict(self.pool.absent)})
+
+    def use(self, slot: str, name: str) -> None:
+        # The server bound `duotraj`'s slot to `slot` around this call, which is what `use` keys on.
+        self.pool.use(name)
+
+    def extra_blocks(self, slot: str) -> int:
+        return int(self.pool.current.extra_blocks)
+
+    def counters(self) -> str:
+        out = {k: dict(getattr(m, "calls", {}) or {}) for k, m in self.modules.items() if k != "pool"}
+        out["selections"] = dict(getattr(self.pool, "selections", {}) or {})
+        if self.memory is not None:
+            out["memory_used"] = {str(k): v for k, v in self.memory.used.items()}
+        return json.dumps(out, default=str)
+
+
+class CardHost:
+    """Module "card": builds the predictor on the first client's `configure`, once per process.
+
+    Every client must ask for the same predictor; a second, different one is refused rather than
+    silently served on the first one's configuration.
+    """
+
+    def __init__(self, server_modules: dict, builder=build_modules):
+        self._modules, self._builder = server_modules, builder
+        self._kw = None
+        self._info = None
+        self.stack = contextlib.ExitStack()
+
+    def configure(self, kw_json: str) -> str:
+        kw = json.loads(kw_json)
+        if self._kw is None:
+            modules, info, stack = self._builder(**kw)
+            self.stack.enter_context(stack)
+            self._modules.update(modules)
+            self._kw, self._info = kw, info
+        elif kw != self._kw:
+            raise ValueError(f"card process already built predictor({self._kw}); a client asked "
+                             f"for predictor({kw})")
+        return json.dumps(self._info)
+
+
+def _bind_slot(slot: str):
+    from tt_bio import duotraj
+    return duotraj.trajectory(slot)
+
+
+def serve(address, *, clients: int = 1, log_path: str | None = None, builder=build_modules) -> dict:
+    """Run a card server until every one of `clients` has said goodbye. Returns its summary."""
+    modules: dict = {}
+    host = CardHost(modules, builder)
+    modules["card"] = host
+    server = CardServer(modules, address, clients=clients, context=_bind_slot, log_path=log_path)
+    try:
+        server.serve_forever()
+    finally:
+        host.stack.close()
+    return server.summary()
+
+
+# ---------------------------------------------------------------------------------- trajectory side
+
+class PoolProxy:
+    """The trajectory side's `TrunkPool`: `require/holds/paths/absent/use/current.extra_blocks`.
+
+    Names and routes are decided trajectory side (`_route_by_family`) from what the card pool
+    resolved; `use` is forwarded with this thread's slot, cached so a repeat selection of the same
+    checkpoint by the same trajectory costs no round trip.
+    """
+
+    def __init__(self, client: CardClient):
+        self._client = client
+        self.paths: dict = {}
+        self.absent: dict = {}
+        self.selections: dict = {}
+        self._sent: dict = {}
+
+    def require(self, names) -> None:
+        got = json.loads(self._client.call("pool", "require", json.dumps(sorted(names))))
+        self.paths = dict.fromkeys(got["paths"])
+        self.absent = dict(got["absent"])
+
+    @property
+    def names(self) -> tuple:
+        return tuple(self.paths)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __contains__(self, name) -> bool:
+        return name in self.paths
+
+    def holds(self, name: str) -> bool:
+        return name in self.paths
+
+    def use(self, name: str) -> None:
+        from tt_bio import duotraj
+        if name not in self.paths:
+            raise KeyError(f"{name!r} is not in the trunk pool {self.names}")
+        slot = duotraj.slot()
+        if self._sent.get(slot) != name:
+            self._client.call("pool", "use", slot, name, slot_arg=True)
+            self._sent[slot] = name
+        self.selections[name] = self.selections.get(name, 0) + 1
+
+    @property
+    def current(self):
+        from types import SimpleNamespace
+        from tt_bio import duotraj
+        return SimpleNamespace(extra_blocks=self._client.call(
+            "pool", "extra_blocks", duotraj.slot(), slot_arg=True))
+
+
+def _counters(client: CardClient) -> dict:
+    return json.loads(client.call("pool", "counters"))
+
+
+def _seam_proxies(client: CardClient, info: dict):
+    """Stand-ins for the four seams with exactly the attributes the JAX splices read.
+
+    `evoformer_on_device`: `evo.host_only`, `evo.blocks`, `evo.as_jax`; `extra.as_jax`,
+    `extra.pool.current.extra_blocks`, `extra.swapped`. `template_on_device`: `tmpl.as_jax`,
+    `tmpl.seen`, `evo.host_only`. `structure_on_device`: `sm.as_jax`, `sm.evo.host_only`. The
+    design model's `_route`: `installed().on_host(name)`. `calls` reads the card's counters.
+    `host_only` is trace-time state of THIS process and stays local: the card never reads it.
+    """
+    from tt_bio import bindcraft2 as B
+    pool = PoolProxy(client)
+
+    class _Counted(SeamProxy):
+        _key = ""
+
+        @property
+        def calls(self) -> dict:
+            return _counters(self._client).get(self._key, {})
+
+    class EvoProxy(_Counted):
+        _key = "evoformer"
+        on_host = B.EvoformerOnDevice.on_host
+
+        def __init__(self):
+            super().__init__(client, "evoformer", B.EvoformerOnDevice)
+            self.pool, self.blocks = pool, int(info["blocks"])
+            self.host_only, self.host_folds = False, {}
+
+    class ExtraProxy(_Counted):
+        _key = "extra_msa"
+
+        def __init__(self):
+            super().__init__(client, "extra_msa", B.ExtraMsaOnDevice)
+            self.pool, self.swapped, self.mask_seen = pool, [], {}
+
+    class TemplateProxy(_Counted):
+        _key = "template"
+
+        def __init__(self):
+            super().__init__(client, "template", B.TemplateOnDevice)
+            self.pool, self.seen = pool, {}
+
+    class StructureProxy(_Counted):
+        _key = "structure"
+
+        def __init__(self, evo):
+            super().__init__(client, "structure", B.StructureOnDevice)
+            self.evo = evo
+
+    evo = EvoProxy()
+    extra = ExtraProxy() if info["extra_msa"] else None
+    tmpl = TemplateProxy() if info["template"] else None
+    sm = StructureProxy(evo) if info["structure"] else None
+    return pool, evo, extra, tmpl, sm
+
+
+def address() -> "str | None":
+    """Where the card process listens, or None when the trunk runs in-process (the default)."""
+    if os.environ.get("TT_BIO_BC2_CARDPROC", "0") != "1":
+        return None
+    return os.environ.get("TT_BIO_BC2_CARDPROC_ADDR") or None
+
+
+@contextlib.contextmanager
+def remote_predictor(addr, **kw):
+    """`bindcraft2.predictor(trunk="device", **kw)` with every ttnn call in the card process.
+
+    The trajectory process opens no device and imports no ttnn. It enters the same JAX splices
+    `predictor` does, in the same order, around the same `_factory`, with the seams replaced by
+    proxies; the card process builds the predictor from the same keywords (`CardHost`).
+    """
+    from tt_bio import bindcraft2 as B
+    bad = sorted(set(kw) - set(PREDICTOR_KEYS))
+    if bad:
+        raise TypeError(f"remote_predictor: unknown predictor keywords {bad}")
+    try:
+        json.dumps(kw)
+    except TypeError as exc:
+        raise TypeError("TT_BIO_BC2_CARDPROC=1 sends the predictor keywords to the card process "
+                        "as JSON; pass checkpoints as a path or {name: path}, not a TrunkPool") from exc
+    client = CardClient(addr)
+    try:
+        info = json.loads(client.call("card", "configure", json.dumps(kw, sort_keys=True)))
+        pool, evo, extra, tmpl, sm = _seam_proxies(client, info)
+        with B.refusals_unwrapped(), \
+                B.evoformer_on_device(evo, extra), \
+                B.template_on_device(tmpl, evo), B.structure_on_device(sm), \
+                B.ipa_rewrites(B.IPA_POINT_EINSUM, B.IPA_DIST_REMAT), \
+                B.untaped_recycles(B.UNTAPED_RECYCLES):
+            build = B._factory(trunk="device", pool=pool, evoformer=evo, extra_msa=extra,
+                               template=tmpl, exact=info["exact"])
+            build.fast = info["fast"]
+            build.memory = None
+            build.structure = sm
+            build.cardproc = client
+            yield build
+    finally:
+        client.close()
+
+
+# ---------------------------------------------------------------------------------- CLI
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m tt_bio.bc2_cardproc")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="own the chip and serve N BindCraft 2 trajectory processes")
+    s.add_argument("--addr", required=True, help="AF_UNIX socket path the trajectories connect to")
+    s.add_argument("--clients", type=int, default=1)
+    s.add_argument("--log", default=None, help="JSONL: one ev=cardreq per request, ev=cardsum at exit")
+    s.add_argument("--chip", type=int, default=None,
+                   help="UMD index; applies the serving worker's TT environment as bench.py does")
+    s.add_argument("--share", type=int, default=None, help="host thread cap share (bench.py --share)")
+    a = ap.parse_args(argv)
+    if a.chip is not None:
+        from tt_bio import runtime
+        from tt_bio import worker as W
+        from tt_bio.host_controller import worker_payload
+        if a.share:
+            os.environ.update(runtime.host_thread_cap_env(a.share, None))
+        W._apply_tt_environment(worker_payload(
+            runtime.build_local_workers("tenstorrent", [object()], [a.chip])[0]))
+        W._bind_host_threads()
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(a.addr)
+    t0 = time.time()
+    summary = serve(a.addr, clients=a.clients, log_path=a.log)
+    line = json.dumps({"ev": "cardsum", "t": time.time(), "t_start": t0, "clients": a.clients,
+                       "pid": os.getpid(), **summary})
+    if a.log:
+        with open(a.log, "a") as f:
+            f.write(line + "\n")
+    print(line, flush=True)
+    # Leave the way bench.py does (`end()` -> os._exit), skipping interpreter teardown of ttnn
+    # objects, so the card half exits exactly as the in-process arm it is compared with.
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
