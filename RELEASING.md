@@ -81,6 +81,10 @@ only goes to a card whose ladder walks one of its rungs: on Blackhole the top gr
 Select a whole ladder with `--legs 'ladder:opendde@*'`. A tree whose `release_gate.py` predates
 `--size-ladder-part` runs one ladder leg per model, as before.
 
+`opendde-v2` is on the size ladder on the Wormhole Galaxy only, the one board that serves it and
+carries its weights (`SIZE_LADDER_CARD_ONLY` in `release_gate.py`). A WH host without the weights
+fails the leg rather than skipping it.
+
 ```bash
 PYTHONPATH="$PWD" python3 scripts/gate_fanout.py --sha <commit> --hosts hosts.json \
     --workers qb1:0,qb1:1,qb1:2,qb1:3,g114:4,g114:5,g114:6,g114:7 \
