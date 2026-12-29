@@ -907,18 +907,27 @@ class FlowNetwork:
             br and self.conditioning.has_target("pair", channels=br) for br in branches
         )
         if self.pair_on_card:
+            # `rfd4_pair_init` on the card leaves `bins`/`scale` empty and carries `coords`/`mask`
+            # instead, so every branch of a CFG group has to pack whichever pair the step actually
+            # holds. Packing only `bins`/`scale` dropped the coords the card needs and crashed on
+            # the None the fast path puts there.
+            def _rep(t, *dims):
+                return None if t is None else t.repeat(n_br, *dims)
+
             delta_packed = None
             if any_pair:
-                n_tok = int(z_base.bins.shape[1])
+                n_tok = int((z_base.bins if z_base.bins is not None else z_base.coords).shape[1])
                 p_dim = int(z_base.gamma.shape[-1])
                 delta_packed = torch.zeros((n_br * b, n_tok, n_tok, p_dim), dtype=torch.float32)
             z_packed = PairInputs(
                 constant=z_base.constant,
-                bins=z_base.bins.repeat(n_br, 1, 1),
-                scale=z_base.scale.repeat(n_br, 1, 1),
+                bins=_rep(z_base.bins, 1, 1),
+                scale=_rep(z_base.scale, 1, 1),
                 gamma=z_base.gamma.repeat(n_br, 1),
                 beta=z_base.beta.repeat(n_br, 1),
                 delta=delta_packed,
+                coords=_rep(z_base.coords, 1, 1),
+                mask=_rep(z_base.mask, 1),
             )
         else:
             z_packed = z_base.repeat(n_br, 1, 1, 1)
