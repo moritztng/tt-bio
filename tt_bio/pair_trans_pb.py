@@ -102,7 +102,7 @@ C256_WH_NORM_CFG = dict(
 C256_WH_CFG = dict(
     cmp_batch=2, j_chunk=16, rb=2, wb=2, r_pace=4, w_mcast=True,
     b_mode=0, fc3_sep=0, mm2x2_fc3=0, ln1p=4, sq_bf16=1, all_bf16=0, inter_bf16=1,
-    act8=0, bfp8_precise=False,
+    act8=0, bfp8_precise=None,  # None: precise only when z out is bfp8 (WH --fast z8 trunk); bf16 z unchanged
     gate_fid="HiFi2", fc1_fid="HiFi2", fc2_fid="HiFi2", fc3_fid="HiFi2", mean_fid="HiFi2",
     ln_fid="HiFi2", ln_rfid="HiFi2", ln_qfid="HiFi2", ln_cfid="HiFi2", ln_gfid="HiFi2",
 )
