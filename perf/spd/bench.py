@@ -319,14 +319,20 @@ if a.model == "bindcraft2":
         settings={k: v for k, v in settings.items() if k != "targets"}, **HEAD)
     if a.dry:
         os._exit(0)
-    # Under TT_BIO_BC2_CARDPROC=1 the card is open in the card process, not here, so name its node
-    # for the AICLK window rather than reading this process's /dev/tenstorrent fds (none).
-    opened = [int(os.environ["TT_BIO_BC2_CARDPROC_NODE"])] if os.environ.get("TT_BIO_BC2_CARDPROC_NODE") else []
+    opened = []
+
+    def cardproc_nodes():
+        """Under TT_BIO_BC2_CARDPROC=1 the card is open in the card process, not here: its driver
+        writes the node that process opened, which is what the AICLK window reads."""
+        f = os.environ.get("TT_BIO_BC2_CARDPROC_NODE_FILE")
+        with contextlib.suppress(OSError, ValueError):
+            return [int(x) for x in open(f).read().split()] if f else []
+        return []
 
     def emit(i):
         tr = traj[i]
         row, acc = bc2_traj.table_row(project, tr["n"])
-        nodes = opened_nodes() or opened
+        nodes = opened_nodes() or opened or cardproc_nodes()
         log(ev="rep", input=f"pdl1_b{blen}", seed=a.seed, trajectory=tr["n"], kind="cold" if i == 0 else "warm",
             design_s=tr.get("design_s"), validate_s=tr.get("validate_s"), traj_s=time.monotonic() - tr["t0"],
             fold_s=tr.get("design_s"), iterations=tr.get("iterations"), s_per_iter=bc2_traj.s_per_iter(tr),

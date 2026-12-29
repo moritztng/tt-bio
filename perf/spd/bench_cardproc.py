@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,7 +26,6 @@ REPO = Path(__file__).resolve().parents[2]
 ap = argparse.ArgumentParser()
 ap.add_argument("--out", required=True, type=Path)
 ap.add_argument("--chip", required=True, type=int)
-ap.add_argument("--node", type=int, default=None, help="/dev/tenstorrent node for AICLK (default: --chip)")
 ap.add_argument("--n", type=int, default=1)
 ap.add_argument("--seeds", default="101", help="one campaign seed per trajectory process")
 ap.add_argument("--warm", type=int, default=3)
@@ -72,8 +72,29 @@ for _ in range(600):
 if card.poll() is not None:
     log(ev="cardproc", err=f"card process exited rc={card.returncode} before listening")
     sys.exit(1)
+node_file = a.out / "card.node"
+node_file.unlink(missing_ok=True)
+
+
+def watch_node():
+    """The /dev/tenstorrent node the card process opened (it opens at the first configure)."""
+    while card.poll() is None:
+        try:
+            nodes = sorted({int(t.rsplit("/", 1)[1]) for t in
+                            (os.readlink(f"/proc/{card.pid}/fd/{fd}") for fd in os.listdir(f"/proc/{card.pid}/fd"))
+                            if t.startswith("/dev/tenstorrent/")})
+        except OSError:
+            nodes = []
+        if nodes:
+            node_file.write_text(" ".join(map(str, nodes)))
+            log(ev="cardnode", nodes=nodes)
+            return
+        time.sleep(0.5)
+
+
+threading.Thread(target=watch_node, daemon=True).start()
 tenv = dict(env, TT_BIO_BC2_CARDPROC="1", TT_BIO_BC2_CARDPROC_ADDR=sock,
-            TT_BIO_BC2_CARDPROC_NODE=str(a.chip if a.node is None else a.node))
+            TT_BIO_BC2_CARDPROC_NODE_FILE=str(node_file))
 trajs = []
 for i, (seed, cores) in enumerate(zip(seeds, traj_cores)):
     out = a.out / f"t{i}"
