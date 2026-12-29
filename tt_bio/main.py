@@ -5532,12 +5532,10 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
               help="rfd4 only. Write every Nth step of each design's trajectory to "
                    "<out_dir>/<design>_trajectory.cif, CA only, one model per saved step. "
                    "0 writes none.")
-@click.option("--cond-spec", "cond_spec", default=None, metavar="MOD:FN_OR_YAML",
-              help="rfd4 only. Custom conditioning channels matching a conditioned training "
-                   "--checkpoint: either a registry factory 'module:callable' (e.g. "
-                   "tt_bio.train.conditioning:developability_channels) or a YAML/JSON file "
-                   "declaring them, {channels: {name: in_dim}} or a list of "
-                   "{name, kind, in_dim, out_dim, target}.")
+@click.option("--cond-spec", "cond_spec", default=None, metavar="MOD:FN",
+              help="rfd4 only. Custom conditioning registry factory 'module:callable' "
+                   "(e.g. tt_bio.train.conditioning:developability_channels) matching a "
+                   "conditioned training --checkpoint.")
 @click.option("--cond-values", "cond_values", default=None, metavar="PATH_OR_JSON",
               help="rfd4 only. Custom conditioning values as a .npz/.json file or inline "
                    "JSON object mapping channel/feature names to values.")
