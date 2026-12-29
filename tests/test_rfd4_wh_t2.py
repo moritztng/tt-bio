@@ -229,7 +229,9 @@ def test_t2_wh_h3_m4_scope_and_cb_budget(monkeypatch):
         assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=object()) == ttnn.MathFidelity.HiFi3
         assert TT.t2_mm_fid(8, 12, False, resid=z_bfp8, retile=None) is None
         assert TT.t2_mm_fid(8, 12, False, resid=z_bf16, retile=object()) is None
-        assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=object(), resid=z_bfp8) == (0, 4, 4)
+        # xpace=8 measured on WH .110 chip 28 (p27_t2pk, 352 b8 T2PK, 1000 MHz): xp8_g4_w4 7.1187 ms/call
+        # vs xp0_g4_w4 7.5463 ms/call, bit-identical (eq=True, maxd=0.0). Credit pacing only.
+        assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=object(), resid=z_bfp8) == (8, 4, 4)
         assert TT._t2_pace(8, 12, z_bfp8, z_bfp8, None, psig=2, retile=None, resid=z_bfp8) == (0, 0, 0)
 
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
