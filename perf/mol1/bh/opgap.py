@@ -13,6 +13,9 @@
     ... opgap.py prof --model opendde --input perf/size512/fixtures/cdk2x2_512.yaml \
         --a3m perf/size512/fixtures/cdk2x2_512.a3m [--fast] --out <dir>
 
+OpenFold3 / OpenBind-0 (`--model openfold3 | openbind`) take `prof` only: their rollout and trunk replay ttnn traces,
+which a synced fence cannot sit inside, so their walls come from perf/of3_4xpd/xmodel_ab.py --phases.
+
 Both modes fold once cold and once warm in one process and record only the warm fold. `prof` enqueues a fence op
 (a multiply on a [1,1,32,224] tensor nobody else makes) before and after every Pairformer block and every denoise
 call, without a sync, so the queue in between runs exactly as in a fold; `regions.json` lists the fences in
@@ -44,7 +47,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=("prof", "wall", "host", "diff"))
     ap.add_argument("--input", required=True)
-    ap.add_argument("--model", default="mol1", help="any Pairformer-family model: mol1, protenix-v2, opendde")
+    ap.add_argument("--model", default="mol1", help="any Pairformer-family model: mol1, protenix-v2, opendde, openfold3, openbind")
     ap.add_argument("--a3m", default=None, help="seed this alignment for the input's one protein chain")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--out", required=True)
@@ -64,6 +67,9 @@ def main():
     from tt_bio import worker as W
 
     prof = a.mode == "prof"
+    of3 = a.model in ("openfold3", "openbind")
+    if of3 and not prof:
+        ap.error(f"{a.model} supports prof only; take its walls from perf/of3_4xpd/xmodel_ab.py --phases")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     cli = []
@@ -81,13 +87,20 @@ def main():
         cfg["sampling_steps"] = a.steps
     if prof:
         cfg["trace"] = False   # the profiler reads eager ops; the traced step's wall comes from `wall`
+    if of3:
+        from tt_bio import openfold3_sample_diffusion
+        openfold3_sample_diffusion.TRACE = False   # read at load: no trace region, so every OF3 stage runs eager
     W._ensure_local_artifacts(cfg)
     state = W._WorkerState("tenstorrent")
     state.load_model(cfg)
     state.bind_run(f"{a.model}-opgap", cfg)
     m = state.model
-    diffusion = getattr(m, "_protenix", m).diffusion   # OpenDDE wraps the Protenix stack
-    dev = diffusion.dev
+    if of3:
+        dev = m.device
+        assert T.trace_region_size() == 0, "OF3 opened with a trace region: its stages would replay, not run eager"
+    else:
+        diffusion = getattr(m, "_protenix", m).diffusion   # OpenDDE wraps the Protenix stack
+        dev = diffusion.dev
     fence_t = ttnn.from_torch(torch.zeros(FENCE_SHAPE), layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
     rec = {"on": False, "stack": "?", "last_cycle_from": None}
     regions, walls, extra, host_blocks = [], [], {}, []
@@ -121,6 +134,8 @@ def main():
         i = rec.get("block", 0)
         rec["block"] = i + 1
         tag = f"{rec['stack']}/b{i}/c{z.shape[-1]}/n{z.shape[-2]}"
+        if rec.get("inside"):   # already within a fenced region: a nested fence would split it
+            return layer_call(self, s, z, *args, **kw)
         if a.mode == "host" and rec["on"]:
             ttnn.synchronize_device(dev)
             hot = tag.startswith(a.cprofile)
@@ -141,7 +156,38 @@ def main():
         return r
     T.PairformerLayer.__call__ = layer
 
-    if prof:
+    if of3:
+        from tt_bio.openfold3_diffusion_module import OF3DiffusionModule
+        from tt_bio.openfold3_msa_embedder import MSAModuleBlock
+        from tt_bio.openfold3_template import TemplatePairStack
+
+        msa_call, dm_call, tmpl_call = MSAModuleBlock.__call__, OF3DiffusionModule.__call__, TemplatePairStack.__call__
+
+        def fenced(label, fn, *args, **kw):
+            fence("start " + label)
+            rec["inside"] = True
+            try:
+                r = fn(*args, **kw)
+            finally:
+                rec["inside"] = False
+            fence("end " + label)
+            return r
+
+        def msa_block(self, m_, z, *args, **kw):
+            i = rec["msa"] = rec.get("msa", -1) + 1
+            return fenced(f"msa/b{i}/c{z.shape[-1]}/n{z.shape[-2]}", msa_call, self, m_, z, *args, **kw)
+
+        def denoiser(self, *args, **kw):
+            return fenced(f"denoise/M{len(kw.get('samples') or [None])}", dm_call, self, *args, **kw)
+
+        def template(self, *args, **kw):
+            rec.update(stack="tmpl", block=0)
+            try:
+                return tmpl_call(self, *args, **kw)
+            finally:
+                rec["stack"] = "?"
+        MSAModuleBlock.__call__, OF3DiffusionModule.__call__, TemplatePairStack.__call__ = msa_block, denoiser, template
+    elif prof:
         denoise = diffusion.denoise
 
         def fenced_denoise(x_noisy, t_hat, cond):
