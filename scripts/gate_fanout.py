@@ -1446,6 +1446,56 @@ def classify(leg: Leg, rc: int, report: dict | None, baseline: dict | None = Non
     return "PASS" if rc == 0 else "FAIL"
 
 
+PERF_TITLE = re.compile(r"^PERF REGRESSION GATE — card .+ — (.+?)  \| threshold", re.M)
+PERF_ROW = re.compile(r"\s*(n/a|[+-][\d.]+%)\s*(PASS|FAIL|NO BASELINE)(?:\s+\S+)?\s*$")
+
+
+def perf_table(text: str) -> dict | None:
+    """{model: (state, delta)} of the table perf_regression.py printed in `text`, state one of PASS,
+    REGRESSED, UNMEASURED and NO BASELINE; None unless it holds one readable row per model its title names."""
+    titles = list(PERF_TITLE.finditer(text))
+    if not titles:
+        return None
+    models = titles[-1][1].split(", ")
+    parts = re.split(r"^-{20,}$", text[titles[-1].end():], flags=re.M)     # header, rows, footer
+    rows = parts[1].strip("\n").splitlines() if len(parts) > 2 else []
+    if len(rows) != len(models):
+        return None
+    out = {}
+    for model, row in zip(models, rows):
+        m = PERF_ROW.search(row)
+        if not (m and row.startswith(model)):
+            return None
+        delta, state = m.groups()
+        if state == "FAIL":
+            state = "UNMEASURED" if delta == "n/a" else "REGRESSED"
+        out[model] = (state, delta)
+    return out
+
+
+def judge_both(first: str, last: str, rc: int) -> tuple | None:
+    """(verdict, flapped, failed) of a perf leg that ran twice, from both logs and the last exit code; None
+    when either table is unreadable, and the last attempt's own verdict stands.
+
+    A regression in the last attempt is excused only by a PASS in the first: rel-e35f49f5b's perf wh read
+    esmc-600m and pxdesign slow on g110 and esmfold2-fast slow on g108, each fine in the other run, and
+    was waived by hand. `flapped` and `failed` are "<model> <first delta> then <last delta>" strings."""
+    a, b = perf_table(first), perf_table(last)
+    if a is None or b is None or a.keys() != b.keys():
+        return None
+    flapped, failed = [], []
+    for model, (state, delta) in b.items():
+        was, before = a[model]
+        if {was, state} == {"PASS", "REGRESSED"}:
+            flapped.append(f"{model} {before} then {delta}")
+        elif state != "PASS":
+            failed.append(f"{model} {before} then {delta}" if (was, state) == ("REGRESSED", "REGRESSED")
+                          else f"{model} {was} then {state}")
+    # A nonzero exit that no regressed row explains is some other failure: it stands.
+    explained = rc == 0 or (rc == 1 and any(state == "REGRESSED" for state, _ in b.values()))
+    return "PASS" if explained and not failed else "FAIL", flapped, failed
+
+
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
@@ -1636,6 +1686,11 @@ def write_verdict(out: Path, sha: str, archs: list, results: list) -> bool:
     if recorded:
         lines += ["", "RECORDED: copy these over docs/size_ladder_baseline.d/ in the release commit:"]
         lines += [f"- {r['leg']} {r['card_type']}: {r['seeded']}" for r in recorded]
+    flapped = [r for r in results if r.get("flapped")]
+    if flapped:
+        lines += ["", "FLAPPED: regressed in only one of the leg's two attempts (first then last delta), "
+                  "so not counted as a regression:"]
+        lines += [f"- {r['leg']} {r['arch']}: {', '.join(r['flapped'])}" for r in flapped]
     ab = [r for r in results if r["leg"] == "perf" and r["verdict"] == "PASS" and r.get("seeded")]
     if ab:
         lines += ["", "RE-RECORDED: the A/B reference's cells; copy over docs/perf_baselines.json in the release commit:"]
@@ -1652,7 +1707,8 @@ def write_verdict(out: Path, sha: str, archs: list, results: list) -> bool:
 class Gate:
     """One worker thread per host:card; each takes the next leg of its arch. A timed leg runs only
     on a --timed card, on the least loaded host that has one, and holds its host quiet (no new leg
-    starts there while it runs). One that FAILs runs once more before the FAIL is recorded."""
+    starts there while it runs). One that FAILs runs once more before the FAIL is recorded, and the
+    executor judges that rerun per model on both attempts (judge_both)."""
 
     def __init__(self, todo: dict, workers: list, timed: set, execute, out: Path,
                  ledger: "Ledger | None" = None, keys: dict | None = None, roster: dict | None = None):
@@ -1916,7 +1972,7 @@ class Gate:
                 return
             if leg.timed and res.get("verdict") == "FAIL" and (leg.name, queue) not in self.retimed:
                 # One draw of a host-dispatch-bound fold is not a verdict (see LOAD): the leg goes back once,
-                # to whichever --timed host is least loaded now. A regression fails there too.
+                # to whichever --timed host is least loaded now. A regression fails there too (judge_both).
                 with self.mu:
                     self.retimed.add((leg.name, queue))
                     self.todo.setdefault(queue, []).insert(0, leg)
@@ -2156,6 +2212,7 @@ def record_fragment(model_file: str, written: str, card_type: str, model: str):
 
 def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: str, scopes: dict | None = None):
     opened: dict = {}   # arch -> the cards a leg of this run passed on
+    failed_once: dict = {}  # (leg name, arch) -> the log of a timed leg's first FAIL, for its rerun
 
     def execute(host: Host, card, leg: Leg) -> dict:
         tag = leg.tag
@@ -2244,6 +2301,20 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
             if r.returncode == 0:
                 baseline = (json.loads(r.stdout).get("cards", {}).get(host.cfg["card_type"]) or {}).get("cells", {})
         verdict = classify(leg, rc, report, baseline)
+        flapped = []
+        if leg.timed and not dead:
+            first = failed_once.pop((leg.name, host.arch), None)
+            both = judge_both(first.read_text(errors="replace"), text, rc) if first else None
+            if both:
+                verdict, flapped, failed = both
+                note = (f"{leg.name} {host.arch} judged on both attempts ({first.name}, {log.name}): {verdict}"
+                        + (f"; flapped: {', '.join(flapped)}" if flapped else "")
+                        + (f"; failed: {', '.join(failed)}" if failed else ""))
+                print(note, flush=True)
+                with open(log, "a") as f:
+                    f.write(f"\n# {note}\n")
+            elif first is None and verdict == "FAIL":
+                failed_once[(leg.name, host.arch)] = log
         # What the leg's Python read (gate_reads.py), so a later commit that changed none of it
         # reuses this result. No list (an interpreter without the hook) reuses on the same code only.
         scope = (scopes or {}).get((leg.name, host.arch)) if leg.card else None
@@ -2302,6 +2373,8 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
                "key": keys[(leg.name, host.arch if leg.card else "any")]}
         if seeded:
             res["seeded"] = seeded
+        if flapped:
+            res["flapped"] = flapped
         if reads:
             res["reads"], res["scope"] = reads, scope
         if verdict in OK:

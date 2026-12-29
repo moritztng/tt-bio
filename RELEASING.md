@@ -296,6 +296,11 @@ perf leg is an A/B: the newest release tag is measured on the same card in the s
 the commit is gated on those numbers rather than on the committed file. "last" moves with each
 release, so nothing needs editing after a cut.
 
+A perf leg that FAILs runs once more, and the two attempts are judged per model: the leg fails if a
+model regressed in both, or if the last attempt failed to measure a model or had no baseline for it.
+A model that regressed in only one attempt is listed under FLAPPED in VERDICT.md with both deltas.
+If either table cannot be read, the last attempt's own verdict stands.
+
 The clock sets the fold time on this part. `fold_s = 2.901 + 15355 / AICLK_MHz` on the 512 aa cell,
 so the same tree reads 21.90 s at 800 MHz and 17.34 s at ~1063. An idle card reports 800 because the
 governor has not ramped; sample the clock DURING a fold, not before, and record it beside any number

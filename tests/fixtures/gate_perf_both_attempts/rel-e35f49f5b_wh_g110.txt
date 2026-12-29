@@ -1,0 +1,577 @@
+# perf on g110:pool (tt-galaxy-wh-l) tree e35f49f5b6ed3c73d75c0bcf6bc3ce9219c7e7ef
+# queued g110:/home/ubuntu/spd/pool/queue/0-spd-shipflow-rel-e35f49f5b-2376920-perf.sh
+##CHIP 28
+##LEG-START 1798570688
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (boltz2)
+[boltz2] 1.592061 structures/s  (628 ms/call, load 6s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[boltz2] 1.595776 structures/s  (627 ms/call, load 6s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (esmfold2)
+
+Loading weights:   0%|          | 0/1594 [00:00<?, ?it/s]
+Loading weights:  62%|██████▏   | 993/1594 [00:00<00:00, 9929.56it/s]
+Loading weights: 100%|██████████| 1594/1594 [00:00<00:00, 9002.20it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 1408.06it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 2110.87it/s]
+[esmfold2] 2.599061 structures/s  (385 ms/call, load 10s)
+Loading CCD dictionary from /home/ubuntu/japanfold/cache/huggingface/hub/models--biohub--ESMFold2/snapshots/8fc3ff471022fdce52c77030685eb775de0c00a3/ccd.pkl
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Loading weights:   0%|          | 0/1594 [00:00<?, ?it/s]
+Loading weights:  64%|██████▍   | 1024/1594 [00:00<00:00, 10227.16it/s]
+Loading weights: 100%|██████████| 1594/1594 [00:00<00:00, 10628.15it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 1660.41it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 3117.78it/s]
+[esmfold2] 2.602063 structures/s  (384 ms/call, load 8s)
+Loading CCD dictionary from /home/ubuntu/japanfold/cache/huggingface/hub/models--biohub--ESMFold2/snapshots/8fc3ff471022fdce52c77030685eb775de0c00a3/ccd.pkl
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (esmfold2-fast)
+
+Loading weights:   0%|          | 0/1032 [00:00<?, ?it/s]
+Loading weights:  90%|████████▉ | 924/1032 [00:00<00:00, 9230.33it/s]
+Loading weights: 100%|██████████| 1032/1032 [00:00<00:00, 9183.18it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 1545.72it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 2377.63it/s]
+[esmfold2-fast] 3.125473 structures/s  (320 ms/call, load 8s)
+Loading CCD dictionary from /home/ubuntu/japanfold/cache/huggingface/hub/models--biohub--ESMFold2/snapshots/8fc3ff471022fdce52c77030685eb775de0c00a3/ccd.pkl
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Loading weights:   0%|          | 0/1032 [00:00<?, ?it/s]
+Loading weights:  98%|█████████▊| 1016/1032 [00:00<00:00, 10157.93it/s]
+Loading weights: 100%|██████████| 1032/1032 [00:00<00:00, 10177.93it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 1653.77it/s]
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 2216.86it/s]
+[esmfold2-fast] 2.908569 structures/s  (344 ms/call, load 8s)
+Loading CCD dictionary from /home/ubuntu/japanfold/cache/huggingface/hub/models--biohub--ESMFold2/snapshots/8fc3ff471022fdce52c77030685eb775de0c00a3/ccd.pkl
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (protenix-v2)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+[protenix-v2] 2.113535 structures/s  (473 ms/call, load 5s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (7.312/7.455 A)
+[protenix-v2] 2.101907 structures/s  (476 ms/call, load 4s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (mol1)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:03:55,818 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:03:56,716 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:03:57,623 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:03:58,437 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:03:59,169 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:03:59,853 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+[mol1] 1.235024 structures/s  (810 ms/call, load 6s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:04:28,080 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:04:28,748 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:04:29,433 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:04:30,104 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:04:30,752 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+2026-12-29 19:04:31,375 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (1.949/6.089 A)
+[mol1] 1.494761 structures/s  (669 ms/call, load 4s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (protenix-v1)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+[protenix-v1] 2.039922 structures/s  (490 ms/call, load 4s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (4.581/6.969 A)
+[protenix-v1] 2.013886 structures/s  (497 ms/call, load 3s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (opendde)
+
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]
+Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 1850.70it/s]
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:14,064 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:14,670 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:15,247 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:15,839 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:16,417 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:16,992 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+[opendde] 1.732493 structures/s  (577 ms/call, load 7s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]
+Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 1696.04it/s]
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:41,076 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:41,678 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:42,247 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:42,818 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:43,427 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+2026-12-29 19:06:44,063 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.228/6.772 A)
+[opendde] 1.664799 structures/s  (601 ms/call, load 5s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (openfold3)
+[openfold3] 1.471145 structures/s  (680 ms/call, load 6s)
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[openfold3] 1.547542 structures/s  (646 ms/call, load 4s)
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+  [fold] sample 0: xl_final std=5.1256 range=[-14.19,15.72]
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (openbind)
+[openbind] 1.454503 structures/s  (688 ms/call, load 7s)
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[openbind] 1.432351 structures/s  (698 ms/call, load 5s)
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+  [fold] sample 0: xl_final std=4.6181 range=[-13.13,11.49]
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (opendde-abag)
+
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]
+Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 1804.81it/s]
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:10:39,148 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:10:39,848 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:10:40,421 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:10:40,991 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:10:41,570 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:10:42,149 [/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+[opendde-abag] 1.736488 structures/s  (576 ms/call, load 7s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 21 files:   0%|          | 0/21 [00:00<?, ?it/s]
+Fetching 21 files: 100%|██████████| 21/21 [00:00<00:00, 2148.41it/s]
+Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:11:04,948 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:11:05,564 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:11:06,168 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:11:06,763 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:11:07,367 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+2026-12-29 19:11:08,079 [/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/oxt.py:133] WARNING tt_bio.oxt: Skipped terminal OXT repair for chain 0 residue 20 because the predicted C-CA/C-O distances are invalid (3.238/6.784 A)
+[opendde-abag] 1.605205 structures/s  (623 ms/call, load 5s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (af2ig)
+[af2ig] 1.96821 structures/s  (508 ms/call, load 2s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[af2ig] 2.002276 structures/s  (499 ms/call, load 2s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (rf3)
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/_vendor/rf3/data/pipelines.py:318: DeprecationWarning: Scalar p_atomize is deprecated; pass a residue-name-to-probability mapping instead.
+  False: RandomAtomizeResidues(atomization_prob),
+Using element type for atom names of atomized tokens.
+/home/ubuntu/spd/spd-shipflow/trees/v0.63.0/tt_bio/_vendor/rf3/utils/inference.py:176: DeprecationWarning: Passing processing kwargs directly is deprecated; use config instead.
+  parsed = parse_atom_array(
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+[rf3] 1.602946 structures/s  (624 ms/call, load 9s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/_vendor/rf3/data/pipelines.py:318: DeprecationWarning: Scalar p_atomize is deprecated; pass a residue-name-to-probability mapping instead.
+  False: RandomAtomizeResidues(atomization_prob),
+Using element type for atom names of atomized tokens.
+/home/ubuntu/spd/spd-shipflow/trees/e35f49f5b6ed/tt_bio/_vendor/rf3/utils/inference.py:176: DeprecationWarning: Passing processing kwargs directly is deprecated; use config instead.
+  parsed = parse_atom_array(
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Environment variable CCD_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Environment variable PDB_MIRROR_PATH not set. Will not be able to use function requiring this variable. To set it you may:
+  (1) add the line 'export VAR_NAME=path/to/variable' to your .bashrc or .zshrc file
+  (2) set it in your current shell with 'export VAR_NAME=path/to/variable'
+  (3) write it to a .env file in the root of the atomworks.io repository
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+Using element type for atom names of atomized tokens.
+Cached data not found for ARG at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ARG/ARG.pt
+Cached data not found for ASN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASN/ASN.pt
+Cached data not found for ASP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/A/ASP/ASP.pt
+Cached data not found for GLN at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLN/GLN.pt
+Cached data not found for GLY at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/G/GLY/GLY.pt
+Cached data not found for ILE at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/I/ILE/ILE.pt
+Cached data not found for LEU at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LEU/LEU.pt
+Cached data not found for LYS at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/L/LYS/LYS.pt
+Cached data not found for PRO at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/P/PRO/PRO.pt
+Cached data not found for SER at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/S/SER/SER.pt
+Cached data not found for TRP at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TRP/TRP.pt
+Cached data not found for TYR at /net/tukwila/lschaaf/datahub/MACE-OMOL-Jul2025/mace_embeddings/T/TYR/TYR.pt
+[rf3] 1.690421 structures/s  (592 ms/call, load 6s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (esmc-300m)
+
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]
+Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 828.01it/s]
+[esmc-300m] 61.088289 seq/s  (131 ms/call, load 5s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]
+Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 984.81it/s]
+[esmc-300m] 91.302106 seq/s  (88 ms/call, load 5s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (esmc-300m-single)
+
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]
+Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 937.07it/s]
+[esmc-300m-single] 34.901868 seq/s  (229 ms/call, load 3s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]
+Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 908.50it/s]
+[esmc-300m-single] 40.656322 seq/s  (197 ms/call, load 3s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (esmc-600m)
+
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]
+Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 1106.82it/s]
+[esmc-600m] 69.839637 seq/s  (115 ms/call, load 7s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]
+Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 1030.16it/s]
+[esmc-600m] 46.617371 seq/s  (172 ms/call, load 10s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (esmc-6b)
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 619.84it/s]
+[esmc-6b] 7.477344 seq/s  (1070 ms/call, load 15s)
+[esmc-6b] WARNING: host load ratio 1.09 (> 1) during this measurement -- 58.4 runnable threads on 64 cores. At 20 aa this gate is host-dispatch-bound, so this number describes the host, not the card. Measured 14.5x on a shared Galaxy. Do not seed a baseline from it.
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 14 files:   0%|          | 0/14 [00:00<?, ?it/s]
+Fetching 14 files: 100%|██████████| 14/14 [00:00<00:00, 1498.16it/s]
+[esmc-6b] 7.363862 seq/s  (1086 ms/call, load 4s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (saprot-650m)
+
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]
+Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 1044.24it/s]
+[saprot-650m] 202.555629 seq/s  (39 ms/call, load 7s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+
+Fetching 8 files:   0%|          | 0/8 [00:00<?, ?it/s]
+Fetching 8 files: 100%|██████████| 8/8 [00:00<00:00, 757.13it/s]
+[saprot-650m] 201.204703 seq/s  (40 ms/call, load 7s)
+[saprot-650m] WARNING: host load ratio 1.06 (> 1) during this measurement -- 68.07 runnable threads on 64 cores. At 20 aa this gate is host-dispatch-bound, so this number describes the host, not the card. Measured 14.5x on a shared Galaxy. Do not seed a baseline from it.
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (boltzgen)
+[boltzgen] 0.01928 designs/s  (51867 ms/design, median wall 207s, reps ['185', '207', '454']s)
+[boltzgen] WARNING: host load ratio 1.02 (> 1) during this measurement -- 24.8 runnable threads on 64 cores. At 20 aa this gate is host-dispatch-bound, so this number describes the host, not the card. Measured 14.5x on a shared Galaxy. Do not seed a baseline from it.
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[boltzgen] 0.021222 designs/s  (47122 ms/design, median wall 188s, reps ['185', '188', '223']s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (boltz2-affinity)
+[boltz2-affinity] 0.016296 affinities/s  (61363 ms/call, median wall 61s, reps ['55', '61', '135']s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[boltz2-affinity] 0.018037 affinities/s  (55443 ms/call, median wall 55s, reps ['55', '55', '70']s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (rfd3)
+[rfd3] 0.107288 designs/s  (9321 ms/design, median wall 9s, reps ['9', '9', '69']s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[rfd3] 0.119601 designs/s  (8361 ms/design, median wall 8s, reps ['8', '8', '21']s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (pxdesign)
+[pxdesign] 0.0593 designs/s  (16863 ms/design, median wall 17s, reps ['17', '17', '67']s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[pxdesign] 0.04912 designs/s  (20358 ms/design, median wall 20s, reps ['17', '20', '21']s)
+A/B reference: /home/ubuntu/spd/spd-shipflow/trees/v0.63.0 (nesso1)
+[nesso1] 0.116799 affinities/s  (8562 ms/call, median wall 9s, reps ['9', '9', '23']s)
+
+Wrote /home/ubuntu/spd/spd-shipflow/trees/v0.63.0/docs/perf_baselines.json  (card tt-galaxy-wh-l @ UF-EV-A5-GWH02: 22 models; 3 card type(s) recorded: p150a, p300c, tt-galaxy-wh-l; machines: p300c=[tt-quietbox2], p150a=[pc, tt-quietbox], tt-galaxy-wh-l=[UF-EV-A5-GWH02, UF-EV-A8-GWH02])
+Review the diff, then commit it with the change that justifies the new numbers.
+[nesso1] 0.113459 affinities/s  (8814 ms/call, median wall 9s, reps ['9', '9', '14']s)
+
+##############################################################################
+PERF REGRESSION GATE — card tt-galaxy-wh-l @ UF-EV-A5-GWH02 — boltz2, esmfold2, esmfold2-fast, protenix-v2, mol1, protenix-v1, opendde, openfold3, openbind, opendde-abag, af2ig, rf3, esmc-300m, esmc-300m-single, esmc-600m, esmc-6b, saprot-650m, boltzgen, boltz2-affinity, rfd3, pxdesign, nesso1  | threshold ±15%  | per-model protocol
+##############################################################################
+model           metric             baseline    current     delta   verdict  aiclk MHz
+-------------------------------------------------------------------------------------
+boltz2          structures/s          1.592      1.596     +0.2%      PASS       1000
+esmfold2        structures/s          2.599      2.602     +0.1%      PASS       1000
+esmfold2-fast   structures/s          3.125      2.909     -6.9%      PASS       1000
+protenix-v2     structures/s          2.114      2.102     -0.6%      PASS       1000
+mol1            structures/s          1.235      1.495    +21.0%      PASS       1000
+protenix-v1     structures/s           2.04      2.014     -1.3%      PASS       1000
+opendde         structures/s          1.732      1.665     -3.9%      PASS       1000
+openfold3       structures/s          1.471      1.548     +5.2%      PASS       1000
+openbind        structures/s          1.455      1.432     -1.5%      PASS       1000
+opendde-abag    structures/s          1.736      1.605     -7.6%      PASS       1000
+af2ig           structures/s          1.968      2.002     +1.7%      PASS       1000
+rf3             structures/s          1.603       1.69     +5.5%      PASS       1000
+esmc-300m       seq/s                 61.09       91.3    +49.5%      PASS       1000
+esmc-300m-singleseq/s                  34.9      40.66    +16.5%      PASS       1000
+esmc-600m       seq/s                 69.84      46.62    -33.3%      FAIL       1000
+esmc-6b         seq/s                 7.477      7.364     -1.5%      PASS       1000
+saprot-650m     seq/s                 202.6      201.2     -0.7%      PASS       1000
+boltzgen        designs/s           0.01928    0.02122    +10.1%      PASS       1000
+boltz2-affinity affinities/s         0.0163    0.01804    +10.7%      PASS       1000
+rfd3            designs/s            0.1073     0.1196    +11.5%      PASS       1000
+pxdesign        designs/s            0.0593    0.04912    -17.2%      FAIL       1000
+nesso1          affinities/s         0.1168     0.1135     -2.9%      PASS        500
+-------------------------------------------------------------------------------------
+  card: tt-galaxy-wh-l  |  machine: UF-EV-A5-GWH02  |  hardware: wormhole_b0  |  tt-bio 0.63.0  |  input: per-model (8 distinct)
+##############################################################################
+GATE FAIL — regressed beyond ±15%: esmc-600m, pxdesign
