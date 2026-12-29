@@ -79,6 +79,10 @@ class ProcessedReferenceMolecule:
     component_id: int | None = None
     permutations: list[np.ndarray[int]] | None = None
 
+    # Set when the mol is a residue type's template with a conformer of its own: every mol
+    # with this key has the same atoms, names, elements and charges, all of them used.
+    type_key: tuple | None = None
+
 
 @log_runtime_memory(runtime_dict_key="runtime-ref-conf-proc-fetch", multicall=True)
 def get_processed_reference_conformer(

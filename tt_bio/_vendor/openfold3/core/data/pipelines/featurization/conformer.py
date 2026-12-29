@@ -16,6 +16,7 @@
 
 import logging
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -26,9 +27,70 @@ from tt_bio._vendor.openfold3.core.data.primitives.quality_control.logging_utils
     log_runtime_memory,
 )
 from tt_bio._vendor.openfold3.core.data.primitives.structure.component import PERIODIC_TABLE
-from tt_bio._vendor.openfold3.core.model.structure.augmentation import centre_random_augmentation
+from tt_bio._vendor.openfold3.core.utils.rigid_utils import quat_to_rot
 
 logger = logging.getLogger(__name__)
+
+
+_TYPE_COLUMNS: dict = {}  # ProcessedReferenceMolecule.type_key -> its _atom_columns
+
+
+def _atom_columns(processed_mol: ProcessedReferenceMolecule):
+    """Per-atom (element index, charge, name characters, used mask) of a reference mol.
+
+    Reading them costs several RDKit calls per atom; a polymer residue's depend on its type
+    alone (``type_key``), so they are read once per type.
+    """
+    columns = _TYPE_COLUMNS.get(processed_mol.type_key)
+    if columns is not None:
+        return columns
+    element, charge, chars, used = [], [], [], []
+    for atom in processed_mol.mol.GetAtoms():
+        # Atom elements (0-indexed); unknown atom type goes to the last bin (118)
+        symbol = atom.GetSymbol()
+        element.append(118 if symbol == "R" else PERIODIC_TABLE.GetAtomicNumber(symbol) - 1)
+        # TODO: check whether pdbeccdutils sets this correctly for charged amino
+        # acids
+        charge.append(atom.GetFormalCharge())
+        chars.append([ord(c) - 32 for c in atom.GetProp("annot_atom_name").ljust(4)])
+        used.append(atom.GetBoolProp("annot_used_atom_mask"))
+    columns = (np.array(element, np.int64), np.array(charge, np.float32),
+               np.array(chars, np.int64), np.array(used, np.int32))
+    if processed_mol.type_key is not None:
+        _TYPE_COLUMNS[processed_mol.type_key] = columns
+    return columns
+
+
+def _augment_each(
+    pos: list[np.ndarray], mask: list[np.ndarray]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``centre_random_augmentation`` of every conformer, concatenated over atoms.
+
+    Bit-equal to calling it per conformer: the draws stay one call each, in conformer order
+    (torch's small draws are not a prefix of one large draw), and the arithmetic is batched
+    over the conformers of equal atom count, which leaves each one's reductions as they were.
+    A conformer without a used atom (all NaN) is passed through and draws nothing.
+    """
+    sizes = np.array([len(m) for m in mask])
+    starts = np.cumsum(sizes) - sizes
+    move = np.array([bool(m.any()) for m in mask])
+    x = torch.from_numpy(np.concatenate(pos))
+    m = torch.from_numpy(np.concatenate(mask))
+    draws = [(torch.randn(4), torch.randn(3)) for _ in range(int(move.sum()))]
+    if not draws:
+        return x, m
+    quat, trans = (torch.stack(d) for d in zip(*draws))
+    rots = quat_to_rot(quat / torch.linalg.norm(quat, dim=-1, keepdim=True))
+    draw_of = np.cumsum(move) - 1
+    for n in np.unique(sizes[move]):
+        which = np.flatnonzero(move & (sizes == n))
+        rows = torch.from_numpy(starts[which][:, None] + np.arange(n))
+        k = torch.from_numpy(draw_of[which])
+        xl, atom_mask = x[rows], m[rows][..., None]
+        mean = torch.sum(xl * atom_mask, dim=-2, keepdim=True) / torch.sum(
+            atom_mask, dim=-2, keepdim=True)
+        x[rows] = ((xl - mean) @ rots[k].transpose(-1, -2) + trans[k][:, None, :]) * atom_mask
+    return x, m
 
 
 @log_runtime_memory(runtime_dict_key="runtime-ref-conf-feat")
@@ -87,67 +149,21 @@ def featurize_reference_conformers_of3(
         ref_space_uid_to_perm = {}
 
     for mol_idx, processed_mol in enumerate(processed_ref_mol_list):
-        mol = processed_mol.mol
-        in_crop_mask = processed_mol.in_crop_mask
         permutations = processed_mol.permutations
 
-        conf = mol.GetConformer()
-
-        # Intermediate for this conformer's coordinates so that we can jointly apply a
-        # random translation & rotation after collecting the coordinates
-        mol_ref_pos = []
-        mol_ref_mask = []
-
         # Featurize the parts of the molecule that ended up in the selected crop
-        for atom, mask in zip(mol.GetAtoms(), in_crop_mask, strict=True):
-            # Skip atom not in crop
-            if mask == 0:
-                continue
+        crop = np.asarray(processed_mol.in_crop_mask) != 0
+        element, charge, chars, used = _atom_columns(processed_mol)
+        ref_element.append(element[crop])
+        ref_charge.append(charge[crop])
+        ref_atom_name_chars.append(chars[crop])
+        # ID for each unique conformer instance
+        ref_space_uid.append(np.full(int(crop.sum()), mol_idx, np.int32))
 
-            # Intermediate reference coordinates (without random rotation & translation)
-            coords = conf.GetAtomPosition(atom.GetIdx())
-            mol_ref_mask.append(int(atom.GetBoolProp("annot_used_atom_mask")))
-            # Avoid passing RDKit Point3D objects directly into torch.tensor(),
-            # which can segfault in some RDKit/PyTorch builds.
-            mol_ref_pos.append((coords.x, coords.y, coords.z))
-
-            # Atom elements (0-indexed)
-            element_symbol = atom.GetSymbol()
-
-            # Unknown atom type, assign to last bin (118)
-            if element_symbol == "R":
-                ref_element.append(118)
-            else:
-                ref_element.append(PERIODIC_TABLE.GetAtomicNumber(element_symbol) - 1)
-
-            # TODO: check whether pdbeccdutils sets this correctly for charged amino
-            # acids
-            # Charges
-            ref_charge.append(atom.GetFormalCharge())
-
-            # ID for each unique conformer instance
-            ref_space_uid.append(mol_idx)
-
-            # Encoding of atom names
-            atom_name_padded = atom.GetProp("annot_atom_name").ljust(4)
-            chars = []
-            for char in atom_name_padded:
-                chars.append(ord(char) - 32)
-            ref_atom_name_chars.append(chars)
-
-        mol_ref_mask = torch.tensor(mol_ref_mask, dtype=torch.int32)
-        mol_ref_pos = torch.tensor(mol_ref_pos, dtype=torch.float32)
-
-        if torch.any(mol_ref_mask):
-            # Apply random translation & rotation to reference coordinates
-            final_ref_pos = centre_random_augmentation(mol_ref_pos, mol_ref_mask)
-
-            ref_pos.append(final_ref_pos)
-            ref_mask.append(mol_ref_mask)
-        else:
-            # If all-NaN conformer, skip random augmentation
-            ref_pos.append(mol_ref_pos)
-            ref_mask.append(mol_ref_mask)
+        # Coordinates, before each conformer's joint random translation & rotation
+        positions = processed_mol.mol.GetConformer().GetPositions()
+        ref_pos.append(positions[crop].astype(np.float32))
+        ref_mask.append(used[crop])
 
         # Append mapping of each unique conformer instance to its permutations
         if add_ref_space_uid_to_perm:
@@ -155,18 +171,17 @@ def featurize_reference_conformers_of3(
                 permutations, dtype=torch.int32
             )
 
-    ref_pos = torch.concat(ref_pos)
-    ref_mask = torch.concat(ref_mask)
+    ref_pos, ref_mask = _augment_each(ref_pos, ref_mask)
 
     # DISCREPANCY TO SI: We set the maximum atomic number to 118, not 128, which is the
     # largest known atomic number, and add an additional bin for unknown elements
-    ref_element = F.one_hot(torch.tensor(ref_element), 119).to(torch.int32)
+    ref_element = F.one_hot(torch.from_numpy(np.concatenate(ref_element)), 119).to(torch.int32)
 
-    ref_charge = torch.tensor(ref_charge, dtype=torch.float32)
-    ref_atom_name_chars = F.one_hot(torch.tensor(ref_atom_name_chars), 64).to(
+    ref_charge = torch.from_numpy(np.concatenate(ref_charge))
+    ref_atom_name_chars = F.one_hot(torch.from_numpy(np.concatenate(ref_atom_name_chars)), 64).to(
         torch.int32
     )
-    ref_space_uid = torch.tensor(ref_space_uid, dtype=torch.int32)
+    ref_space_uid = torch.from_numpy(np.concatenate(ref_space_uid))
 
     output_features = {
         "ref_pos": ref_pos,

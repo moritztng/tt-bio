@@ -47,6 +47,7 @@ from tt_bio._vendor.openfold3.core.data.primitives.structure.component import (
     BiotiteCCDWrapper,
 )
 from tt_bio._vendor.openfold3.core.data.primitives.structure.query import (
+    resolve_reference_mols,
     structure_with_ref_mols_from_query,
 )
 from tt_bio._vendor.openfold3.core.data.primitives.structure.tokenization import (
@@ -244,7 +245,7 @@ def _atom_index(atom_array, cid, res, atom) -> int:
 
 def _get_structure_with_ref_mols(query: Query, bonds=None):
     atom_array, processed_reference_molecules = structure_with_ref_mols_from_query(
-        query=query
+        query=query, defer=True
     )
     # A user `bond` joins the two atoms BEFORE tokenization, which is where upstream reads
     # the bond graph: tokenize_atom_array atomizes a residue that makes a non-peptide bond
@@ -408,11 +409,7 @@ def build_openfold3_features(
         is_gt=False,
         add_perm_features=False,
     )
-    reference_conformer_features = featurize_reference_conformers_of3(
-        processed_ref_mol_list=processed_reference_molecules,
-        add_ref_space_uid_to_perm=False,
-    )
-    features.update(structure_features | reference_conformer_features)
+    features.update(structure_features)
     if cyclic:
         # `cyclic: true` -> upstream's relpos wrap (relpos_complex reads cyclic_mask), the
         # same cyclic offset RF3 applies. Absent, relpos is untouched.
@@ -521,5 +518,10 @@ def build_openfold3_features(
             n_bins=template_settings.distogram.n_bins,
         )
     )
-
+    # Last, because the conformers compute in worker processes beside everything above. Nothing
+    # in between draws from torch's RNG, which places the conformers, or from python's.
+    features.update(featurize_reference_conformers_of3(
+        processed_ref_mol_list=resolve_reference_mols(processed_reference_molecules),
+        add_ref_space_uid_to_perm=False,
+    ))
     return features

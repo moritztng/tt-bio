@@ -21,6 +21,7 @@ import contextlib
 import dataclasses
 import logging
 import os
+import pickle
 import random
 import threading
 import time
@@ -33,6 +34,7 @@ import biotite.structure as struc
 import numpy as np
 from biotite.interface.rdkit import from_mol, to_mol
 from biotite.structure import AtomArray
+from biotite.structure.bonds import _connect_inter_residue
 from rdkit import Chem
 
 from tt_bio._vendor.openfold3.core.data.pipelines.sample_processing.conformer import (
@@ -138,6 +140,76 @@ def atom_array_from_ccd_code(
         )
 
     return res_array
+
+
+class _ResidueType(NamedTuple):
+    """What every polymer residue of one CCD type shares (see ``_residue_type``)."""
+
+    heavy: AtomArray      # hydrogen-free, leaving atoms included: the reference conformer's atoms
+    kept: AtomArray       # without the leaving atoms and without bonds: the structure's atoms
+    bonds: np.ndarray     # [n_bond, 3] intra-residue bonds of ``kept``
+    has_leaving: bool
+    blob: bytes           # ``heavy`` pickled: what a job ships to a worker process
+
+
+@lru_cache(maxsize=500)
+def _residue_type(
+    ccd_code: str, leaving_atoms: tuple[str, ...], molecule_type: MoleculeType
+) -> _ResidueType:
+    """A polymer residue type's atoms and bonds, built once per process.
+
+    They depend on the CCD entry alone: only ``res_id`` and ``chain_id`` differ between two
+    residues of a type. Read only; ``_residue_array`` hands out a residue's own copy.
+    """
+    heavy = atom_array_from_ccd_code(ccd_code, chain_id="", molecule_type=molecule_type)
+    leaving = np.isin(heavy.atom_name, leaving_atoms)
+    kept = heavy[~leaving]
+    bonds = struc.connect_via_residue_names(kept, inter_residue=False).as_array()
+    kept.bonds = None
+    return _ResidueType(heavy, kept, bonds, bool(leaving.any()), pickle.dumps(heavy))
+
+
+# A worker process reads a type's atoms from the job, never from the CCD: loading that takes each
+# worker over a second and its own copy of the dictionary.
+_unpickled_residue = lru_cache(maxsize=500)(pickle.loads)
+
+
+def _residue_array(heavy: AtomArray, chain_id: str, res_id: int) -> AtomArray:
+    """``atom_array_from_ccd_code`` of a polymer residue, from its type's ``heavy``."""
+    arr = heavy.copy()
+    arr.res_id[:] = res_id
+    arr.chain_id[:] = chain_id
+    return arr
+
+
+def _tile(sizes: np.ndarray, which: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rows of a concatenated per-type table that spell out residues of types ``which``.
+
+    ``sizes`` is each type's row count. Returns (row index, row count per residue).
+    """
+    n = sizes[which]
+    starts = (np.cumsum(sizes) - sizes)[which]
+    return np.arange(n.sum()) + np.repeat(starts - (np.cumsum(n) - n), n), n
+
+
+def _polymer_atom_array(types: list[_ResidueType], which: np.ndarray, chain_id: str) -> AtomArray:
+    """The polymer whose residue i (numbered from 1) is of type ``types[which[i]]``.
+
+    Equal to concatenating the residues' arrays and calling
+    ``connect_via_residue_names`` on the result, without a per-residue array or bond loop.
+    """
+    rows, n_atoms = _tile(np.array([len(t.kept) for t in types]), which)
+    atom_array = struc.concatenate([t.kept for t in types])[rows]
+    atom_array.res_id[:] = np.repeat(np.arange(1, len(which) + 1), n_atoms)
+    atom_array.chain_id[:] = chain_id
+
+    first_atom = np.cumsum(n_atoms) - n_atoms
+    rows, n_bonds = _tile(np.array([len(t.bonds) for t in types]), which)
+    bonds = np.concatenate([t.bonds for t in types])[rows]
+    bonds[:, :2] += np.repeat(first_atom, n_bonds)[:, None].astype(bonds.dtype)
+    atom_array.bonds = struc.BondList(len(atom_array), bonds).merge(
+        _connect_inter_residue(atom_array, struc.get_residue_starts(atom_array, add_exclusive_stop=True)))
+    return atom_array
 
 
 def atom_array_from_mol(
@@ -252,10 +324,11 @@ os.register_at_fork(after_in_child=_drop_conformer_pool)
 def _template_job(chunk):
     """Reference molecules of a chunk of residues, in a worker process, from type templates."""
     out = []
-    for seed, arr, leaving, key in chunk:
+    for seed, blob, chain_id, res_id, leaving, key in chunk:
         conformer_mod.pool_seed(seed)
+        arr = _residue_array(_unpickled_residue(blob), chain_id, res_id)
         out.append(_processed_reference_molecule_from_template(
-            _reference_mol_template(arr, key), arr, leaving))
+            _reference_mol_template(arr, key), arr, leaving, key))
     return out
 
 
@@ -371,16 +444,22 @@ class _PooledReferenceMolecules:
         self.procs = (not building_in_background()
                       and CONFORMER_PROCS > 1 and start_conformer_processes())
 
-    def add(self, arr, leaving, key):
+    def add(self, residue_type, chain_id, res_id, leaving, key):
         seed = random.randint(0, 10**9)
-        self.jobs.append((arr, leaving, key))
+        self.jobs.append((residue_type.heavy, chain_id, res_id, leaving, key))
         self.seeds.append(seed)
         if key is None:
             self.procs = False
         if self.procs:
-            self.pending.append((seed, arr, leaving, key))
+            self.pending.append((seed, residue_type.blob, chain_id, res_id, leaving, key))
             if len(self.pending) == self.CHUNK:
                 self._flush()
+
+    def running(self) -> bool:
+        """Submit what is left; whether every job is with the worker processes, off this GIL."""
+        if self.procs and self.pending:
+            self._flush()
+        return self.procs
 
     def _flush(self):
         global _CONFORMER_PROCS_POOL
@@ -407,10 +486,11 @@ class _PooledReferenceMolecules:
 
         def one(i):
             conformer_mod.pool_seed(self.seeds[i])
-            arr, leaving, key = self.jobs[i]
+            heavy, chain_id, res_id, leaving, key = self.jobs[i]
+            arr = _residue_array(heavy, chain_id, res_id)
             if key is not None:
                 return _processed_reference_molecule_from_template(
-                    _reference_mol_template(arr, key), arr, leaving)
+                    _reference_mol_template(arr, key), arr, leaving, key)
             return processed_reference_molecule_from_atom_array(arr, atoms_to_mask=leaving)
 
         if building_in_background():
@@ -419,6 +499,12 @@ class _PooledReferenceMolecules:
             _CONFORMER_POOL = ThreadPoolExecutor(max_workers=CONFORMER_THREADS,
                                                  thread_name_prefix="of3-conformer")
         return list(_CONFORMER_POOL.map(one, range(len(self.jobs))))
+
+
+def resolve_reference_mols(mols: list) -> list[ProcessedReferenceMolecule]:
+    """Wait for the reference molecules a ``defer=True`` build left with the workers."""
+    return [m for part in mols
+            for m in (part.results() if isinstance(part, _PooledReferenceMolecules) else [part])]
 
 
 # One reference conformer per residue TYPE instead of one per residue. A 512-residue
@@ -480,9 +566,12 @@ def _reference_mol_template(atom_array: struc.AtomArray, key) -> Chem.Mol:
 
 
 def _processed_reference_molecule_from_template(
-    template: Chem.Mol, atom_array: struc.AtomArray, atoms_to_mask: Iterable[str]
+    template: Chem.Mol, atom_array: struc.AtomArray, atoms_to_mask: Iterable[str], key
 ) -> ProcessedReferenceMolecule:
-    """``processed_reference_molecule_from_atom_array`` on a copy of the type template."""
+    """``processed_reference_molecule_from_atom_array`` on a copy of the type template.
+
+    The result names its type (``type_key``), so the featurizer reads the columns that
+    every residue of the type shares once."""
     atom_mask = ~np.isin(atom_array.atom_name, atoms_to_mask)
     mol = Chem.Mol(template)
     res_id = atom_array.res_id[0].item()
@@ -492,11 +581,13 @@ def _processed_reference_molecule_from_template(
         info.SetResidueNumber(res_id)
         info.SetChainId(chain_id)
         atom.SetMonomerInfo(info)
-    return processed_reference_molecule_from_mol(
+    ref = processed_reference_molecule_from_mol(
         mol=mol,
         atom_names=atom_array.atom_name,
         atom_mask=atom_mask,
     )
+    ref.type_key = key
+    return ref
 
 
 def processed_reference_molecule_from_atom_array(
@@ -613,6 +704,7 @@ def structure_with_ref_mols_from_sequence(
     poly_type: MoleculeType,
     chain_id: str,
     non_canonical_residues: dict[int, str] | None = None,
+    defer: bool = False,
 ) -> StructureWithReferenceMolecules:
     """Builds an AtomArray and processed reference molecules from a sequence.
 
@@ -632,6 +724,9 @@ def structure_with_ref_mols_from_sequence(
         non_canonical_residues (dict[int, str] | None):
             A dictionary mapping residue IDs to non-canonical residue names. Defaults to
             None.
+        defer (bool):
+            Do not wait for conformers the worker processes are computing; the caller
+            passes the returned molecules through ``resolve_reference_mols``.
 
     Returns:
         StructureWithReferenceMolecules:
@@ -656,7 +751,8 @@ def structure_with_ref_mols_from_sequence(
     unk_res = MOLECULE_TYPE_TO_UKNOWN_RESIDUES_3[poly_type]
     base_leaving_atoms = MOLECULE_TYPE_TO_LEAVING_ATOMS[poly_type]
 
-    res_arrays = []
+    types: dict[tuple, int] = {}   # (CCD code, leaving atoms) -> index of the residue type
+    which = []                     # each residue's type
     processed_reference_mols = []
     pool_jobs = _PooledReferenceMolecules() if CONFORMER_THREADS > 0 and not REF_MOL_MEMO else None
 
@@ -688,46 +784,37 @@ def structure_with_ref_mols_from_sequence(
                 )
                 resname_3 = unk_res
 
-        # Construct atom array for the residue
-        res_array = atom_array_from_ccd_code(
-            resname_3,
-            chain_id=chain_id,
-            res_id=res_id,
-            molecule_type=poly_type,
-        )
+        # The residue's type carries its atoms and bonds; the array is assembled below
+        leaving_atoms = tuple(leaving_atoms)
+        type_id = (resname_3, leaving_atoms)
+        which.append(types.setdefault(type_id, len(types)))
+        residue_type = _residue_type(resname_3, leaving_atoms, poly_type)
 
         # Parse into RDKit mol and compute conformer
         if pool_jobs is not None:
             # The type's template is built where the job runs (and cached there), so a
             # process job ships its key, not a Mol.
-            pool_jobs.add(res_array, leaving_atoms,
+            pool_jobs.add(residue_type, chain_id, res_id, leaving_atoms,
                           (resname_3, poly_type) if REF_MOL_TEMPLATES else None)
         else:
+            res_array = _residue_array(residue_type.heavy, chain_id, res_id)
             if REF_MOL_MEMO:
                 processed_ref_mol = _memo_processed_reference_molecule(
-                    res_array, leaving_atoms,
-                    (resname_3, tuple(leaving_atoms), poly_type))
+                    res_array, leaving_atoms, (resname_3, leaving_atoms, poly_type))
             else:
                 processed_ref_mol = processed_reference_molecule_from_atom_array(
                     res_array, atoms_to_mask=leaving_atoms
                 )
             processed_reference_mols.append(processed_ref_mol)
 
-        # Remove the leaving atoms from the atom array
-        leaving_atom_mask = np.isin(res_array.atom_name, leaving_atoms)
-        if not leaving_atom_mask.any():
+        if not residue_type.has_leaving:
             logger.warning(
                 f"Residue {resname_3} at position {res_id} has no leaving atoms to "
                 "remove. This could cause issues with incorrect polymer linkage."
             )
-        res_arrays.append(res_array[~leaving_atom_mask])
 
-    # One concatenation instead of `atom_array += res_array` per residue, which copied the
-    # growing array every time (quadratic in the chain length).
-    atom_array = struc.concatenate(res_arrays)
-
-    # Auto-connect bonds
-    atom_array.bonds = struc.connect_via_residue_names(atom_array)
+    atom_array = _polymer_atom_array(
+        [_residue_type(*t, poly_type) for t in types], np.array(which), chain_id)
 
     # Force coordinates to 0 for consistency
     atom_array.coord[:] = 0.0
@@ -735,7 +822,8 @@ def structure_with_ref_mols_from_sequence(
     # Process jobs already run beside the loop; thread jobs start only now, because threads
     # overlapping the loop fought it for the GIL and made the build 0.1 s slower on pc.
     if pool_jobs is not None:
-        processed_reference_mols = pool_jobs.results()
+        processed_reference_mols = (
+            [pool_jobs] if defer and pool_jobs.running() else pool_jobs.results())
     return StructureWithReferenceMolecules(
         atom_array=atom_array,
         processed_reference_mols=processed_reference_mols,
@@ -856,7 +944,9 @@ def structure_with_ref_mol_from_smiles(
     )
 
 
-def structure_with_ref_mols_from_query(query: Query) -> StructureWithReferenceMolecules:
+def structure_with_ref_mols_from_query(
+    query: Query, defer: bool = False
+) -> StructureWithReferenceMolecules:
     """Builds an AtomArray and processed reference molecules from a Query object.
 
     Parses the Query object into a full AtomArray and processed reference molecules
@@ -872,6 +962,9 @@ def structure_with_ref_mols_from_query(query: Query) -> StructureWithReferenceMo
     Args:
         query (Query):
             The Query object containing the chains to construct the structure from.
+        defer (bool):
+            As in ``structure_with_ref_mols_from_sequence``. Every chain's conformers then
+            compute at once, beside whatever the caller does next.
 
     Returns:
         StructureWithReferenceMolecules:
@@ -920,6 +1013,7 @@ def structure_with_ref_mols_from_query(query: Query) -> StructureWithReferenceMo
                             poly_type=chain.molecule_type,
                             chain_id=chain_id,
                             non_canonical_residues=chain.non_canonical_residues,
+                            defer=defer,
                         )
                     )
                     representation = chain.sequence
