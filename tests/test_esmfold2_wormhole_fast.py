@@ -59,6 +59,8 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     assert "ws_resid" in fast_set and fast_set.count("trimul_gin_hifi2") == 1
     assert ("ws_lofi" in fast_set) is not wormhole and "ws_lofi" not in normal_set
     assert "trimul_b8in" in fast_set and "trimul_b8in" not in normal_set
+    # pair_bfp8z (z8 trunk) is --fast only on both archs; Wormhole normal stays bf16 z.
+    assert "pair_bfp8z" in fast_set and "pair_bfp8z" not in normal_set
     # trimul_x8 failed Wormhole's normal bar alone (gx8en); with pair_x8t it passes both bars there (gs).
     assert all((n in normal_set) is wormhole for n in ("trimul_x8", "pair_x8t"))
     assert all(n in fast_set for n in ("trimul_x8", "pair_x8t"))

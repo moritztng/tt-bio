@@ -2371,6 +2371,11 @@ _WH_FAST_EXTRA = (
     #   esmf_full (55f): PASS (dockq -0.0086, lddt +0.0030, plddt +0.0010, iptm -0.0144, docking 39->38/55, pose 0.735 vs 1.361 A).
     "+ef2_atom_a2t_relu+ef2_atom_gather_emb+ef2_atom_sparse_bmm+ef2_step_rm"
     "+t1_ln_nogb+trimul_t1_hrr+trimul_t1b8_near+trimul_ln_fused"
+    # spd-m-esmfold-8 z8_ptpbprec: the FoldingTrunk carries z in bfloat8_b on WH --fast (BH's pair_bfp8z path,
+    # 48-block trunk only) and C256_WH_CFG packs its bfp8 z out precise. 1000 MHz on .110, w121c/w124c ABBA n=4:
+    #   ef2f 512 7.655 -> 7.382 s (-3.6%), esmf 512 12.693 -> 12.227 s (-3.7%), ef2f 1280 46.709 -> 45.239 s (-3.1%).
+    #   w125 fast-bar grade (28VJ/9LV4/9W89 x seeds 101-104): PASS both models (pLDDT -0.020 / -0.012).
+    "+pair_bfp8z"
 )
 # lm_sdpa_stock keeps the LM's stock SDPA over the full mask on both arches (esmc._key_lens, shsdpa elsewhere);
 # lm_ln_stock its ttnn.layer_norm where ESMC runs ln_split (esmc._ln).
