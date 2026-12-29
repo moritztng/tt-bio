@@ -766,6 +766,42 @@ def test_a_pool_job_that_vanished_before_starting_is_queued_again(tmp_path, monk
     assert rc == 0 and seen == ["lost"] and "queueing it again" in log and log.count("# queued") == 1
 
 
+@pytest.mark.parametrize("leftover", ["running", "lent"])
+def test_a_retry_that_vanished_is_not_hidden_by_the_last_attempts_leftovers(tmp_path, monkeypatch, leftover):
+    """The pool keeps every attempt in running/, so attempt 1 of rel-146231960's leg was still there
+    when its retry vanished; a taken-back attempt leaves <job>.lent the same way."""
+    queue, h, leg, rdir = _vanish_setup(tmp_path, monkeypatch)
+    name = "0-gate-run1-ux_x"
+    if leftover == "running":
+        old = tmp_path / "running" / f"1228T0516Z-c21-{name}.sh"
+        old.parent.mkdir()
+        old.write_text("")
+        (old.parent / f"{old.name}.end").write_text("stale\n")
+    else:
+        old = queue / f"{name}.sh.lent"
+        old.write_text("")
+    os.utime(old, (time.time() - 3600,) * 2)
+    stop, seen = threading.Event(), []
+
+    def pool():
+        while not stop.is_set():
+            for j in queue.glob("*.sh"):
+                seen.append(j.name)
+                j.unlink()
+            time.sleep(0.01)
+    t = threading.Thread(target=pool)
+    t.start()
+    rcs = []
+    with open(tmp_path / "leg.log", "w") as f:
+        runner = threading.Thread(target=lambda: rcs.append(gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)),
+                                  daemon=True)
+        runner.start()
+        runner.join(20)
+        stop.set()
+        t.join()
+    assert rcs == [gf.WITHDRAWN] and seen == [f"{name}.sh"] * (gf.LOST_JOB_TRIES + 1)
+
+
 def test_a_pool_job_that_keeps_vanishing_is_taken_back_for_another_worker(tmp_path, monkeypatch):
     queue, h, leg, rdir = _vanish_setup(tmp_path, monkeypatch)
     stop = threading.Event()

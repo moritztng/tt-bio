@@ -1984,9 +1984,11 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
     # 0-byte job that pool.sh priced at 14400 s and so never started on a lent box). A short write is refused.
     body = pool_job(host, leg, rdir, name)
 
+    queued = f"{q(rdir)}/queued"     # touched at each queue write: an older running/ entry is another attempt's
+
     def queue_job():
         tmp = q(f"{job}.tmp")
-        return host.ssh(f"mkdir -p {q(rdir)} && rm -f {q(rdir)}/rc {q(rdir)}/boot && cat > {tmp} && "
+        return host.ssh(f"mkdir -p {q(rdir)} && rm -f {q(rdir)}/rc {q(rdir)}/boot {q(job)}.lent && touch {queued} && cat > {tmp} && "
                         f"{{ [ \"$(stat -c%s {tmp})\" = {len(body.encode())} ] || {{ rm -f {tmp}; echo 'short job write' >&2; exit 1; }}; }} && "
                         f"mv {tmp} {q(job)}",
                         input=body, capture_output=True, timeout=120)
@@ -2025,9 +2027,11 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
         try:
             r = host.ssh(f"cat {BOOT_ID}; echo \"$(cat {boot_f} 2>/dev/null)\"; "
                          f"[ -e {q(job)} ] && echo 0 || echo $(( $(date +%s) - $(stat -c %Y {q(rdir)}/leg.log 2>/dev/null || date +%s) )); "
-                         # a job gone from the queue that never started: no boot, no rc, no running/ entry, no .lent
-                         f"if [ ! -e {q(job)} ] && [ ! -e {q(job)}.lent ] && [ ! -s {boot_f} ] && [ ! -s {rc_f} ] && "
-                         f"! ls {q(running_dir)}/*-{q(name)}.sh >/dev/null 2>&1; then echo 1; else echo 0; fi; "
+                         # A job gone from the queue that never started: no boot, no rc, and no running/ entry of this
+                         # queue write. running/ keeps every past attempt, so any entry at all hid the loss.
+                         f"g=0; if [ ! -e {q(job)} ] && [ ! -s {boot_f} ] && [ ! -s {rc_f} ]; then g=1; "
+                         f"for e in {q(running_dir)}/*-{q(name)}.sh; do [ -e \"$e\" ] && ! [ {queued} -nt \"$e\" ] && g=0; done; "
+                         f"fi; echo $g; "
                          f"if [ -s {rc_f} ]; then sleep {REQUEUE_GRACE_S}; "
                          f"if [ -e {q(job)} ] && ! [ {rc_f} -nt {q(job)} ]; then rm -f {rc_f}; echo {REQUEUED}; else cat {rc_f}; fi; "
                          f"else echo; fi; "
