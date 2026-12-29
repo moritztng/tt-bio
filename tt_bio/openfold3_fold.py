@@ -1631,7 +1631,8 @@ class OpenFold3(Module):
             atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
             token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
             n_tok_pad=n_tok_pad,
-            cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"))
+            cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"),
+            pm_d=dm_aux_host.get("pm_d"), mb_d=dm_aux_host.get("mb_d"))
 
         dram_peak("of3 diffusion entry")
         noise_schedule = create_noise_schedule(no_rollout_steps, **self.ns_cfg)

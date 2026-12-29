@@ -1465,6 +1465,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     import numpy as np
     import torch as _torch
 
+    from tt_bio import openfold3_host_prep as _hp
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
@@ -1483,14 +1484,31 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), dev)
     if getattr(model, "input_atom_transformer", None) is None:
         model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
-    ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
-                                model.input_atom_transformer)
+    rafe_sd = _sub(
+        model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
+    compact = None
+    if (env_flag("TT_BIO_OF3_COMPACT_APC_SINGLE", _hp.COMPACT_APC_SINGLE)
+            and not env_flag(DEVICE_REF_ATOM, False)):
+        singles = _hp.ref_atom_single_inputs(host.features)
+        compact = _hp.prep_input_atom_encoder_compact(
+            model.sd, host.features, host.aux, precomputed_singles=singles)
+    dm_compact = {}
+    if compact is not None:
+        ais, dm_aux_list = _hp.exec_input_atom_encoder_many(
+            dev, model.ckc, model.sd, [compact], [host.aux],
+            model.input_atom_transformer, want_dm_aux=True)
+        ai = ais[0]
+        dm_compact = dict(dm_aux_list[0], cl0=_hp.ref_atom_embed_singles(rafe_sd, singles))
+    else:
+        ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
+                                    model.input_atom_transformer)
     s_input = _torch.cat(
         [ai, host.features["restype"], host.features["profile"],
          host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
-    rafe_sd = _sub(
-        model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
-    if env_flag(DEVICE_REF_ATOM, False):
+    if compact is not None:
+        cl0, plm0 = None, None
+        cl0_d, plm0_d = None, None
+    elif env_flag(DEVICE_REF_ATOM, False):
         cl0, plm0 = None, None
         cl0_d, plm0_d = ref_atom_embed_device(
             model.ckc, rafe_sd, host.features, host.aux["atom_mask"], n_pad=host.aux["NP"])
@@ -1504,6 +1522,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         zij_mask=host.aux["zij_mask"], key_block_idxs=host.aux["key_block_idxs"],
         invalid_mask=host.aux["invalid_mask"], mask_trunked=host.aux["mask_trunked"],
         atom_to_token_mean=host.aux["atom_to_token_mean"], nb=host.aux["nb"], NP=host.aux["NP"])
+    dm_aux_host.update(dm_compact)
     ca_mask = host.aux["ca_mask"]
     atom_to_token = host.aux["atom_to_token_index"].long()
     polymer_token = (host.features["is_protein"] | host.features["is_rna"]

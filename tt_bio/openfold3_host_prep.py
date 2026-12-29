@@ -256,6 +256,8 @@ def _lin(x: torch.Tensor, w: dict, name: str) -> torch.Tensor:
 # names in `perf/of3t_readable_mass/READABLE_MASS.json`.
 DEVICE_REF_ATOM = "TT_BIO_OF3_DEVICE_REFATOM"
 COMPACT_APC = False
+# Single folds take the compact device path too (builds both pair embeddings on the card).
+COMPACT_APC_SINGLE = False
 DEV_LQ = False
 
 
@@ -880,7 +882,8 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
     Runs one ``[B, NP, 128]`` ``input_atom_transformer`` forward + one host readback
     instead of B sequential calls + B syncs. Falls back per-fold if shapes differ."""
     B = len(preppeds)
-    if B <= 1 or env_flag(DEVICE_REF_ATOM, False):
+    compact = bool(preppeds) and preppeds[0].get("compact_apc")
+    if (B <= 1 and not compact) or env_flag(DEVICE_REF_ATOM, False):
         return [exec_input_atom_encoder(dev, compute_kernel_config, sd, p, a, at=at)
                 for p, a in zip(preppeds, auxs)]
     NP, nb = auxs[0]["NP"], auxs[0]["nb"]
