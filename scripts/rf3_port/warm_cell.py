@@ -9,7 +9,7 @@ fixtures in an order that fills the program cache, then folds the FIRST size aga
 are reported per fold: whether it completed, and, for the repeat, how far it moved from the
 first fold of the same input (a cache that corrupts or starves a later fold shows there).
 
-Usage: warm_cell.py --sizes 640,1088,256,896,512,768 --out report.json
+Usage: warm_cell.py --sizes 640,256,896,512,768,1088 --out report.json
 The verdict (`warm_failures`) is a pure function so tests/test_rf3_warm_gate.py runs it card-free.
 """
 from __future__ import annotations
@@ -55,7 +55,7 @@ def _ca(cif: Path):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sizes", default="640,1088,256,896,512,768")
+    ap.add_argument("--sizes", default="640,256,896,512,768,1088")
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
