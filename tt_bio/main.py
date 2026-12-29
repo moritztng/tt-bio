@@ -909,7 +909,9 @@ def search_boltz2_msas(prot, target_id, msa_dir, *, use_msa, msa_db_path, use_en
                 )
 
         if pdir is not None:
-            single_flight(pdir.parent, [pdir.name],
+            # Its own key: compute_msa runs the paired search inside this one, and that takes the
+            # lock named pdir.name. A flock is per open file, so sharing the name hung every heteromer.
+            single_flight(pdir.parent, [f"{pdir.name}.csv"],
                           lambda _: not all(cached(pdir / f"{h}.csv") for h in prot), search)
         else:
             single_flight(msa_dir, to_gen, lambda h: not cached(msa_dir / f"{h}.a3m")

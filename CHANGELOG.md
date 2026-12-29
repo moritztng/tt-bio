@@ -5,6 +5,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Fixed
+- **Boltz-2 complexes with `--use_msa_server` no longer hang before folding.** The complex's MSA search held the
+  paired-MSA lock and then waited for it again, so any input with two or more distinct protein chains and no
+  cached MSA never finished. Present since the shared search landed on 2026-11-13, including 0.63.0. Local
+  databases (`--msa_db_path`) and single-chain inputs were not affected.
+
 ## [0.63.0] - 2026-12-23
 
 ### Added
