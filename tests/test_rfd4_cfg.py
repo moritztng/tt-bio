@@ -44,6 +44,7 @@ class _StubGlue:
     condition_on_recycle_remaining = False
     pair_split = None
     seq_split = None
+    pair_init_on_card = False
 
     def __init__(self, s0, z0, c0, d_latent: int = 4):
         self._s0, self._z0, self._c0 = s0, z0, c0
@@ -62,6 +63,18 @@ class _StubGlue:
         s = self._s0.expand(b, -1, -1).clone()
         if pair_constant is None:
             return s, self._z0.expand(b, -1, -1, -1).clone()
+        if self.pair_init_on_card:
+            # What `PairSplit.inputs` hands back when `rfd4_pair_init` runs on the card:
+            # no bins and no scale, the CA coords and the mask instead.
+            return s, PairInputs(
+                constant=pair_constant,
+                bins=None,
+                scale=None,
+                gamma=torch.ones(b, self._z0.shape[-1], dtype=torch.float32),
+                beta=torch.zeros(b, self._z0.shape[-1], dtype=torch.float32),
+                coords=batch["x_t"]["bb_ca"],
+                mask=batch["padding_mask"],
+            )
         return s, PairInputs(
             constant=pair_constant,
             bins=torch.zeros(b, s.shape[1], s.shape[1], dtype=torch.long),
@@ -481,3 +494,48 @@ def test_pl_ckpt_generic_custom_features_and_cfg(tmp_path: Path):
     for mode in ("bb_ca", "local_latents"):
         assert torch.allclose(out_abl[mode]["x_1"], out_u[mode]["x_1"], atol=1e-5)
 
+
+
+def test_cfg_packs_branches_when_the_card_builds_the_pair_from_coords():
+    """CFG with `rfd4_pair_init` on the card: the step carries coords and mask, not bins and scale.
+
+    The packer used to repeat `bins`/`scale` unconditionally and drop `coords`/`mask`, so every
+    guided run (`guidance_w`, per-channel weights, ablations) died on `None.repeat` the moment the
+    card built the pair. One branch per CFG pass has to carry whichever pair the step actually holds.
+    """
+    glue, batch, x_t, t, reg = _fixture(B=2, L=6, D=16, P=8, C=12)
+
+    class _CardPairSplit:
+        def constant(self, b):
+            return PairConstant(proj=torch.zeros(1, 6, 6, 8), scales=torch.ones(1, 6, 6, 2))
+
+        def modulation(self, b):
+            return torch.ones(b["padding_mask"].shape[0], 8), torch.zeros(b["padding_mask"].shape[0], 8)
+
+    glue.pair_split = _CardPairSplit()
+    glue.pair_init_on_card = True
+
+    seen: list[PairInputs] = []
+
+    class _CapturingTrunk(_NonlinearStubTrunk):
+        def __call__(self, s_init, z_init, conds, mask):
+            seen.append(z_init)
+            return super().__call__(s_init, z_init, conds, mask)
+
+    cfg = S.CFGSpec.from_args(guidance_w=2.0)
+    trunk = _CapturingTrunk(builds_pair=True)
+    net = N.FlowNetwork(glue, trunk, batch, conditioning=reg, cfg=cfg)
+    out = net(x_t, t, recycle_depth=1, step=0)
+
+    for mode in ("bb_ca", "local_latents"):
+        assert torch.isfinite(out[mode]["x_1"]).all()
+
+    assert seen, "the trunk never ran"
+    packed = seen[0]
+    assert packed.bins is None and packed.scale is None
+    # Two CFG branches (unconditional + conditioned) packed along the batch dim.
+    assert packed.coords is not None and packed.coords.shape[0] == 2 * x_t["bb_ca"].shape[0]
+    assert packed.mask is not None and packed.mask.shape[0] == 2 * x_t["bb_ca"].shape[0]
+    assert torch.equal(packed.coords[: x_t["bb_ca"].shape[0]], x_t["bb_ca"])
+    assert torch.equal(packed.coords[x_t["bb_ca"].shape[0] :], x_t["bb_ca"])
+    assert packed.gamma.shape[0] == 2 * x_t["bb_ca"].shape[0]
