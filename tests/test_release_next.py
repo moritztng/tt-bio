@@ -469,6 +469,29 @@ def test_a_waived_unrun_ladder_is_cut_without_a_record_run(tmp_path):
     assert rn.decide(tmp_path, gates, "main")["do"] == "CUT"
 
 
+def test_a_waived_ladder_without_a_baseline_for_its_card_type_owes_no_record_run(tmp_path):
+    """Gate e35f49f5b (12-29): g33's card type had no baseline, and its waived ladders made the train
+    re-record ten models on other card types. Real drift beside it is still re-recorded."""
+    git = _repo(tmp_path)
+    (tmp_path / "a.py").write_text("x = 2\n")
+    git("commit", "-qam", "staging1")
+    x = git("rev-parse", "HEAD")
+    gates = tmp_path / "gates"
+    g = _plan(gates, "gx", x, tmp_path)
+    (g / "none.log").write_text("    FAIL NO BASELINE for card type 'tt-galaxy-bh' in size_ladder_baseline.json\n")
+    (g / "drift.log").write_text("    FAIL n/1024 QKV: frac 0.000 -> 1.000 (started firing)\n"
+                                 "GATE FAIL — size-ladder drift vs the recorded baseline\n")
+    rows = [{"leg": "ladder:m@256-768", "arch": "bh", "verdict": "FAIL", "log": str(g / "none.log")}]
+    (g / "verdict.json").write_text(json.dumps({"pass": False, "results": rows}))
+    assert rn.decide(tmp_path, gates, "main")["do"] == "FIX"          # not waived: still blocks
+    (g / "WAIVE").write_text("ladder:m@256-768 bh  # card type has no baseline and left the fleet\n")
+    assert rn.decide(tmp_path, gates, "main")["do"] == "CUT"
+    rows.append({"leg": "ladder:n@896-1024", "arch": "wh", "verdict": "FAIL", "log": str(g / "drift.log")})
+    (g / "verdict.json").write_text(json.dumps({"pass": False, "results": rows}))
+    d = rn.decide(tmp_path, gates, "main")
+    assert (d["do"], d["models"]) == ("RECORD", ["n"])
+
+
 def test_a_failed_leg_whose_key_passed_since_stops_blocking(tmp_path, monkeypatch):
     """Gate 8b2f8acaa (10-13): ladder:boltz2 bh died on a card a previous leg left dirty; a partial
     run of the same key on a clean card filed the pass the verdict lacked."""

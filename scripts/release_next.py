@@ -147,6 +147,8 @@ def is_drift(line: str) -> bool:
 #: Every finding a ladder leg prints, the lever lines and the timing ones alike (`m 512->768: exponent ...`, `m per-rung
 #: base->run: ...`): matching only `m/<rung> LEVER:` lines let a slower rung ride along with real drift as drift.
 FINDING = re.compile(r"^\s+FAIL \S")
+#: The ladder's card type has no baseline at all: the leg compared nothing, so it says nothing about the model.
+NO_BASELINE = re.compile(r"^\s+FAIL NO BASELINE for card type ")
 
 
 def waivers(d: Path, gates: Path | None = None, repo: Path = REPO, ref: str = "origin/main") -> dict:
@@ -207,7 +209,10 @@ def failures(d: Path, waived: dict | None = None) -> tuple[list[str], list[str]]
         lines = [ln for ln in text.splitlines() if FINDING.match(ln)]
         # A waived UNRUN ladder has nothing to re-record: no card of its type ran (qb1 dark, 11-16), and
         # re-recording it would refold every model of the gate on the cards that did answer.
-        if r["leg"].startswith("ladder:") and (name in (waived or {}) and r.get("verdict") != "UNRUN" or (
+        # Nor has a waived ladder on a card type without a baseline: 17 such legs of the returned g33 made
+        # rel-e35f49f5b (12-29) owe ten models' records on three other card types, which could not fix them.
+        unmeasured = r.get("verdict") == "UNRUN" or bool(lines) and all(map(NO_BASELINE.match, lines))
+        if r["leg"].startswith("ladder:") and (name in (waived or {}) and not unmeasured or (
                 "size-ladder drift vs the recorded baseline" in text and lines and all(map(is_drift, lines)))):
             drift.add(r["leg"].split(":", 1)[1].split("@", 1)[0])
         elif name not in (waived or {}):
