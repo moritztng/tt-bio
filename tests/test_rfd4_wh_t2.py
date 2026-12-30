@@ -288,4 +288,3 @@ def test_t2pk_would_serve_single_def_and_wh_h3_m4(monkeypatch):
         monkeypatch.setattr(TT, "_t2_free_l1", lambda dev: 100_000)
         assert TT.t2pk_would_serve(1, 352, 8, 12, (8, 9), ttnn.bfloat8_b, g, resid,
                                    no_gb=True, check_free_l1=True, wdt=ttnn.bfloat8_b) is False
-

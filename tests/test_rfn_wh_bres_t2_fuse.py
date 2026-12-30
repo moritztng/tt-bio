@@ -315,5 +315,3 @@ def test_compact_tz_unlocks_persist_w_on_wh_352():
     pl_ta1_pw = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=True, ncores=72, b_chunk=1, persist_w=True)
     assert pl_ta1_pw["p1_total"] == 344_256
     assert pl_ta1_pw["total_l1"] == 1_149_024
-
-

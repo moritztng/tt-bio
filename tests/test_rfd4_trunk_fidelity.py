@@ -85,7 +85,7 @@ def test_pair_stream_fusions_are_wormhole_only(monkeypatch, wormhole):
         expected = TR.NORMAL_LEVERS | {"pair_block_lofi", "pair_block_lofi_h2", "rfd4_pair_init"}
         assert (TR.mode_levers() - wh_only - wh_psig_near - wh_both - {"mask_at_mix_z8"}
                 - TR.WH_TOKEN_LEVERS - TR.WH_T1_LEVERS - TR.WH_TOKBLOCK_LEVERS - TR.WH_T2_LEVERS
-                - TR.WH_T1_OR_LEVERS - TR.WH_T1_LUT2Z_LEVERS) == expected
+                - TR.WH_T1_OR_LEVERS - TR.WH_T1_LUT2Z_LEVERS - TR.WH_PWS_T1_LEVERS) == expected
         assert TR.WH_T1_LEVERS <= TR.mode_levers()
         assert TR.WH_T1_LUT2Z_LEVERS <= TR.mode_levers()
         assert TR.WH_T2_LEVERS <= TR.mode_levers()
