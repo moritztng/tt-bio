@@ -10,6 +10,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   paired-MSA lock and then waited for it again, so any input with two or more distinct protein chains and no
   cached MSA never finished. Present since the shared search landed on 2026-11-13, including 0.63.0. Local
   databases (`--msa_db_path`) and single-chain inputs were not affected.
+- **`cond_spec` on RFD4.** `--cond-spec` named a parser that did not exist: `tt_bio/rfd4/network.py`
+  imported `ConditioningSpec` from `tt_bio.conditioning`, so every run that passed one died at import
+  with `ImportError`, and JapanFold handed the engine a path to a written `cond_spec.yaml` while the
+  CLI documents `MOD:FN`. `ConditioningSpec` now exists, in a new stdlib-only `tt_bio/cond_spec.py`
+  (`from_yaml`, `from_json`, `from_dict`, `from_any`), and reads both forms: a spec file (YAML, JSON or
+  a mapping of channel name to kind and input width) and a `MOD:FN` factory. The same parser validates a
+  submitted `cond_spec` before a job is billed, because it imports nothing outside the standard library
+  (`tests/test_rfd4_cond_spec.py`).
 
 ## [0.63.1] - 2026-12-30
 

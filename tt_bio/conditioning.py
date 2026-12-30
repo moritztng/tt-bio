@@ -15,6 +15,7 @@ Design invariants:
 from __future__ import annotations
 
 import importlib
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Sequence, Tuple
 
@@ -24,50 +25,32 @@ __all__ = [
     "ChannelSpec",
     "ConditioningChannel",
     "ConditioningRegistry",
+    "ConditioningSpec",
+    "is_factory_spec",
+    "wire_conditioning",
     "load_registry",
     "developability_channels",
     "renal_clearance_channels",
 ]
 
-ChannelKind = Literal["sequence", "pair", "global"]
-TargetSlot = Literal["seq", "pair", "cond"]
-InitMode = Literal["zero", "normal", "xavier"]
-
-_DEFAULT_TARGET: Dict[ChannelKind, TargetSlot] = {
-    "sequence": "seq",
-    "pair": "pair",
-    "global": "cond",
-}
-
-_VALID_TARGETS: Dict[ChannelKind, Tuple[TargetSlot, ...]] = {
-    "sequence": ("seq", "cond"),
-    "pair": ("pair",),
-    "global": ("cond", "seq"),
-}
-
-
-@dataclass(frozen=True)
-class ChannelSpec:
-    """Immutable specification for a registered conditioning channel."""
-
-    name: str
-    kind: ChannelKind
-    in_dim: int
-    out_dim: Optional[int] = None
-    target: Optional[TargetSlot] = None
-    extractor: Optional[Callable[[dict], Any]] = None
-    bias: bool = True
-    init: InitMode = "zero"
-    scale: float = 1.0
-
-    def resolved_target(self) -> TargetSlot:
-        t = _DEFAULT_TARGET[self.kind] if self.target is None else self.target
-        if t not in _VALID_TARGETS[self.kind]:
-            raise ValueError(
-                f"Channel {self.name!r} of kind {self.kind!r} cannot target {t!r}; "
-                f"valid targets: {_VALID_TARGETS[self.kind]}"
-            )
-        return t
+# The declarative half lives in a stdlib-only module so the JapanFold API can ship and
+# import it without numpy or torch (deploy/aws/image.sh), and validate a submitted
+# cond_spec with the same parser the sampler will use. Re-exported here: this module
+# stays the one import site for conditioning.
+from tt_bio.cond_spec import (   # noqa: F401
+    ChannelKind,
+    TargetSlot,
+    InitMode,
+    ChannelSpec,
+    ConditioningSpec,
+    is_factory_spec,
+    _CHANNEL_KEYS,
+    _DEFAULT_TARGET,
+    _INIT_MODES,
+    _VALID_TARGETS,
+    _as_mapping,
+    _channel_from_entry,
+)
 
 
 class ConditioningChannel:
@@ -681,3 +664,18 @@ def renal_clearance_channels(init: InitMode = "zero") -> ConditioningRegistry:
         init=init,
     )
     return reg
+
+
+def wire_conditioning(conditioning: Any) -> Any:
+    """What a fleet run should put in its config for `conditioning`.
+
+    A `module.path:factory_fn` spec crosses as itself: the worker imports the module. A YAML
+    file, mapping or `ConditioningSpec` crosses as plain declarations, because a path on the
+    submitting host means nothing on a worker. Raises here, on the submitting host, if the
+    spec is unreadable or malformed, so the fleet is never asked to run a bad spec.
+    """
+    if conditioning is None:
+        return None
+    if is_factory_spec(conditioning):
+        return str(conditioning).strip()
+    return ConditioningSpec.from_any(conditioning).to_dict()
