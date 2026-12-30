@@ -629,13 +629,15 @@ MOL1_WH_G11 = frozenset({
     "trimul_bres_wh_dram", "trimul_t1_or",
     "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
 })
-# Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, 33 levers + _MOL1_WH_FAST_KNOBS, graded PASS on S11 and S512,
+# Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, 32 levers + _MOL1_WH_FAST_KNOBS, graded PASS on S11 and S512,
 # 44/44 paired folds each, 0 failed/non-finite, AICLK med 1000.0 MHz, state/whx/DDEV2-MOL1-W2.md):
 # - S512: warm med 130.22 -> 105.95 s (9TH6_512 105.38 s, 1.554x/1.562x vs pre-WHX fast 164.60 s),
 #   DockQ -0.0155, CA-lDDT +0.0010, TM -0.0081, pLDDT +0.0029, ipTM +0.0235, docking 32/44 -> 31/44.
 # - S11: warm med 192.43 -> 166.69 s, DockQ -0.0511, CA-lDDT -0.0042, TM -0.0097, pLDDT -0.0048, ipTM -0.0333.
+# dit_qkvg_sig is left out: with atom_dit_fuse it hung the S512 diffusion trace ("fetch queue wait" timeout);
+# removing either lever cured it in the bisect. Root cause unknown. The grades above include it.
 MOL1_WH_W2 = frozenset({
-    "atom_dit_fuse", "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_bf16", "dit_qkvg_sig",
+    "atom_dit_fuse", "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_bf16",
     "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4",
     "triatt_head_groups", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8",
     "triatt_tail_free", "triatt_tail_pg", "triatt_tail_wh_gpt", "triatt_tail_zt",
