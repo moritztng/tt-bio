@@ -2084,6 +2084,89 @@ def test_a_serving_galaxy_that_lends_no_chip_reads_as_paused(tmp_path, monkeypat
     assert not paused(gf.NONE_LENT_S)                 # no agent: an SPD box, its own pool rules
 
 
+def _serving_box(tmp_path, monkeypatch, recalled_ago=None, job="2-row-a.sh"):
+    """A serving box with no chip lent, on a host clock an hour ahead of the runner's, so a job queued now has
+    waited an hour there (a file's ctime cannot be set)."""
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "date").write_text(f"#!/bin/sh\necho $(($({shutil.which('date')} +%s) + 3600))\n")
+    for f in stub.iterdir():
+        f.chmod(0o755)
+    lend = tmp_path / "japanfold" / "state" / "agent" / "lend"
+    lend.mkdir(parents=True)
+    if recalled_ago is not None:
+        (lend / "0.recalled").write_text("0 pool\n")
+        at = time.time() + 3600 - recalled_ago
+        os.utime(lend / "0.recalled", (at, at))
+    (tmp_path / "spd" / "galaxy").mkdir(parents=True)
+    (tmp_path / "spd" / "galaxy" / "pool.sh").write_text("#!/bin/bash\nLEND_SKIP='(^|[-_])(openbind|openfold3|of3)'\n")
+    (tmp_path / "pool" / "queue").mkdir(parents=True)
+    if job:
+        (tmp_path / "pool" / "queue" / job).write_text("")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", f"{stub}:{os.environ['PATH']}")
+    return gf.Host("g107", {"arch": "wh", "card_type": "wh", "root": str(tmp_path), "ssh": "localhost",
+                            "pool": {"queue": str(tmp_path / "pool" / "queue")}}, "f" * 40)
+
+
+def _paused(h):
+    h.lend = (float("-inf"),) + h.lend[1:]
+    h.read_lend()
+    return h.lent(gf.Leg("ux:opendde", [], "ux"))
+
+
+def test_a_box_that_stopped_lending_long_ago_is_paused_on_the_first_read(tmp_path, monkeypatch):
+    """.107 on 2026-12-30 lent nothing from 09:02Z, and every new gate still queued WH legs there for 30 min."""
+    h = _serving_box(tmp_path, monkeypatch, recalled_ago=5400)
+    assert _paused(h)
+    assert h.lend[1] is None                             # the age is not a LEND-AT
+    lent = tmp_path / "japanfold" / "state" / "agent" / "lend" / "1.lent"
+    lent.write_text('{"node": "1", "recall_at": null}')
+    assert not _paused(h)
+    lent.unlink()
+    assert not _paused(h)                                # seen lending: the clock restarts now, not at old evidence
+
+
+def test_a_box_that_lent_a_chip_minutes_ago_keeps_the_rest_of_the_half_hour(tmp_path, monkeypatch):
+    h = _serving_box(tmp_path, monkeypatch, recalled_ago=600)
+    assert not _paused(h)
+    assert abs(time.time() - h.lend[4] - 600) < 30
+    h.lend = h.lend[:4] + (h.lend[4] - (gf.NONE_LENT_S - 600),) + h.lend[5:]
+    assert _paused(h)
+
+
+def test_a_pool_job_that_ran_lately_counts_as_a_lend(tmp_path, monkeypatch):
+    h = _serving_box(tmp_path, monkeypatch, recalled_ago=5400)
+    (tmp_path / "pool" / "running").mkdir()
+    at = time.time() + 3600 - 600
+    os.utime(tmp_path / "pool" / "running", (at, at))
+    assert not _paused(h)
+    assert abs(time.time() - h.lend[4] - 600) < 30
+
+
+def test_a_box_being_drained_for_the_pool_is_not_seeded_as_paused(tmp_path, monkeypatch):
+    h = _serving_box(tmp_path, monkeypatch, recalled_ago=5400)
+    (tmp_path / "glx").mkdir()
+    (tmp_path / "glx" / "LENDING").write_text("rel since 1794200760\n")
+    assert not _paused(h) and h.lend[4] is None
+
+
+@pytest.mark.parametrize("why", ["no stamp", "unreadable lend dir", "empty queue", "only LEND_SKIP jobs"])
+def test_a_box_without_evidence_starts_the_no_chip_clock_at_the_read(tmp_path, monkeypatch, why):
+    """Old stamps with nothing waiting are a healthy idle box: the agent lends only for queued jobs."""
+    h = _serving_box(tmp_path, monkeypatch, recalled_ago=None if why == "no stamp" else 5400,
+                     job={"empty queue": None, "only LEND_SKIP jobs": "2-row-openfold3.sh"}.get(why, "2-row-a.sh"))
+    lend = tmp_path / "japanfold" / "state" / "agent" / "lend"
+    if why == "unreadable lend dir":
+        lend.chmod(0)
+    try:
+        assert not _paused(h)
+        assert abs(time.time() - h.lend[4]) < 30
+    finally:
+        lend.chmod(0o755)
+
+
 def test_a_box_glx_elastic_is_draining_for_the_pool_keeps_its_legs(tmp_path, monkeypatch):
     """While glx_elastic drains a box it lends to a pool borrower, the agent is still up and lends no chip. That box is
     about to run every pool job, so it is neither paused nor in lend mode. rel-cc61bed92 (11-09): .110's drain for the

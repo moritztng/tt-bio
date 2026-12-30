@@ -267,6 +267,10 @@ LEND_AT = "~/spd/galaxy/LEND-AT"
 #: writes ~/glx/LENDING for that span. Such a box is about to run every pool job, so it reads as neither paused nor in
 #: lend mode. rel-cc61bed92 (11-09): .110 was drained for the gate's two whole-box WH legs, the drain read as "no chip
 #: lent", the legs were taken back to a serving box 6 min into it, and the lent box then sat at 0/32 for 17 min.
+#: A new runner does not start that half hour over: its first read seeds the clock from the box (`none_age`). On
+#: 2026-12-30 .107 lent nothing from 09:02Z, yet a gate at 10:34Z and another at 12:35Z each queued WH legs on it.
+#: An old recall stamp alone proves nothing: the agent lends only for queued pool jobs (lend/want), so a healthy box
+#: with an empty queue has old stamps too, and lends once a leg is queued. The seed needs a job that has waited.
 LENDING = '[ ! -e ~/glx/LENDING ] && '
 SERVING_NONE_LENT = (LENDING + '{ systemctl is-active -q "japanfold-agent@$USER" || { [ ! -e ~/glx/LENT ] && '
                      'systemctl is-enabled -q "japanfold-agent@$USER"; }; } 2>/dev/null && '
@@ -285,6 +289,21 @@ LEND_MODE = (LENDING + '{ systemctl is-active -q "japanfold-agent@$USER" || { [ 
              'sed -n \'s/.*"reserved_until": \\([0-9][0-9]*\\).*/RESERVED \\1/p\' ~/japanfold/state/agent/lend/*.lent '
              '2>/dev/null; } || :')
 LEND_READ_S = 300
+
+
+def none_age(queue: str) -> str:
+    """Host command that prints `NONEAGE <s>`: how long the box has had a pool job waiting with no chip recalled and
+    no job started or ended. That is the time since the latest of the newest lend/<umd>.recalled stamp, the mtime of
+    pool/running and the arrival (ctime, set by the rename into the queue) of the oldest queued job lend mode would
+    start. It prints nothing without both a stamp and such a job. An age, since host and runner clocks differ."""
+    q = shlex.quote(queue)
+    run = shlex.quote(str(Path(queue).parent / "running"))
+    return ("( r=$(stat -c %Y ~/japanfold/state/agent/lend/*.recalled | sort -n | tail -1); "
+            's=$(sed -n "s/^LEND_SKIP=\'\\(.*\\)\'$/\\1/p" ~/spd/galaxy/pool.sh); '
+            f'w=$(cd {q} && ls | grep "\\.sh$" | grep -vE "${{s:-^$}}" | xargs -r stat -c %Z | sort -n | head -1); '
+            f"p=$(stat -c %Y {run}); "
+            '[ -n "$r" ] && [ -n "$w" ] && '
+            'echo NONEAGE $(($(date +%s) - $(printf "%s\\n" "$r" "$w" "${p:-0}" | sort -n | tail -1))) ) 2>/dev/null; ')
 #: A feed window that books every card of a box is a timed whole-box run, and the box's CPU is part of its instrument:
 #: release legs on qb2's other cards voided 10 h of a timed whole-box run on 11-29. From QUIET_LEAD_S before such a window to
 #: its end no leg starts on that host, and none starts earlier that is expected to still run then. The feed's
@@ -1092,6 +1111,7 @@ class Host:
     quiet: tuple = ()      # (start, end) of each whole-box window not yet over, read with `lend`
     booked: tuple = ()     # (start, end, cards) of each window another row holds, read with `lend`
     load: float = 0.0      # 1-min loadavg per core, read with `lend`
+    seen: bool = False     # the pool has answered a read; only the first one seeds the no-chip clock
 
     def read_lend(self) -> None:
         """Refresh `lend` from the host's pool and `quiet` from its feed at most every LEND_READ_S."""
@@ -1104,16 +1124,21 @@ class Host:
         else:
             pause = shlex.quote(str(Path(self.cfg["pool"]["queue"]).parent / "PAUSE"))
             r = self.ssh(f"{QUIET}; {LOAD}; cat {LEND_AT} 2>/dev/null; echo; test -e {pause} && echo PAUSE; "
-                         f"{SERVING_NONE_LENT} && echo NONELENT; {LEND_MODE}", capture_output=True, timeout=120)
+                         f"{SERVING_NONE_LENT} && echo NONELENT; {none_age(self.cfg['pool']['queue'])}{LEND_MODE}",
+                         capture_output=True, timeout=120)
             if r.returncode not in (0, 1):
                 return
             lines = r.stdout.splitlines()
             skip = next((ln.split(" ", 1)[1] for ln in lines if ln.startswith("LENDSKIP ")), None)
             reserved = max((int(ln.split()[1]) for ln in lines if ln.startswith("RESERVED ")), default=None)
-            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ", "QUIET ", "BOOKED ", "LOAD ")) for w in ln.split()]
+            tagged = ("LENDSKIP ", "RESERVED ", "QUIET ", "BOOKED ", "LOAD ", "NONEAGE ")
+            words = [w for ln in lines if not ln.startswith(tagged) for w in ln.split()]
             at = next((int(w) for w in words if w.isdigit()), None)
             now = time.time()
-            none = (self.lend[4] or now) if "NONELENT" in words else None
+            age = next((int(ln.split()[1]) for ln in lines if ln.startswith("NONEAGE ")), 0)
+            since = self.lend[4] or (now if self.seen else now - max(0, age))
+            none = since if "NONELENT" in words else None
+            self.seen = True
             self.lend = (now, at, "PAUSE" in words, skip, none, reserved)
         if self.lend[0] > time.time() - LEND_READ_S:    # the read answered
             self.quiet = tuple((int(a), int(b)) for ln in r.stdout.splitlines() if ln.startswith("QUIET ")
