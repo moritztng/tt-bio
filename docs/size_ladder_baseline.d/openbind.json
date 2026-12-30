@@ -6533,13 +6533,14 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 8,
-                "declined": 8,
-                "frac": 0.5,
+                "served": 0,
+                "declined": 16,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:640x640x64": 8
-                }
+                  "l1_dest_is_faster:640x640x64": 16
+                },
+                "reason": "dark by routing change, not a lost lever: 5543bf03d0 makes an L1 transpose refusal retire the call site only and 99aa597cb6 fuses the ending triangle attention transpose+add on an L1 update, so no transpose falls back to DRAM; every remaining call declines on l1_dest_is_faster; rf3 and openbind rungs no slower than v0.63.0. frac 0 and clause measured on WH by gate rel-e9cf3b8df; the count is the old call total, not re-measured."
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
