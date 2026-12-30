@@ -2219,11 +2219,20 @@ WH_T1_OR_LEVERS = frozenset({"trimul_t1_or"})
 #: `design_s -0.1177 s/d` (`1.0103x`, wall `-0.1365 s/d`, `AICLK 1000 MHz`), `n=32` binder grade PASS whole + chain B.
 #: Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS` and off Blackhole / arch-neutral sets.
 WH_T1_LUT2Z_LEVERS = frozenset({"t1_lut2z_ns"})
+#: Wormhole pair-transition + T1 gather promotion (whx-rfd4-wh-default, the option-A ruling in
+#: `state/whx/RULING-ASK-rfd4-target.md`): `pws_fcr_mm` (the graded `stack_mm_fcr`) and `t1_exp_swar`.
+#: Measured together at `336 b8` on `.110` card 22, shared box, AICLK set 1000 MHz and sampled 888 to 933 MHz
+#: (`state/whx/RFD4-W2.md` p40): `11.196 -> 10.907 s/design`. Accuracy, n=32 on the same tree: CA RMSD median
+#: `9.186 A` against a `28.075 A` seed floor, 32/32 under floor, binder KS PASS, against `9.203 A` for the banked
+#: arm. `pws_fcr_mm` is not bit-exact (fast rsqrt), so it is graded rather than digest-checked; `t1_exp_swar` is
+#: bit-exact. Stays in `TRAIN_DROPS` and `UNGRADED_LEVERS` and off Blackhole / arch-neutral sets: the grade covers
+#: RFD4 on Wormhole only, and both read sites sit in kernels every other model shares.
+WH_PWS_T1_LEVERS = frozenset({"pws_fcr_mm", "t1_exp_swar"})
 WH_NORMAL_LEVERS = (NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
                                      "pair_block_lofi", "pair_block_lofi_h2", "trimul_t2pk", "trimul_ln_fused",
                                      "mask_at_mix_z8", "rfd4_pair_init", "trimul_bres_wh_dram"}
                     | WH_TOKEN_LEVERS | WH_T1_LEVERS | WH_TOKBLOCK_LEVERS | WH_T2_LEVERS | WH_T1_OR_LEVERS
-                    | WH_T1_LUT2Z_LEVERS)
+                    | WH_T1_LUT2Z_LEVERS | WH_PWS_T1_LEVERS)
 WH_FAST_LEVERS = WH_NORMAL_LEVERS
 
 
@@ -2238,7 +2247,7 @@ RECYCLE_SERVE = ""
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8",
                          "pair_block_fast", "pair_block_lofi", "pair_block_lofi_h2",
                          "trimul_t1_lofi", "t1_ln_nogb", "trimul_t1_xn8",
-                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_t1_or", "t1_lut2z_ns", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "ae_fast_decoder", "cond_b1",
+                         "trimul_t1_wpair", "trimul_t1_gwrp4", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_t1_or", "t1_lut2z_ns", "pws_fcr_mm", "t1_exp_swar", "trimul_bres_bh_dram", "trimul_bres_wh_dram", "rfd4_pair_init", "ae_fast_decoder", "cond_b1",
                          "trimul_t2pk", "trimul_t2_psig", "trimul_ln_fused", "trimul_t1b8_near",
                          "t2_ln_nogb", "t2_lofi", "t2_retile_batch", "t2_sbw4", "t2_pk_mb4", "t2_rt_alias", "t2_pk_in1", "t2_pk_in2", "t2_z8_fpu", "t2_pk_all", "t2_bh_v3", "t2_sig_lut2", "t2_wh_h3_m4", "trimul_bres_t2_fuse",
                          "tok_rms_adaln_packed", "tok_min_mm_f16", "tok_mm2d",

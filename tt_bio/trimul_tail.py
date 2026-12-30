@@ -1882,6 +1882,24 @@ def _lever(name):
     return _tt_mod().lever(name)
 
 
+def _t1_exp_swar() -> bool:
+    """`TT_BIO_T1_EXP_SWAR`, defaulting to RFD4's Wormhole lever `t1_exp_swar`.
+
+    T1's gather transposes the bfp8 exponents with SWAR word ops instead of the byte loop. Bit-exact
+    (op-level `maxd=0.0`): the same bytes land in the same places. Read through one predicate because
+    `_build_t1` compiles the define and `_t1_launches` keys the program cache on it; two readings would
+    let a defaulted-on run reuse a program built without the define.
+    """
+    return env_flag("TT_BIO_T1_EXP_SWAR", _lever("t1_exp_swar"))
+
+
+def _t1_il32_one_pkt() -> bool:
+    """`TT_BIO_T1_IL32_OP` (opt-in): T1's IL32 bfp8 tile write as one packet. One predicate for the
+    same reason as `_t1_exp_swar`: `_build_t1` compiles the define and `_t1_launches` keys the program
+    cache on it."""
+    return env_flag("TT_BIO_T1_IL32_OP", False)
+
+
 T2_MV_CACHE = False
 _T2_MV_CACHE = {}
 def _t2_free_l1(dev):
@@ -3583,9 +3601,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_ZPIPE", str(eff_zpipe)))
     if eff_gout_fl:
         abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
-    if os.environ.get("TT_BIO_T1_EXP_SWAR", "0") == "1":
+    if _t1_exp_swar():
         abl.append(("T1_EXP_SWAR", "1"))
-    if os.environ.get("TT_BIO_T1_IL32_OP", "0") == "1":
+    if _t1_il32_one_pkt():
         abl.append(("T1_IL32_ONE_PKT", "1"))
     sp_sig = _sigpoly(True, allow_lut2z=True) if sigpoly_ov is None else int(sigpoly_ov)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
@@ -4031,8 +4049,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
            eff_wpair_trid, int(want_wpt), T1_PROF is not None, use_or, lut2z_ns_req,
-           os.environ.get("TT_BIO_T1_EXP_SWAR", "0") == "1",
-           os.environ.get("TT_BIO_T1_IL32_OP", "0") == "1",
+           _t1_exp_swar(),
+           _t1_il32_one_pkt(),
            int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0),
            or_cfg if use_or else None,
            (int(or_opts["wr_mode"]), int(bool(or_opts["zo_op"])), int(or_opts["pfid"]), int(or_opts["qfid"]),
