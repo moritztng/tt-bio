@@ -9,6 +9,7 @@ Release-gate legs keep absolute priority and book through `take`, so the booker 
     book.py rm OWNER                                        drop OWNER's booking
     book.py next CARD [--except OWNER] [--pull]             earliest start of a booking on CARD not yet over
     book.py active CARD [--except OWNER]                    who holds CARD now (rc 1 if nobody)
+    book.py turn CARD                                       may a release leg take CARD now? rc 9: no, a booking is due
     book.py list
 
 `add` replaces OWNER's booking. Without --now it starts at the earliest time all CARDS are clear: after every feed job
@@ -21,6 +22,8 @@ A started booking lapses after LAPSE_S with none of its cards busy (a /dev/tenst
 book.py call (feed waiters call `next` once a minute). A gap of more than GAP_S between samples restarts the grace, so
 an unsampled hour never drops a booking. Lapses are logged to windows.tsv.lapsed; the owner books again with `add`.
 Why: on 10-23 four RFD4 bookings held all of qb2 with one RFD4 process running and 14 feed jobs queued.
+A release leg's booking (release:<lock>:<pid>) goes as soon as its process is gone, started or not. Why: on 12-30 two dead
+legs' bookings, pushed later by each new leg's `take` and so never started, kept a two-card window on qb1 off idle cards.
 
 Why: on 10-16 the gapboard chain and a cfd3 take both claimed qb1 through renamed `sleep` sentinels; each yielded only
 to "real" legs, and three cards sat idle for hours with 21 feed jobs queued.
@@ -37,6 +40,13 @@ windows started under a foreign holder, gave them up and rebooked by hand up to 
 
 Why: on 10-24 the rfd4-bh-scaling chain read qb2 cards 0-1 as free in such a gap and took them, and two ladder legs of
 gate a06d92c6d FAILed on DeviceInUseError.
+
+A booking is pushed back at most FAIR_S. Once its first start is that long ago it is due: it goes next on its cards,
+`take` places it right behind the leg that is running, and `turn` answers rc 9, on which scripts/flock_first.sh leaves
+the card's flock to it. One due booking at a time, none longer than FAIR_MAX_S, and after a turn the releases have the
+card for FAIR_S again, so neither side can starve the other. A due booking whose owner does not come lapses as any other.
+FLOCK_FIRST_URGENT=1 (a customer hotfix) skips the question.
+Why: on 12-30 rfd4bm-k6cz was first in line on qb1 from 02:06Z and one release leg after another moved it for 12 h.
 
 `next CARD --pull` is the feed's question before it starts a job: it answers "now" while a later booking on CARD would
 fit from now (every card it names clear for its whole length), so the freed card goes to that booking's owner, who
@@ -63,6 +73,7 @@ warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-
 """
 import fcntl
 import glob
+import json
 import os
 import re
 import socket
@@ -76,6 +87,9 @@ NEVER = 9999999999
 LAPSE_S = 1800
 GAP_S = 300
 PULL_S = 180
+FAIR_S = 4 * 3600
+FAIR_MAX_S = 3 * 3600
+NOT_YOUR_TURN = 9  # not 1: a crash of this script exits 1 and must never hold a release
 LOCKS = os.environ.get("SPD_CARD_LOCKS", H + "/spd_*.lock")
 PROC_LOCKS = os.environ.get("SPD_PROC_LOCKS", "/proc/locks")
 BLOCKS = os.environ.get("SPD_CARDBLOCKS", H + "/.coworker/state")
@@ -213,6 +227,11 @@ def lapse(rows, now, busy=busy_now):
     return keep
 
 
+def drop_dead_legs(rows, alive=lambda pid: os.path.exists("/proc/%d" % pid)):
+    """`rows` without the bookings of release legs whose process is gone (flock_first.sh names them release:<lock>:<pid>)."""
+    return [r for r in rows if not (m := re.fullmatch(r"release:.+:(\d+)", r[2])) or alive(int(m[1]))]
+
+
 def holders(rows, card, now, x=None, busy=busy_now):
     """Who holds `card` now, for `active` (see the module doc)."""
     on = [r[2] for r in rows if card in r[3] and r[0] <= now]
@@ -258,6 +277,48 @@ def pull(rows, card, now, x=None, feed_end=feed_end):
     return hit
 
 
+def history(rows, now):
+    """{"first": {owner: its first promised start}, "turn": {card: [end, owner] of the last due booking there}}."""
+    try:
+        h = json.load(open(F + ".first"))
+    except (OSError, ValueError):
+        h = {"first": {}, "turn": {}}
+    live = {r[2]: r[0] for r in rows if not r[2].startswith(("release:", "feed:"))}
+    new = {"first": {o: min(s, h["first"].get(o, s)) for o, s in live.items()}, "turn": dict(h["turn"])}
+    r = due(rows, new, now)
+    if r and r[0] <= now:
+        new["turn"].update({str(c): [r[1], r[2]] for c in r[3]})
+    if new != h:
+        with open(F + ".first.tmp", "w") as f:
+            json.dump(new, f)
+        os.replace(F + ".first.tmp", F + ".first")
+    return new
+
+
+def due(rows, h, now, card=None):
+    """The booking (on `card`) that was pushed back for FAIR_S and goes next, longest waiting first, or None."""
+    def rests(c, o):   # the releases have this card again after another booking's turn
+        end, who = h["turn"].get(str(c), (0, o))
+        return who != o and now < end + FAIR_S
+    out = [r for r in rows if now - h["first"].get(r[2], now) >= FAIR_S and r[1] - r[0] <= FAIR_MAX_S
+           and not any(rests(c, r[2]) for c in r[3])]
+    r = min(out, key=lambda r: h["first"][r[2]], default=None)
+    return r if r and (card is None or card in r[3]) else None
+
+
+def give_turn(rows, r, now, clear=0):
+    """`rows` with the due booking `r` placed first after what already runs, the rest behind it in order."""
+    if r[0] <= now:
+        return rows
+    out = [q for q in rows if q[0] <= now]
+    s = earliest(out, r[3], r[1] - r[0], max(now, clear))
+    out.append((s, s + r[1] - r[0]) + r[2:])
+    for q in sorted(q for q in rows if q[0] > now and q is not r):
+        s = earliest(out, q[3], q[1] - q[0], q[0])
+        out.append((s, s + q[1] - q[0]) + q[2:])
+    return out
+
+
 def take(rows, owner, cards, dur, now, note, log=None):
     """`rows` with OWNER booked on `cards` for [now, now + dur) and the queue behind it pushed later, order kept.
 
@@ -281,10 +342,11 @@ def main(a):
     with open(F + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         rows = read(now)
-        kept = lapse(rows, now)
+        kept = lapse(drop_dead_legs(rows), now)
         if kept != rows:
             rows = kept
             write(rows)
+        hist = history(rows, now)
         opt = lambda k: a[a.index(k) + 1] if k in a else None
         if a[0] == "add":
             owner, cards, dur = a[1], {int(c) for c in a[2].split(",")}, int(a[3])
@@ -292,11 +354,20 @@ def main(a):
             if why:
                 print(" ".join("card %d blocked: %s" % kv for kv in why.items()), file=sys.stderr)
                 return 3
+            mine = due(rows, hist, now)
             rows = [r for r in rows if r[2] != owner]
+            if mine and mine[2] == owner and dur <= FAIR_MAX_S and cards <= mine[3]:
+                rows.append((now + 1, now + 1 + dur, owner, cards, opt("--note") or ""))
+                rows = give_turn(rows, rows[-1], now, max(feed_end(cards), now + 60 if flocked(cards) else 0))
+                write(rows)
+                history(rows, now)
+                print(*next(r[:2] for r in rows if r[2] == owner))
+                return 0
             s = now if "--now" in a else earliest(rows, cards, dur, max(now, feed_end(cards),
                                                                         now + 60 if flocked(cards) else 0))
             rows.append((s, s + dur, owner, cards, opt("--note") or ""))
             write(rows)
+            history(rows, now)
             print(s, s + dur)
         elif a[0] == "take":
             owner, cards, dur = a[1], {int(c) for c in a[2].split(",")}, int(a[3])
@@ -304,8 +375,18 @@ def main(a):
                 if blocked(c):
                     print("warning: card %d blocked: %s" % (c, blocked(c)), file=sys.stderr)
             rows = take(rows, owner, cards, dur, now, opt("--note") or "")
+            if r := due(rows, hist, now):
+                rows = give_turn(rows, r, now)
             write(rows)
             print(now, now + dur)
+        elif a[0] == "turn":
+            r = due(rows, hist, now, int(a[1]))
+            if r:
+                rows = give_turn(rows, r, now, now + 60 if flocked(r[3]) else 0)
+                write(rows)
+                history(rows, now)
+                print("%s is due: first promised %s" % (r[2], time.strftime("%m-%d %H:%MZ", time.gmtime(hist["first"][r[2]]))))
+                return NOT_YOUR_TURN
         elif a[0] == "rm":
             write([r for r in rows if r[2] != a[1]])
         elif a[0] in ("next", "active"):
