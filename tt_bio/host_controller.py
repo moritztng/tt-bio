@@ -18,7 +18,9 @@ import collections
 import hashlib
 import json
 import math
+import socket
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
@@ -56,6 +58,9 @@ LONG_POLL_S = IDLE_WARM_S / 2
 #: A job whose lease spent longer than this before it started loaded its weights (``load_s``);
 #: shorter is the between-jobs bookkeeping of a worker that already held them.
 COLD_LOAD_S = 2.0
+#: How long ``ControllerServer.shutdown`` lets requests in flight finish before it cuts their
+#: connections, and how long it then waits for their threads.
+DRAIN_S, CUT_S = 1.0, 5.0
 
 
 class _Bell:
@@ -64,6 +69,12 @@ class _Bell:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self.count = 0
+        self.closed = False
+
+    def close(self) -> None:
+        """Ring for good: nothing is held on a closed bell."""
+        self.closed = True
+        self.ring()
 
     def ring(self) -> None:
         with self._cond:
@@ -281,9 +292,14 @@ class ControllerStore:
             heard = bell.count
             answer = ask()
             left = deadline - time.monotonic()
-            if done(answer) or left <= 0:
+            if done(answer) or left <= 0 or bell.closed:
                 return answer
             bell.wait(heard, left)
+
+    def close(self) -> None:
+        """Answer every held request now, and hold no more."""
+        self._work.close()
+        self._ended.close()
 
     def create_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         run_id = payload.get("run_id") or uuid.uuid4().hex[:12]
@@ -849,6 +865,56 @@ class ControllerStore:
         }
 
 
+class HTTPServer(ThreadingHTTPServer):
+    """A ``ThreadingHTTPServer`` that knows its request threads and is quiet about a client
+    that left.
+
+    The stdlib keeps no list of daemon request threads, so nothing could wait for them, and one
+    still writing to stderr when the interpreter finalises aborts the process (SIGABRT after a
+    successful run)."""
+
+    def __init__(self, *args, **kwargs):
+        self._requests: dict[threading.Thread, socket.socket] = {}
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        thread = threading.Thread(target=self.process_request_thread,
+                                  args=(request, client_address), daemon=True)
+        self._requests[thread] = request
+        try:
+            thread.start()
+        except BaseException:
+            del self._requests[thread]
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._requests.pop(threading.current_thread(), None)
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+    def drain(self) -> None:
+        """Wait for the request threads, cutting the connections of those still busy after
+        ``DRAIN_S``. Call it once nothing is accepted any more."""
+        requests = list(self._requests.items())
+        deadline = time.monotonic() + DRAIN_S
+        for thread, _ in requests:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        for thread, request in requests:
+            if thread.is_alive():
+                try:
+                    request.shutdown(socket.SHUT_RDWR)  # e.g. an idle client that sent nothing
+                except OSError:
+                    pass  # closed since
+        deadline = time.monotonic() + CUT_S
+        for thread, _ in requests:
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
 class ControllerServer:
     """The HTTP face of :class:`ControllerStore`, on loopback only."""
 
@@ -916,7 +982,7 @@ class ControllerServer:
                 except Exception as exc:
                     _json_response(self, 503, {"error": str(exc)})
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.httpd = HTTPServer(("127.0.0.1", port), Handler)
         self.port = self.httpd.server_address[1]
 
     def serve_in_background(self) -> threading.Thread:
@@ -925,8 +991,12 @@ class ControllerServer:
         return thread
 
     def shutdown(self) -> None:
+        """Stop accepting and wait for the requests in flight, so no thread of this server is
+        left to run into the interpreter's exit."""
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.store.close()
+        self.httpd.drain()
 
 
 class ControllerUnreachable(RuntimeError):

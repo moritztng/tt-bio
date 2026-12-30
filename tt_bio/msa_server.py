@@ -23,11 +23,12 @@ from __future__ import annotations
 import json
 import os
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from tt_bio.cache import cached, publish_text, seq_hash
+from tt_bio.host_controller import HTTPServer
 
 DEFAULT_PORT = 8765
 # Sequences per colabfold_search call (one batched search, like the CLI offline
@@ -131,7 +132,7 @@ def _make_handler(service: MsaService, token: str | None):
 def run_server(host: str, port: int, db_path: str, cache_dir, use_env: bool = False,
                max_concurrent: int = 1, token: str | None = None) -> None:
     service = MsaService(db_path, cache_dir, use_env, max_concurrent)
-    httpd = ThreadingHTTPServer((host, port), _make_handler(service, token))
+    httpd = HTTPServer((host, port), _make_handler(service, token))
     print(f"[msa-server] http://{host}:{port}  db={db_path}  cache={service.cache_dir}  "
           f"use_env={use_env}  max_concurrent={max_concurrent}"
           f"{'  (token required)' if token else ''}", flush=True)
