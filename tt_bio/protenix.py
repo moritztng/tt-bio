@@ -304,6 +304,8 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # folds, PASS): same-seed top pose median 0.445 A vs 0.6 A bar (1.233 A A/A floor), docking 36/44 -> 37/44, pLDDT
 # +0.0017, ipTM +0.0424. Paired warm folds at AICLK 1000 MHz: cdk2x2 512 x 1 ABBA x4 median -1.05 s (-2.34%), c730
 # (protenix-v2-deep normal) warm mean of seeds 102/103 -4.45 s (-3.22%).
+# Confirm on the full preset (wh_a_confirm, 2026-12-28, 1000 MHz): 512 ABBA median -1.05 s (4/4 faster); c730 -1.23 s.
+# The c730 confirm is smaller than the wave-2 figure above. pLDDT off -> on 0.8183 -> 0.8128 on the one confirm complex.
 WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram",
                           "pz_device",
                           "adaln32", "adaln_mod", "atom_adaln32", "atom_frame", "atom_kvcat", "atom_l1",
