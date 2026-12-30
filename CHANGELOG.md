@@ -5,8 +5,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
-## [0.63.1] - 2026-12-30
-
 ### Fixed
 - **`cond_spec` on RFD4.** `--cond-spec` named a parser that did not exist: `tt_bio/rfd4/network.py`
   imported `ConditioningSpec` from `tt_bio.conditioning`, so every run that passed one died at import
@@ -16,6 +14,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   a mapping of channel name to kind and input width) and a `MOD:FN` factory. The same parser validates a
   submitted `cond_spec` before a job is billed, because it imports nothing outside the standard library
   (`tests/test_rfd4_cond_spec.py`).
+
+## [0.63.1] - 2026-12-30
+
+### Fixed
 - **RFD4 classifier-free guidance on hardware.** With `rfd4_pair_init` on the card, every guided RFD4 run
   (`guidance_w`, per-channel CFG weights, `ablate_channels`, `cond_spec`) died in its first guided step on
   `None.repeat` in `_pack_cfg_group`, because the CFG packer repeated `bins`/`scale` unconditionally and
