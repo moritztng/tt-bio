@@ -21,6 +21,8 @@ A started booking lapses after LAPSE_S with none of its cards busy (a /dev/tenst
 book.py call (feed waiters call `next` once a minute). A gap of more than GAP_S between samples restarts the grace, so
 an unsampled hour never drops a booking. Lapses are logged to windows.tsv.lapsed; the owner books again with `add`.
 Why: on 10-23 four RFD4 bookings held all of qb2 with one RFD4 process running and 14 feed jobs queued.
+A release leg's booking (release:<lock>:<pid>) goes as soon as its process is gone, started or not. Why: on 12-30 two dead
+legs' bookings, pushed later by each new leg's `take` and so never started, kept a two-card window on qb1 off idle cards.
 
 Why: on 10-16 the gapboard chain and a cfd3 take both claimed qb1 through renamed `sleep` sentinels; each yielded only
 to "real" legs, and three cards sat idle for hours with 21 feed jobs queued.
@@ -213,6 +215,11 @@ def lapse(rows, now, busy=busy_now):
     return keep
 
 
+def drop_dead_legs(rows, alive=lambda pid: os.path.exists("/proc/%d" % pid)):
+    """`rows` without the bookings of release legs whose process is gone (flock_first.sh names them release:<lock>:<pid>)."""
+    return [r for r in rows if not (m := re.fullmatch(r"release:.+:(\d+)", r[2])) or alive(int(m[1]))]
+
+
 def holders(rows, card, now, x=None, busy=busy_now):
     """Who holds `card` now, for `active` (see the module doc)."""
     on = [r[2] for r in rows if card in r[3] and r[0] <= now]
@@ -281,7 +288,7 @@ def main(a):
     with open(F + ".lock", "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         rows = read(now)
-        kept = lapse(rows, now)
+        kept = lapse(drop_dead_legs(rows), now)
         if kept != rows:
             rows = kept
             write(rows)
