@@ -879,22 +879,39 @@ def reads_match(a: str, b: str, reads: list, repo: Path = REPO) -> bool:
     """True when every file a leg read at `a` (gate_reads.py) is the same blob at `b`, and every
     directory it listed holds the same names. A file absent at both is the same file; pyproject.toml
     differing only in its `version =` line is the same file (dep_spec)."""
-    def tree(sha):
-        return {ln.split("\t", 1)[1]: ln.split()[2] for ln in _ls_tree(sha, repo)}
-    ta, tb = tree(a), tree(b)
-    for r in reads:
-        if r.startswith("dir:"):
-            d = r[4:].strip("/")
-            d = d + "/" if d else ""
-            kids = [{p[len(d):].split("/", 1)[0] for p in t if p.startswith(d)} for t in (ta, tb)]
-            if kids[0] != kids[1]:
-                return False
-        elif ta.get(r) != tb.get(r):
-            # A release commit bumps only pyproject's version line; leg_key ignores it, so must reuse.
-            if r == "pyproject.toml" and r in ta and r in tb and dep_spec(a, repo) == dep_spec(b, repo):
-                continue
-            return False
-    return True
+    paths, dirs = _tree_diff(_commit_at(a, repo), _commit_at(b, repo), repo)
+    return not any(r[4:].strip("/") in dirs if r.startswith("dir:") else r in paths for r in reads)
+
+
+@functools.lru_cache(maxsize=None)
+def _commit_at(sha: str, repo: Path) -> str | None:
+    """_commit, remembered for the run, None for a commit this clone does not have. For full ids only, which never move."""
+    try:
+        return _commit(sha, repo)
+    except subprocess.CalledProcessError:
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def _tree_diff(a: str | None, b: str | None, repo: Path) -> tuple[frozenset, frozenset]:
+    """(files whose blob differs, directories whose names differ) between two commits, once per pair. The ledger holds
+    thousands of rows on a few hundred commits: walking both trees per listed directory per row took the 0.63.3 gate
+    (889148ac8, 2026-12-30) over 25 min to plan. Raises CalledProcessError when a commit is missing."""
+    if not a or not b:
+        raise subprocess.CalledProcessError(128, "git rev-parse")
+    out = subprocess.run(["git", "-C", str(repo), "diff-tree", "-r", "-t", "-z", "--raw", "--no-renames", "--full-index",
+                          a, b], check=True, capture_output=True, text=True).stdout.split("\0")
+    paths, names = set(), {}
+    for meta, path in zip(out[::2], out[1::2]):
+        old_mode, new_mode, old, new, status = meta.lstrip(":").split()
+        blob = (old if old_mode != "040000" else "", new if new_mode != "040000" else "")
+        if old != new and any(x.strip("0") for x in blob):
+            paths.add(path)
+        if status in "AD":                     # a file that became a directory is one D and one A: the name stays
+            names.setdefault(path, set()).add(status)
+    if "pyproject.toml" in paths and "pyproject.toml" not in names and dep_spec(a, repo) == dep_spec(b, repo):
+        paths.discard("pyproject.toml")        # a release commit bumps only its version line; leg_key ignores it too
+    return frozenset(paths), frozenset(p.rpartition("/")[0] for p, s in names.items() if len(s) == 1)
 
 
 def dep_spec(sha: str, repo: Path = REPO) -> str:

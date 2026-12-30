@@ -1624,6 +1624,15 @@ def test_a_pass_is_reused_on_a_commit_that_changed_nothing_the_leg_read(tmp_path
     assert gf.reads_match(a, b, ["m/a.py", "pyproject.toml"], repo)  # a release's version bump
     f = commit({"pyproject.toml": 'version = "2"\ndependencies = ["x"]\n'}, "f: a dependency")
     assert not gf.reads_match(a, f, ["pyproject.toml"], repo)
+    assert not gf.reads_match(a, c, ["dir:/m/"], repo) and gf.reads_match(c, d, ["dir:m", "dir:", "dir:none"], repo)
+    # Thousands of ledger rows sit on a few hundred commits: a second row on a pair must not start git again
+    # (the 0.63.3 gate planned for over 25 min, 2026-12-30).
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(gf.subprocess, "run", lambda *x, **k: pytest.fail("git ran again for a known pair"))
+        assert not gf.reads_match(a, c, ["dir:m"], repo) and gf.reads_match(a, c, ["m/a.py", "k/x.cpp"], repo)
+    for _ in range(2):
+        with pytest.raises(subprocess.CalledProcessError):
+            gf.reads_match("0" * 40, a, ["m/a.py"], repo)          # a commit this clone does not have
     np = [gf.content_hash(s, repo, python=False) for s in (a, b, d)]
     assert np[0] == np[1] == np[2]                                 # .py and the version line only
     e = commit({"k/x.cpp": "2"}, "e")
