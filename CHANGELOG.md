@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.63.2] - 2026-12-30
+
 ### Fixed
 - **`cond_spec` on RFD4.** `--cond-spec` named a parser that did not exist: `tt_bio/rfd4/network.py`
   imported `ConditioningSpec` from `tt_bio.conditioning`, so every run that passed one died at import
