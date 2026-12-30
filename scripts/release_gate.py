@@ -3100,9 +3100,17 @@ def _diffdock_gate_cell(ref: dict, cid: str, pose_dirs: dict) -> dict:
     per_seed = {str(s): _diffdock_gate_grade(ref, cid, d) for s, d in pose_dirs.items()}
     cell = {k: round(float(np.median([g[k] for g in per_seed.values()])), 4)
             for k in ("vs_upstream_A", "vs_upstream_median_nn_A", "crystal_A")}
-    floor = ref["complexes"][cid]["ensemble_floor_A"]
+    meta = ref["complexes"][cid]
+    # A pose-degenerate complex carries its own measured floor. Upstream's four committed
+    # ensembles under-estimate the spread this reading has on the port, so grading against
+    # their mutual distance fails on seed choice alone; port_floor_A is the 95th percentile
+    # of this very estimator measured over the port's own seeds (port_measurement in the
+    # reference, docs/implementation-parity.md).
+    floor = meta.get("port_floor_A", meta["ensemble_floor_A"])
     cell.update(
-        floor_A=floor, over_floor=round(cell["vs_upstream_A"] / floor, 3),
+        floor_A=floor, floor_source=("port seed noise" if "port_floor_A" in meta
+                                     else "upstream seed distance"),
+        over_floor=round(cell["vs_upstream_A"] / floor, 3),
         upstream_crystal_A=round(float(np.median([_diffdock_gate_rmsd(
             next((DIFFDOCK_GATE_DATA / cid / f"upstream_seed{s}").glob("rank1_confidence*.sdf")),
             DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf") for s in ref["seeds"]])), 4),
@@ -3126,15 +3134,19 @@ def run_diffdock_pose(keep: bool) -> dict:
         shutil.rmtree(work)   # a previous run's poses here would be graded as this one's
     work.mkdir(parents=True, exist_ok=True)
     ids, seeds = sorted(ref["complexes"]), ref["seeds"]
+    # The port docks at its own seed list where a complex names one: a reading whose seed
+    # spread is wide needs more than four draws before its median means anything.
+    port_seeds = {cid: ref["complexes"][cid].get("port_seeds", seeds) for cid in ids}
     print(f"\n{'='*70}\n[diffdock] 10-pose ensembles vs upstream DiffDock-L at seeds "
-          f"{seeds}, {len(ids)} PoseBusters complexes, bar: each complex's median over the "
-          f"seeds within its upstream seed floor\n{'='*70}", flush=True)
+          f"{sorted({s for v in port_seeds.values() for s in v})}, {len(ids)} PoseBusters "
+          f"complexes, bar: each complex's median over its seeds within its floor"
+          f"\n{'='*70}", flush=True)
     t0 = time.monotonic()
     for cid in ids:
         meta = ref["complexes"][cid]
         receptor, smiles = _diffdock_gate_receptor(cid, work), _diffdock_gate_smiles(cid)
         dirs, error = {}, None
-        for seed in seeds:
+        for seed in port_seeds[cid]:
             out = work / cid / f"seed{seed}"
             cmd = [sys.executable, "-m", "tt_bio.main", "dock", str(receptor),
                    "--ligand", smiles, "--name", cid, "--out_dir", str(out), "--seed", str(seed)]

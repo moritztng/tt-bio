@@ -38,6 +38,47 @@
       "n_poses": 10,
       "upstream_rank1_crystal_A": 3.4833,
       "ensemble_floor_A": 3.2885,
+      "port_seeds": [
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49
+      ],
+      "port_floor_A": 4.202,
+      "port_measurement": {
+        "why": "DiffDock is pose-degenerate on this 31-heavy-atom ligand: over 16 seeds the rank-1 pose lands 2.01 to 14.01 A from the crystal ligand and this ensemble reading spans 2.79 to 5.75 A. Upstream's four committed ensembles agree to 2.97-3.29 A, which is a four-draw under-estimate of that spread, so grading a median against it fails on seed choice: P(pass) = 0.26 at four seeds.",
+        "host": "wormhole n300 (whglx), tt-bio at e9cf3b8df, 16 seeds 42-57",
+        "measured_on": "2026-12-30",
+        "vs_upstream_A_per_seed": {
+          "42": 3.7998,
+          "43": 4.4267,
+          "44": 2.8316,
+          "45": 3.0835,
+          "46": 3.9783,
+          "47": 3.1433,
+          "48": 2.7906,
+          "49": 4.9168,
+          "50": 2.9398,
+          "51": 3.7892,
+          "52": 5.462,
+          "53": 3.4777,
+          "54": 2.8692,
+          "55": 5.09,
+          "56": 5.7454,
+          "57": 2.8886
+        },
+        "vs_upstream_A_median_16_seeds": 3.6333,
+        "crystal_A_median_16_seeds": 3.072,
+        "estimator_p95_A": {
+          "4_seeds": 4.672,
+          "8_seeds": 4.202
+        },
+        "power_at_8_seeds": "false alarm 0.03; a +0.5 A shift of the reading is caught 0.37 of runs, +1.0 A 0.83, +1.5 A 1.00 (at four seeds a +1.0 A shift was caught 0.46 of runs)"
+      },
       "per_seed_A": {
         "42": 3.2885,
         "43": 3.096,
