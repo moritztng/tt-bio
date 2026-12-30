@@ -556,6 +556,28 @@ _DIT_MMGRES = (
     if os.environ.get("RFD3_DIT_MMGRES") is not None else None
 )
 DIT_MMGRES_CALLS = [0, 0]
+# DiT sdpa_generic: q/k/v heads written to L1 by rms_heads_packed (RFD3_DIT_QKV_L1) and k_chunk up to 704
+# (RFD3_DIT_SDPA_K704). box_split spreads 16 heads x 11 q chunks over 88 cores, so each core re-reads its head's
+# K/V from DRAM; the call is DRAM-read-bound (fidelity, fp32 dest and exp approx move it <=3%).
+# BH p150a microbench (gap_ditsdpa.py --gen --diag, [1,16,704,64], AICLK 1350): 119 us -> 94 (qkv L1) -> 82.5
+# (qkv L1 + k 704). End to end (qb2 chip 1, AICLK med 1350, 200 steps, RFD3Sampler.sample):
+#   p74 s60..63 pooled: normal 13.98 -> 13.50 s, fast 13.96 -> 13.49 s.
+#   p75 s60..67: normal med 13.65 -> 13.61 s, fast med 13.88 -> 13.28 s (-4.3%).
+#   p75 8-seed grades: normal drift_design med 9.30 max 13.40 (floor med 16.59), in_band 0.979/0.982, breaks 5/5;
+#     fast drift_design med 7.69 max 12.53 (floor med 17.31), in_band 0.979/0.984, breaks 6/6, unk 0.
+# On by default on Blackhole; RFD3_DIT_QKV_L1=0/1 and RFD3_DIT_SDPA_K704=0/1 override. WH stays off until verified.
+_DIT_QKV_L1 = env_flag("RFD3_DIT_QKV_L1", False) if os.environ.get("RFD3_DIT_QKV_L1") is not None else None
+_DIT_SDPA_K704 = (
+    env_flag("RFD3_DIT_SDPA_K704", False) if os.environ.get("RFD3_DIT_SDPA_K704") is not None else None
+)
+
+
+def _dit_qkv_l1_on():
+    return (not is_wormhole()) if _DIT_QKV_L1 is None else _DIT_QKV_L1
+
+
+def _dit_sdpa_k704_on():
+    return (not is_wormhole()) if _DIT_SDPA_K704 is None else _DIT_SDPA_K704
 
 
 def _dit_mmgres_on():
@@ -3784,9 +3806,13 @@ class RFD3AtomBlock(Module):
         lin = dict(ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
         n_key, hp = align_tile(length), self.n_head * align_tile(self.head_dim)
         heads = None
+        qkv_l1 = False
         if "qkv" in w and length == n_key:
             qkv = _tuned_linear(norm, w["qkv"], **lin)
-            heads = _QKRH.rms_heads_packed(qkv, w["q_ln"], w["k_ln"], w["eps"])
+            qkv_l1 = _dit_qkv_l1_on() and _dit_sdpa_gen_on() and dt == ttnn.bfloat16
+            heads = _QKRH.rms_heads_packed(qkv, w["q_ln"], w["k_ln"], w["eps"],
+                                           out_mem=ttnn.L1_MEMORY_CONFIG if qkv_l1 else None)
+            qkv_l1 = qkv_l1 and heads is not None
             ttnn.deallocate(qkv)
         qq, kk, vv = heads or self._dense_heads(norm, batch, length, hp)
         gg = _tuned_linear(norm, w["g"], **lin)
@@ -3800,7 +3826,7 @@ class RFD3AtomBlock(Module):
         if _dit_sdpa_gen_on() and dt == ttnn.bfloat16:
             div = [c for c in range(32, n_key + 1, 32) if n_key % c == 0]
             q_chunk = min(div, key=lambda c: abs(c - 64))
-            k_chunk = max(c for c in div if c <= 352)
+            k_chunk = max(c for c in div if c <= (704 if _dit_sdpa_k704_on() else 352))
             dev = qq.device()
             g = dev.compute_with_storage_grid_size()
             bs = _SG.box_split(batch, self.n_head, n_key // q_chunk, g.x * g.y)
@@ -3813,6 +3839,9 @@ class RFD3AtomBlock(Module):
                      kv_resident=True, mask_preload=_dit_sdpa_mp_on())
             ttnn.deallocate(mask)
             DIT_SDPA_GEN_CALLS[0] += 1
+            if qkv_l1:                                   # free the L1 heads now, not at GC
+                for t in (qq, kk, vv):
+                    ttnn.deallocate(t)
         else:
             o = fused_sdpa(pad_axis(qq, n_key, 2, 0.0), pad_axis(kk, n_key, 2, 0.0), pad_axis(vv, n_key, 2, 0.0),
                            attn_mask=mask, scale=self.head_dim**-0.5,

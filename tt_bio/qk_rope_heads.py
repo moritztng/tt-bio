@@ -174,14 +174,15 @@ def rope_heads_packed(qkv, cos, sin):
     return _run(qkv, qkv, qkv, None, None, cos, sin, 0.0, packed=True)
 
 
-def rms_heads_packed(qkv, q_gamma, k_gamma, eps: float):
+def rms_heads_packed(qkv, q_gamma, k_gamma, eps: float, out_mem=None):
     """(rms_norm(q) * q_gamma, rms_norm(k) * k_gamma, v) per head, [B, H, L, 64] DRAM each, from a packed [B, L, 3D]
     qkv, in place of two rms_norm calls, a concat and nlp_create_qkv_heads (the RFdiffusion3 DiT); or None where
     declined. The statistics are fp32 over the full D. gamma bf16 TILE [1, D]. Does not free qkv."""
-    return _run(qkv, qkv, qkv, q_gamma, k_gamma, q_gamma, q_gamma, eps, packed=True, rms=True)
+    # out_mem: memory config of the q/k/v head outputs (DRAM by default; the DiT passes L1 for its sdpa).
+    return _run(qkv, qkv, qkv, q_gamma, k_gamma, q_gamma, q_gamma, eps, packed=True, rms=True, out_mem=out_mem)
 
 
-def _run(q, k, v, q_gamma, k_gamma, cos, sin, eps, packed, out_dtype=None, q_dtype=None, rms=False):
+def _run(q, k, v, q_gamma, k_gamma, cos, sin, eps, packed, out_dtype=None, q_dtype=None, rms=False, out_mem=None):
     od = out_dtype or ttnn.bfloat16
     qd = q_dtype or od
     if not eligible(q, k, v, cos, packed, od != ttnn.bfloat16, qd != od, rms):
@@ -193,11 +194,11 @@ def _run(q, k, v, q_gamma, k_gamma, cos, sin, eps, packed, out_dtype=None, q_dty
     d = d // 3 if packed else d
     kt, lt, h = d // 32, length // 32, d // 64
     outs = [ttnn.allocate_tensor_on_device(ttnn.Shape([b, h, length, 64]), dt, ttnn.TILE_LAYOUT, device,
-                                           ttnn.DRAM_MEMORY_CONFIG) for dt in (qd, od, od)]
+                                           out_mem or ttnn.DRAM_MEMORY_CONFIG) for dt in (qd, od, od)]
     # without a LayerNorm the gamma slots are never read; cos stands in so every accessor has a tensor
     tensors = [q, k, v, q_gamma if ln else cos, k_gamma if ln else cos, cos, sin] + outs
     key = (device.id(), b, length, d, float(eps), packed, ln, rms, str(FIDELITY), BLOCK, _sfpu(), str(od), str(qd),
-           tuple(t.memory_config().buffer_type for t in tensors[:7]))
+           tuple(t.memory_config().buffer_type for t in tensors))
     if key not in _CACHE:
         _CACHE[key] = _build(device, kt, lt, b * lt, eps, tensors, packed, ln, od, qd, rms)
     kernels, cbs = _CACHE[key]
