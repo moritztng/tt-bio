@@ -403,19 +403,26 @@ def test_of3_trunk_bucket_padding_is_inert(model):
     longer logical axis, which bf16 reassociates. Comparing the two arms therefore cannot
     distinguish a leaking mask from a reassociated reduction. Comparing two POISON values can:
     same logical input, same shapes, same reduction order, different garbage in the padding.
-    A mask that leaks gives two different structures here. (RFD3 p23's method.)
+    A mask that leaks gives two different trunk outputs here. (RFD3 p23's method.)
+
+    The comparison is the trunk's own exit fingerprint (`trunk_exit:s_trunk`, sha256 of the real tokens'
+    single track), NOT the final structure. The structure digest was the test's first form and it failed
+    on every gate: an A/A control on a Blackhole card (poison 0 twice, poison 1000 twice, openbind, same
+    seed) gave four different structure digests, while the trunk-exit fingerprint was bit-identical in all
+    four. The trunk is deterministic and padding-inert; the run-to-run spread is downstream of it, in the
+    diffusion sampler / confidence head, so a structure digest cannot tell a leaking mask from that noise.
     """
     with tempfile.TemporaryDirectory() as d:
-        digests = {}
+        taps = {}
         for q in ("0", "1000"):
-            out = os.path.join(d, "poison" + q)
-            _census(model, JOBS[model] + ["--out_dir", out],
-                    env_extra=dict(_BUCKET_ON, TT_BIO_TOKEN_PAD_POISON=q))
-            digests[q] = _structure_digest(out)
-        assert digests["0"] and digests["0"] == digests["1000"], (
+            tap = os.path.join(d, "poison" + q + ".tap")
+            _census(model, JOBS[model] + ["--out_dir", os.path.join(d, "poison" + q)],
+                    env_extra=dict(_BUCKET_ON, TT_BIO_TOKEN_PAD_POISON=q), tap=tap)
+            taps[q] = [l for l in open(tap).read().splitlines() if "trunk_exit" in l]
+        assert taps["0"] and taps["0"] == taps["1000"], (
             f"{model}'s token-bucket padding is NOT inert -- poison 0 and poison 1000 gave "
-            f"different structures, so the pad mask leaks into the real region:\n"
-            f"  poison 0    {digests['0']}\n  poison 1000 {digests['1000']}")
+            f"different trunk outputs, so the pad mask leaks into the real region:\n"
+            f"  poison 0    {taps['0']}\n  poison 1000 {taps['1000']}")
 
 
 def _structure_digest(out_dir):

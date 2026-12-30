@@ -17,7 +17,7 @@ from .openfold3 import InputEmbedderGlue
 from .openfold3_confidence import OF3ConfidenceHead
 from .openfold3_trunk import OF3Trunk
 from .openfold3_sample_diffusion import OF3SampleDiffusion
-from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, ConfidenceHead
+from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, ConfidenceHead, trunk_tap
 from .tenstorrent import pair_lookup_device
 from .openfold3_weights import _sub
 from .envflags import env_flag
@@ -1606,6 +1606,8 @@ class OpenFold3(Module):
             # whole or a depth chunk at a time, so it is never held across the trunk.
             for t in (s_input_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
                 ttnn.deallocate(t)
+        # Fingerprint of the trunk's single track at the real tokens (a no-op unless TT_BIO_TRUNK_TAP is set).
+        trunk_tap("trunk_exit:s_trunk", s_trunk_d, always=True)
         si_trunk_d = s_trunk_d
         zij_trunk_d = z_trunk_d
 
@@ -1859,6 +1861,7 @@ class OpenFold3(Module):
                     ttnn.deallocate(t)
             else:
                 ttnn.deallocate(token_bonds_dev)
+            trunk_tap("trunk_exit:s_trunk", s_trunk_d, always=True)
 
             tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
             pair_mask_dev = ttnn.unsqueeze(ft((tm_pair[:, None] * tm_pair[None, :]).unsqueeze(0)), -1)
