@@ -2140,12 +2140,23 @@ def _diffdock_pose_verdict(report: dict) -> tuple[str, str]:
     cells = report.get("complexes") or {}
     if not cells:
         return "ERROR", str(report.get("error") or "no complex graded")
-    detail = "; ".join(
+    # The release table truncates the detail to 60 characters, and complexes sorted by name put
+    # 7BJJ_TVW (which passes) in front of 7NB4_U6Q (the marginal one that misses): every WH gate
+    # of 12-29 printed "7BJJ_TVW 0.427 A ... 0.779" and hid which complex GAPped. Lead with the
+    # worst complex, errors first, and name it in a head that fits the 60 characters.
+    def _rank(item):
+        c = item[1]
+        return (0, 0.0, item[0]) if c.get("error") else (1, -float(c.get("over_floor") or 0.0), item[0])
+    ordered = sorted(cells.items(), key=_rank)
+    wid, wc = ordered[0]
+    head = (f"worst {wid} ERROR; " if wc.get("error") else
+            f"worst {wid} {wc['over_floor']}x floor; ")
+    detail = head + "; ".join(
         f"{i} " + (c["error"] if c.get("error") else
                    f"{c['vs_upstream_A']} A vs upstream ensembles (floor {c['floor_A']} A, "
                    f"{c['over_floor']}x), rank-1 to crystal {c['crystal_A']} A vs upstream's "
                    f"{c['upstream_crystal_A']} A")
-        for i, c in sorted(cells.items()))
+        for i, c in ordered)
     return ("PASS" if report.get("gate") else "GAP"), detail
 
 

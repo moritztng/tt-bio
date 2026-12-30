@@ -449,14 +449,15 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 524,
-                "declined": 564,
-                "frac": 0.48161764705882354,
+                "served": 0,
+                "declined": 544,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:512x512x64": 40,
+                  "l1_dest_is_faster:512x512x64": 20,
                   "l1_dest_is_faster:512x512x128": 524
-                }
+                },
+                "reason": "dark by routing change, not a lost lever: 5543bf03d0 makes an L1 transpose refusal retire the call site only and 99aa597cb6 fuses the ending triangle attention transpose+add on an L1 update, so no transpose falls back to DRAM; every remaining call declines on l1_dest_is_faster; rf3 and openbind rungs no slower than v0.63.0. frac 0 and clauses measured on WH by gate rel-e9cf3b8df; counts are the p150a census."
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -3769,14 +3770,15 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 563,
-                "declined": 526,
-                "frac": 0.5169880624426079,
+                "served": 0,
+                "declined": 544,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:512x512x64": 40,
-                  "l1_dest_is_faster:512x512x128": 486
-                }
+                  "l1_dest_is_faster:512x512x64": 20,
+                  "l1_dest_is_faster:512x512x128": 524
+                },
+                "reason": "dark by routing change, not a lost lever: 5543bf03d0 makes an L1 transpose refusal retire the call site only and 99aa597cb6 fuses the ending triangle attention transpose+add on an L1 update, so no transpose falls back to DRAM; every remaining call declines on l1_dest_is_faster; rf3 and openbind rungs no slower than v0.63.0. Counts from a p150a census at 203407358e."
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -4091,14 +4093,15 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 524,
-                "declined": 564,
-                "frac": 0.48161764705882354,
+                "served": 0,
+                "declined": 544,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:640x640x64": 40,
+                  "l1_dest_is_faster:640x640x64": 20,
                   "l1_dest_is_faster:640x640x128": 524
-                }
+                },
+                "reason": "dark by routing change, not a lost lever: 5543bf03d0 makes an L1 transpose refusal retire the call site only and 99aa597cb6 fuses the ending triangle attention transpose+add on an L1 update, so no transpose falls back to DRAM; every remaining call declines on l1_dest_is_faster; rf3 and openbind rungs no slower than v0.63.0. Counts from a p150a census at 203407358e."
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
