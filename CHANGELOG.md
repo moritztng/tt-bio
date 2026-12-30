@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.63.1] - 2026-12-30
+
 ### Fixed
 - **RFD4 classifier-free guidance on hardware.** With `rfd4_pair_init` on the card, every guided RFD4 run
   (`guidance_w`, per-channel CFG weights, `ablate_channels`, `cond_spec`) died in its first guided step on
