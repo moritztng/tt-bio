@@ -695,11 +695,11 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
             plm0_5d = ttnn.reshape(plm0_2d, (B, nb, N_QUERY, N_KEY, 16))
             dm_aux_list = []
             for k in range(B):
-                pm_k = ttnn.slice(pm_tr_4d, [k, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY])
+                pm_k = _fold_row(pm_tr_4d, k, B)
                 dm_aux_list.append(dict(
-                    plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
+                    plm0_d=_fold_row(plm0_5d, k, B),
                     pm_d=ttnn.unsqueeze(pm_k, -1),
-                    mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+                    mb_d=_fold_row(mb_B, k, B),
                 ))
             ttnn.deallocate(plm0_5d)
         ttnn.deallocate(pm_tr_4d)
@@ -721,9 +721,9 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
         dm_aux_list = []
         for k in range(B):
             dm_aux_list.append(dict(
-                plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
-                pm_d=ttnn.slice(pm_tr_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 1]),
-                mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+                plm0_d=_fold_row(plm0_5d, k, B),
+                pm_d=_fold_row(pm_tr_5d, k, B),
+                mb_d=_fold_row(mb_B, k, B),
             ))
         ttnn.deallocate(plm0_5d)
     ttnn.deallocate(pm_tr_5d)
@@ -874,6 +874,15 @@ def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
     q = F.linear(ql * atom_mask[:, None], lq_w.float()).relu()
     ai = aux["atom_to_token_mean"] @ q
     return ai
+
+
+def _fold_row(t, k: int, B: int):
+    """Fold ``k``'s own copy of a ``[B, ...]`` device tensor. A full-range ttnn.slice is the
+    input itself, so at B=1 freeing the source would free the row too: clone instead."""
+    if B == 1:
+        return ttnn.clone(t)
+    shape = list(t.shape)
+    return ttnn.slice(t, [k] + [0] * (len(shape) - 1), [k + 1] + shape[1:])
 
 
 def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds: list,
