@@ -314,13 +314,15 @@ QUIET_LEAD_S = 900
 #: card only if it is expected to end before the card's next booking, the feed's own rule. Without it a leg's
 #: `book.py take` moves every booking behind it later, and on 11-29 a tier-B grade given qb2's chips 0-2 sat 14-19 h
 #: behind back-to-back legs. A gate's own bookings (owner release:*) hold nothing.
+#: Nor does a feed job's (owner feed:*): the feed is backfill that yields to a release leg at its next job, but it books
+#: each job as it starts, back to back, so on 12-30 no leg of two gates reached qb2 and v0.63.2's p300c record leg sat.
 #: The host's 1-min loadavg per core, read with QUIET. The timed leg's folds are host-dispatch-bound, and a pool
 #: host carries other tenants the gate's own quiet hold does not reach: on 11-29 `perf wh` read esmfold2-fast
 #: -16.2 % on g103 at 40/64 and boltz2 -20.9 % on g112 at 24/64, both on trees that had touched neither model,
 #: and +1.3 % on g107 at 9/64. So a timed leg goes to the least loaded of its --timed hosts (`Gate._quietest`).
 LOAD = "awk -v n=$(nproc) '{print \"LOAD\", $1/n}' /proc/loadavg"
 QUIET = ("awk -F'\\t' -v n=$(date +%s) -v k=$(ls /dev/tenstorrent 2>/dev/null | grep -c '^[0-9]') "
-         "'n<$2 && $3 !~ /^release:/ {print \"BOOKED\", $1, $2, $4} "
+         "'n<$2 && $3 !~ /^(release|feed):/ {print \"BOOKED\", $1, $2, $4} "
          "k && n<$2 && split($4,c,\",\")>=k {print \"QUIET\", $1, $2}' ~/spd/feed/windows.tsv 2>/dev/null")
 NONE_LENT_S = 1800
 REQUEUED = "requeued"     # run_in_pool's note for an attempt the pool put back after a chip recall

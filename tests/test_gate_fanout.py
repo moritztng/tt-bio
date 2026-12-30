@@ -2300,12 +2300,13 @@ def test_no_leg_starts_into_a_whole_box_window(tmp_path, monkeypatch):
 def test_a_yield_host_starts_a_leg_only_in_the_gap_before_its_cards_next_booking(tmp_path, monkeypatch):
     """qb2's chips 0-2 went to a tier-B grade on 11-29 and every leg's `book.py take` pushed its lanes later (14-19 h).
     On a `"yield"` host a leg starts on a card only if it ends before that card's next window of another row; a
-    gate's own booking, a window on another card or one over holds nothing, and a host without the key takes as before."""
+    gate's own booking, a feed job's, a window on another card or one over holds nothing, and a host without the key takes as before."""
     now = int(time.time())
     (tmp_path / "spd" / "feed").mkdir(parents=True)
     (tmp_path / "spd" / "feed" / "windows.tsv").write_text(
         f"{now - 7200}\t{now - 3600}\tgrade-old\t0,1,2\tover\n"
         f"{now - 60}\t{now + 900}\trelease:spd_qb2_chip2:77\t2\ta gate leg\n"
+        f"{now - 60}\t{now + 6300}\tfeed:8-row-f-seeds-qb2-x\t2\tspd-feed\n"
         f"{now - 60}\t{now + 3600}\tgrade-c0\t0\trunning\n"
         f"{now + 1800}\t{now + 9000}\tgrade-c1\t1\tin 30 min\n")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -2319,7 +2320,7 @@ def test_a_yield_host_starts_a_leg_only_in_the_gap_before_its_cards_next_booking
     short, long = gf.Leg("a", [], "check", known_s=600), gf.Leg("b", [], "check", known_s=3000)
     assert h.lent(short, 0) and h.lent(long, 0)             # the window runs
     assert not h.lent(short, 1) and h.lent(long, 1)         # 600 s fits the 1800 s gap, 3000 s does not
-    assert not h.lent(short, 2) and not h.lent(long, 2)     # only a gate leg's own booking there
+    assert not h.lent(short, 2) and not h.lent(long, 2)     # only a gate leg's own booking and a feed job there
     assert not h.lent(long, gf.POOL) and not h.lent(long)
     del h.cfg["yield"]
     assert not h.lent(long, 0)
