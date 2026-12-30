@@ -98,3 +98,7 @@ def test_the_verdict_reads_a_miss_as_a_gap_and_no_data_as_an_error():
     miss = dict(cell, vs_upstream_A=9.0, over_floor=4.5)
     assert fpg._diffdock_pose_verdict({"gate": False, "complexes": {"7BJJ_TVW": miss}})[0] == "GAP"
     assert fpg._diffdock_pose_verdict({"gate": False, "complexes": {}, "error": "x"})[0] == "ERROR"
+    # the 60-character table cell must name the complex that missed, not the first by name
+    two = {"7BJJ_TVW": cell, "7NB4_U6Q": dict(cell, over_floor=1.04)}
+    v, detail = fpg._diffdock_pose_verdict({"gate": False, "complexes": two})
+    assert v == "GAP" and detail[:60].startswith("worst 7NB4_U6Q 1.04x floor")
