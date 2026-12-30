@@ -913,9 +913,15 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
     else:
         plm_B = ft(torch.stack([p["plm"] for p in preppeds], dim=0))
         mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
-    kidx_host = [p["kidx"] for p in preppeds]
+    if B == 1:
+        # The list form takes the batched superset build, whose full-range slice of the mask
+        # bias is the bias itself: freeing that slice frees the input.
+        kidx_host = preppeds[0]["kidx"]
+        kidx = ttnn.from_torch(kidx_host, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
+    else:
+        kidx = kidx_host = [p["kidx"] for p in preppeds]
     s_pad_B = ttnn.clone(a_pad_B)
-    ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx_host, valid_B,
+    ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx, valid_B,
               mb_B, NP, NP, nb, kidx_host=kidx_host)
     n_tok0 = int(auxs[0]["atom_to_token_mean"].shape[0])
     use_dev_lq = (
