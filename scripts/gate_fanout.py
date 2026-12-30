@@ -230,15 +230,21 @@ CARD_STUCK = re.compile(r"a fold timed out and its card could not be reset")
 #: chip, each chip "probe: OK after reset" a minute later. Run such a leg again, a bounded number of times.
 #: A fixed card too: parity:protenix-ubq-msa of gate 53688fdf1 (11-11) died this way on qb2:2 after its first
 #: seed passed, and the card probe read it alive because an spd bench took the chip's flock first, so the leg
-#: was the gate's one FAIL. A card that is really dead fails every try and the probe after the last retires it.
+#: was the gate's one FAIL. A card that is really dead fails every try. The probe after the last one cannot be
+#: relied on to say so: it does not look at a card that is booked or flocked (rel-889148ac8, 12-30 23:03Z: an spd
+#: job had hung qb1:2, and four legs recorded FAIL on it in 18-26 s each, every probe skipped). So a card that
+#: spent every try is retired like a BRINGUP_FAILED one, under the same guard (see below). The last alternative is
+#: capacity_gate's refusal of a card whose own probe could not open or dispatch.
 INIT_FAILED = re.compile(r"failed to initialize FW|ARC core .* failed to start|"
-                         r"Failed to set initial power state|Read unexpected run_mailbox value")
+                         r"Failed to set initial power state|Read unexpected run_mailbox value|"
+                         r"Every leg landing there would fail or hang")
 INIT_FAILED_TRIES = 2
 #: tt_bio's own bring-up check: the card opened, but its first program never answered. qb1:3 failed 40 legs of
 #: three gates this way on 2026-12-29 (04:50-12:42), about 4 min each, all recorded as the tree's FAIL: the other
 #: gates held the card's flock, so the probe after each leg could not look and read it alive. It retries like
-#: INIT_FAILED, and once the tries are spent the card is retired without a probe, but only when this tree has
-#: already passed a leg on another card of that arch: a tree that breaks bring-up everywhere must not retire them all.
+#: INIT_FAILED, and once the tries of either are spent the card is retired without a probe, but only when this tree
+#: has already passed a leg on another card of that arch: a tree that breaks bring-up everywhere must not retire them
+#: all. A retired card's leg goes back on the queue once (Gate.bounced); if a second card dies under it, it is recorded.
 BRINGUP_FAILED = re.compile(r"device bring-up failed the local-dispatch check")
 #: A pool job notes the host's boot id when it starts. g114 rebooted under five legs of two gates on
 #: 2026-10-11 19:30Z; they never wrote an exit code and their runners waited for one for over an
@@ -2333,7 +2339,8 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
         if not rc and leg.card:
             opened.setdefault(host.arch, set()).add((host.name, card))
         proved = CARD_STUCK.search(text) or (
-            BRINGUP_FAILED.search(text) if opened.get(host.arch, set()) - {(host.name, card)} else None)
+            BRINGUP_FAILED.search(text) or INIT_FAILED.search(text)
+            if opened.get(host.arch, set()) - {(host.name, card)} else None)
         dead = None if not rc or card in (None, POOL) else (proved[0] if proved else host.card_dead(card))
         if dead:
             with open(log, "a") as f:

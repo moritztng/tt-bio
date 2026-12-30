@@ -278,6 +278,11 @@ PROBE = f"GATE_LEG = {GATE_LEG!r}\nLEND_SEED = {LEND_SEED!r}\n" + PROBE
 # Most cells send the model's output to their own log, not stdout (10-16 qb2: 12 init failures on board (0,1) in 7 min, none
 # seen, four cells quarantined for the board's fault), so the check also reads the files the job wrote since its .start in
 # the cell's output dirs, which PLACE lists in $1.outs.
+# A job that says its card NEEDS_RESET leaves it unusable whatever its exit code (rc 1 on qb1 card 2 at 12-30 23:02Z,
+# and four release-gate legs failed on that card in the next four minutes). Unless this run already reset the card, it
+# marks chip<N>.BAD while it still holds the flock, so no waiter or gate takes the card, and .end gains "hung bad".
+# chip_guard reads the mark, chip_recover resets and verifies the card and lifts it. Both boxes only mark.
+NEEDS_RESET = "needs a reset (tt-smi -r)"
 NODE = ('node() { for s in "${TT_SYSFS:-/sys/class/tenstorrent}"/*; do echo "$(basename "$(readlink -f "$s/device")") '
         '${s##*!}"; done | sort | sed -n "$(($1 + 1))s/.* //p"; }; '
         'dead() { local n=$(node $1); [ -n "$n" ] && cat "${TT_SYSFS:-/sys/class/tenstorrent}/tenstorrent!$n/tt_aiclk" '
@@ -307,7 +312,11 @@ def run_cmd(grace=120):
             'if [ -n "$6" ]; then for i in $(seq G); do kill -0 -- -$g 2>/dev/null || break; sleep 1; done; '
             'if kill -0 -- -$g 2>/dev/null; then s="$s noreset"; elif timeout 180 $6 "${TT_DEV:-/dev/tenstorrent}/$(node $2)" >> "$1.log" 2>&1; then s="$s reset"; '
             'else s="$s reset-failed"; fi; fi; rc="$rc $s"; fi; '
-            'echo "$rc" > "$1.end"').replace(" G)", f" {grace})").replace("seq G", f"seq {grace}").replace("-lt FAST ]", f"-lt {FAST_S} ]").replace('"INIT"', f"'{INIT_FAIL}'")
+            'case "$rc" in *" reset"|*" bad") ;; *) '
+            'H=$({ cat "$1.log"; [ -s "$1.outs" ] && while read -r d; do find "$d" -maxdepth 1 -type f -newer "$1.start" -exec cat {} + 2>/dev/null; done < "$1.outs"; } | grep -aF -m1 "HUNG"); '
+            'if [ -n "$H" ]; then L="${SPD_LOCKS:-$HOME/spd/locks}"; mkdir -p "$L"; '
+            'echo "$(date -u +%FT%TZ) $(basename "$1"): $H" > "$L/chip$2.BAD"; rc="$rc hung bad"; fi;; esac; '
+            'echo "$rc" > "$1.end"').replace(" G)", f" {grace})").replace("seq G", f"seq {grace}").replace("-lt FAST ]", f"-lt {FAST_S} ]").replace('"INIT"', f"'{INIT_FAIL}'").replace('"HUNG"', f"'{NEEDS_RESET}'")
 
 
 RUN = run_cmd()

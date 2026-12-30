@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import pytest  # noqa: E402
 import feed  # noqa: E402
 
 GRID = """
@@ -653,6 +654,47 @@ def _run_capped(tmp_path, body, cap, reset="", name="4-x.sh", init=True):
                     str(cap), reset], cwd=tmp_path, timeout=60, check=True,
                    env=dict(os.environ, TT_SYSFS=str(tmp_path / "sys"), TT_DEV="/dev/tt", SPD_LOCKS=str(tmp_path / "locks")))
     return (tmp_path / f"{name}.end").read_text().strip()
+
+
+NEEDS_RESET = "device did not drain in 120 s and needs a reset (tt-smi -r) before its next use"
+
+
+def _outs_log(tmp_path, text, age=0):
+    """The job's own log in its output dir, `age` seconds older than the job's start."""
+    d = tmp_path / "out"; d.mkdir(); (d / "log").write_text(text + "\n")
+    (tmp_path / "4-x.sh.outs").write_text(f"{d}\n"); (tmp_path / "4-x.sh.start").write_text("")
+    now = time.time()
+    os.utime(tmp_path / "4-x.sh.start", (now - 5, now - 5))
+    if age:
+        os.utime(d / "log", (now - 5 - age, now - 5 - age))
+    return d
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_a_job_whose_own_log_says_the_card_needs_a_reset_marks_it_bad(tmp_path, rc):
+    # 12-30 23:02Z qb1: stdout empty, the line only in <outs>/log, rc 1; the gate took the card within a minute
+    _outs_log(tmp_path, NEEDS_RESET)
+    assert _run_capped(tmp_path, f"exit {rc}\n", 30, init=False) == f"{rc} hung bad"
+    assert NEEDS_RESET in (tmp_path / "locks/chip0.BAD").read_text()
+
+
+def test_a_needs_reset_line_on_stdout_marks_the_card_bad(tmp_path):
+    assert _run_capped(tmp_path, f"echo '{NEEDS_RESET}'; exit 1\n", 30, init=False) == "1 hung bad"
+    assert (tmp_path / "locks/chip0.BAD").exists()
+
+
+def test_an_old_log_or_a_card_the_cap_already_reset_is_not_marked(tmp_path):
+    _outs_log(tmp_path, NEEDS_RESET, age=600)
+    assert _run_capped(tmp_path, "exit 1\n", 30, init=False) == "1"
+    assert _run_capped(tmp_path, f"echo '{NEEDS_RESET}'; sleep 30\n", 1, reset="true", init=False) == "124 INT reset"
+    assert not (tmp_path / "locks/chip0.BAD").exists()
+
+
+def test_the_next_waiter_skips_a_card_the_last_job_left_needing_a_reset(tmp_path):
+    first = _place_bh(tmp_path, [5, 6], f"echo '{NEEDS_RESET}'; exit 1\n", name="4-a.sh")
+    assert Path(f"{first}.end").read_text().strip() == "1 hung bad"
+    second = _place_bh(tmp_path, [5, 6], "echo card $CHIP\n", name="4-b.sh")
+    assert Path(f"{second}.log").read_text() == "card 6\n"
 
 
 def test_a_job_under_its_cap_ends_with_its_own_rc(tmp_path):

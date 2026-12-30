@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -1178,10 +1179,15 @@ def test_a_leg_that_died_opening_its_chip_runs_again(tmp_path, monkeypatch, card
     assert gf.INIT_FAILED.search("TT_FATAL: Read unexpected run_mailbox value from core (x=25,y=17)")
 
 
-def test_a_card_that_fails_bringup_is_retired_only_once_the_tree_ran_elsewhere(tmp_path, monkeypatch):
-    """qb1:3, 2026-12-29: 40 legs of three gates failed bring-up on one card, whose probe read it alive."""
-    err = "device bring-up failed the local-dispatch check"
-    assert err in (REPO / "tt_bio/tenstorrent.py").read_text()
+@pytest.mark.parametrize("err, source", [
+    ("device bring-up failed the local-dispatch check", "tt_bio/tenstorrent.py"),
+    ("failed to initialize FW", None),                           # tt-metal's words
+    ("Every leg landing there would fail or hang", "scripts/capacity_gate.py")])
+def test_a_card_that_fails_bringup_is_retired_only_once_the_tree_ran_elsewhere(tmp_path, monkeypatch, err, source):
+    """qb1:3, 2026-12-29: 40 legs of three gates failed bring-up on one card, whose probe read it alive. qb1:2,
+    12-30: four legs failed on a card an spd job had hung, every probe skipped because the card read booked."""
+    if source:   # the script still says it; adjacent f-strings are joined first
+        assert err in re.sub(r'"\s*f"', "", (REPO / source).read_text())
     calls = []
 
     def fake_run(host, card, leg, rdir, f):
@@ -1199,6 +1205,41 @@ def test_a_card_that_fails_bringup_is_retired_only_once_the_tree_ran_elsewhere(t
     with pytest.raises(gf.CardDead) as e:
         ex(h, 3, leg)
     assert err in e.value.why
+
+
+def test_the_legs_of_a_card_that_never_opens_run_on_another_card(tmp_path, monkeypatch):
+    """rel-889148ac8: every leg handed to the hung qb1:2 recorded FAIL, and the card was handed the next one."""
+    started, passed, reported = threading.Event(), threading.Event(), []
+
+    def fake_run(host, card, leg, rdir, f):
+        if card == 2:
+            started.set()
+            assert passed.wait(20)
+            time.sleep(0.2)          # card 1's pass is recorded before this leg ends
+            f.write("##LEG-START 5\nDevice 0 init: failed to initialize FW! Try resetting the board.\n")
+            return 1
+        assert started.wait(20)
+        passed.set()
+        time.sleep(0.05)
+        f.write("##LEG-START 5\nok\n")
+        return 0
+    monkeypatch.setattr(gf, "run_over_ssh", fake_run)
+    monkeypatch.setattr(gf, "report_dead_card", lambda h, card, why: reported.append(card))
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.01)
+    h = _host("qb1", "bh", tmp_path)
+    h.card_dead = lambda c: None
+    legs = [gf.Leg(f"ux:m{i}", ["PY"], "ux") for i in range(6)]
+    ex = gf.make_executor("c" * 40, tmp_path, gf.Ledger(tmp_path / "l"), {(lg.name, "bh"): "k" for lg in legs}, "o")
+    res = gf.Gate({"bh": list(legs)}, [(h, 1), (h, 2)], set(), ex, tmp_path).run()
+    assert sorted(r["leg"] for r in res) == sorted(lg.name for lg in legs)
+    assert {r["verdict"] for r in res} == {"PASS"}
+    assert reported and set(reported) == {2}
+
+
+def test_a_leased_card_is_not_read_as_a_card_that_cannot_open():
+    for text in ("card 1 is leased by row x. Nothing was measured. Wait for the card",
+                 "card 1 is leased by x, so this gate must not reset it. Nothing was measured here"):
+        assert not gf.INIT_FAILED.search(text)
 
 
 def test_a_leg_refused_for_host_load_starts_again_instead_of_failing(tmp_path, monkeypatch):
