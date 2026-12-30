@@ -128,6 +128,16 @@ def run_config_hash(cfg: dict[str, Any]) -> str:
     # A design or dock run names its weights by engine and recipe, not by model. Without them
     # every design config hashed alike and a worker holding a design engine could not say so.
     keep.update({k: cfg[k] for k in ("kind", "engine", "recipe") if cfg.get(k)})
+    # A cond spec decides which `cond.<channel>.*` projector weights come off the training
+    # checkpoint and into the engine's registry (rfd4/network.apply_training_checkpoint), so
+    # it belongs to "which weights a worker loads" as much as `checkpoint` does. Left out, two
+    # runs that differ only in `conditioning` hashed alike, a warm worker skipped the reload
+    # (worker.py only reads cfg["conditioning"] when it rebuilds the engine), and the second
+    # run was served from the first one's registry: the cond spec was accepted, billed and
+    # silently dropped. Only when set, like `diffusion_precision` above, so every config that
+    # names no conditioning keeps the hash it had before.
+    if cfg.get("conditioning"):
+        keep["conditioning"] = cfg["conditioning"]
     return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()
 
 
