@@ -338,6 +338,11 @@ CARD_PROBE_S, CARD_PROBE_LOCK_S = 300, 1800
 #: after a failed leg is not enough: qb1 card 2 failed one on 2026-10-12 08:01Z after a protenix-v2
 #: record leg's fold workers died, was retired, and was running an SPD bench minutes later.
 CARD_PROBE_TRIES, CARD_PROBE_GAP_S = 3, 60
+#: chip_recover resets and verifies a dead card and clears its mark, often within minutes: qb1:0 and qb2:0 were
+#: retired by rel-e9cf3b8df on 12-29 (21:32Z, 23:26Z), qb2:0 was verified by 23:29Z and passed another gate's leg,
+#: and both sat out the rest of a 373-leg run. A dead card that carries a mark is benched until it clears, this many
+#: times a run; one that keeps dying, or that nobody marked, is retired for the run.
+CARD_REJOINS = 2
 #: perf/abb3_port/{model_gate,step_gate_default}_qb1c3.txt are records with a RECORDED-AT line, and
 #: test_recorded_claims fails the release commit when their scripts' import closure moved since, which
 #: it does in most stagings. They were re-run by hand on qb2 card 3 for every release since 0.13.0.
@@ -1897,6 +1902,7 @@ class Gate:
 
     def worker(self, host: Host, card) -> None:
         queue = self._queue(host, card)
+        deaths = 0
         while True:
             if card not in (None, POOL) and (mark := host.marked_bad(card)):
                 if self._bench(host, card, mark):
@@ -1962,13 +1968,19 @@ class Gate:
                     if again:
                         self.todo.setdefault(queue, []).insert(0, leg)
                     self.inflight[queue] -= 1
-                print(f"retired {host.name}:{card} for this run, its card is dead: {dead.splitlines()[-1]}"
-                      + (f"; {leg.name} goes back on the queue" if again else ""), flush=True)
+                deaths += 1
                 report_dead_card(host.name, card, dead)
+                back = deaths <= CARD_REJOINS and host.marked_bad(card)
+                # flow_watch.py reads the "retired <host>:<card> for this run" form
+                print((f"{host.name}:{card} sits out until recovered" if back else
+                       f"retired {host.name}:{card} for this run") + f", its card is dead: {dead.splitlines()[-1]}"
+                      + (f"; {leg.name} goes back on the queue" if again else ""), flush=True)
                 if not again:
                     self._record(res)
                 with host.lock:
                     host.lock.notify_all()
+                if back:
+                    continue    # the mark check at the top benches it
                 return
             if leg.timed and res.get("verdict") == "FAIL" and (leg.name, queue) not in self.retimed:
                 # One draw of a host-dispatch-bound fold is not a verdict (see LOAD): the leg goes back once,

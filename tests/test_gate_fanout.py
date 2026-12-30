@@ -1736,6 +1736,34 @@ def test_a_dead_card_is_retired_and_its_leg_runs_on_another_card(tmp_path):
     assert {c for c, _ in ran} == {0}
 
 
+@pytest.mark.parametrize("deaths, rejoins", [(1, True), (9, False)])
+def test_a_dead_card_rejoins_once_its_mark_clears_but_not_forever(tmp_path, monkeypatch, deaths, rejoins):
+    """rel-e9cf3b8df, 12-29: qb2:0 was recovered 3 min after it was retired and idled for the rest of the run."""
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.01)
+    host = _host("qb2", "bh", tmp_path)
+    mark = gf.LOCAL_BLOCKS / "cardblock-qb2-1"
+    mark.parent.mkdir(exist_ok=True)
+    monkeypatch.setattr(gf, "report_dead_card", lambda h, card, why: (
+        mark.touch(), threading.Timer(0.05, mark.unlink).start()))
+    ran, died = [], []
+
+    def execute(h, card, leg):
+        time.sleep(0.05)
+        res = {"leg": leg.name, "arch": h.arch, "verdict": "PASS", "worker": f"qb2:{card}"}
+        if card == 1 and len(died) < deaths:
+            died.append(leg.name)
+            raise gf.CardDead({**res, "verdict": "FAIL"}, "device bring-up failed the local-dispatch check")
+        ran.append(card)
+        return res
+
+    legs = [gf.Leg(f"ux:m{i}", [], "ux") for i in range(30)]
+    res = gf.Gate({"bh": list(legs)}, [(host, 0), (host, 1)], set(), execute, tmp_path).run()
+    assert sorted(r["leg"] for r in res) == sorted(lg.name for lg in legs)
+    assert {r["verdict"] for r in res} == {"PASS"}
+    assert (1 in ran) == rejoins
+    assert len(died) == (1 if rejoins else 1 + gf.CARD_REJOINS)
+
+
 def test_a_retired_card_is_handed_to_chip_recover_as_dirty(tmp_path, monkeypatch):
     hook = tmp_path / "chip_recover.py"
     hook.write_text("import sys, pathlib; pathlib.Path(sys.argv[0]).with_suffix('.args').write_text(' '.join(sys.argv[1:]))\n")
