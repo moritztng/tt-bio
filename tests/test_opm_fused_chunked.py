@@ -8,12 +8,13 @@ from tt_bio import boltz2, opm_fused as OF, tenstorrent as T
 
 
 def test_opm_fused_chunked_lever_and_l1_budget(monkeypatch):
-    """`opm_fused_chunked` is an opt-in ungraded lever; Boltz-2's resident path stays untouched."""
+    """`opm_fused_chunked` is not a shared default; Boltz-2 takes it in its graded Blackhole normal preset only."""
     assert "opm_fused_chunked" in T.LEVERS
     assert "opm_fused_chunked" in T.UNGRADED_LEVERS
     assert "opm_fused_chunked" not in T.NORMAL_LEVERS
     assert "opm_fused_chunked" not in T.FAST_LEVERS
-    assert "opm_fused_chunked" not in boltz2.BH_LEVERS_NORMAL
+    assert "opm_fused_chunked" in boltz2.BH_LEVERS_NORMAL
+    assert "opm_fused_chunked" not in boltz2.BH_LEVERS_FAST
 
     for kt in (4, 8, 12, 14, 16):
         for has_resid in (False, True):
