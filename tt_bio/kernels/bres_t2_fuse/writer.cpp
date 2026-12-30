@@ -50,8 +50,9 @@ void kernel_main() {
     constexpr uint32_t sem_g_odd = get_compile_time_arg_val(10);
     constexpr uint32_t B_CHUNK = get_compile_time_arg_val(11);
     constexpr bool PERSIST_W = get_compile_time_arg_val(12);
+    constexpr bool BR_MCAST = get_compile_time_arg_val(13);
 
-    constexpr auto o_args = TensorAccessorArgs<13>();
+    constexpr auto o_args = TensorAccessorArgs<14>();
     const auto so = TensorAccessor(o_args, out_addr);
 
     using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W>;
@@ -100,18 +101,34 @@ void kernel_main() {
         }
         noc_async_write_barrier();
 
-        // Two-stage barrier: gather on core 0, then unicast release to all NCORES (incl. self).
+        // Two-stage barrier: gather on core 0, then multicast (or unicast fallback) release to all NCORES.
         const uint64_t coord_sem0 = get_noc_addr(coord_noc_x, coord_noc_y, g_sem_addrs[0]);
         noc_semaphore_inc(coord_sem0, 1);
         if (core_id == 0) {
             noc_semaphore_wait(g_sems[0], NCORES);
             noc_semaphore_set(g_sems[0], 0);
-            for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
-                uint32_t dx = 0, dy = 0;
-                unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
-                noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[0]), NCORES);
+            if constexpr (BR_MCAST) {
+                const uint32_t x0 = get_common_arg_val<uint32_t>(3 + NCORES + 0);
+                const uint32_t y0 = get_common_arg_val<uint32_t>(3 + NCORES + 1);
+                const uint32_t x1 = get_common_arg_val<uint32_t>(3 + NCORES + 2);
+                const uint32_t y1 = get_common_arg_val<uint32_t>(3 + NCORES + 3);
+                const uint64_t m = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0)
+                                                  : get_noc_multicast_addr(x1, y1, x0, y0, 0);
+                // Stage NCORES in core 0's private gather semaphore (NoC-visible L1) so BRISC
+                // cannot clear p1_sems[0] mid-DMA before multicast reads it.
+                *g_sems[0] = NCORES;
+                noc_semaphore_set_multicast(g_sem_addrs[0], m | p1_sem_addrs[0], NCORES - 1);
+                noc_async_write_barrier();
+                *g_sems[0] = 0;
+                *p1_sems[0] = NCORES;
+            } else {
+                for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
+                    uint32_t dx = 0, dy = 0;
+                    unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
+                    noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[0]), NCORES);
+                }
+                noc_async_atomic_barrier();
             }
-            noc_async_atomic_barrier();
         }
 
         // Phase 2: write updated z blocks back to DRAM in place.
@@ -120,7 +137,7 @@ void kernel_main() {
             const uint32_t si = get_arg_val<uint32_t>(5 + bi * 4 + 0);
             const uint32_t sj = get_arg_val<uint32_t>(5 + bi * 4 + 1);
             const uint32_t row0 = get_arg_val<uint32_t>(5 + bi * 4 + 2);
-            const uint32_t db = get_arg_val<uint32_t>(5 + bi * 4 + 3) >> 8;
+            const uint32_t db = (get_arg_val<uint32_t>(5 + bi * 4 + 3) >> 8) & 0xffu;
             if (db >= cur_b) continue;
             const uint32_t b = c0 + db;
 
@@ -145,12 +162,26 @@ void kernel_main() {
             if (core_id == 0) {
                 noc_semaphore_wait(g_sems[1], NCORES);
                 noc_semaphore_set(g_sems[1], 0);
-                for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
-                    uint32_t dx = 0, dy = 0;
-                    unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
-                    noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[1]), NCORES);
+                if constexpr (BR_MCAST) {
+                    const uint32_t x0 = get_common_arg_val<uint32_t>(3 + NCORES + 0);
+                    const uint32_t y0 = get_common_arg_val<uint32_t>(3 + NCORES + 1);
+                    const uint32_t x1 = get_common_arg_val<uint32_t>(3 + NCORES + 2);
+                    const uint32_t y1 = get_common_arg_val<uint32_t>(3 + NCORES + 3);
+                    const uint64_t m = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, 0)
+                                                      : get_noc_multicast_addr(x1, y1, x0, y0, 0);
+                    *g_sems[1] = NCORES;
+                    noc_semaphore_set_multicast(g_sem_addrs[1], m | p1_sem_addrs[1], NCORES - 1);
+                    noc_async_write_barrier();
+                    *g_sems[1] = 0;
+                    *p1_sems[1] = NCORES;
+                } else {
+                    for (uint32_t dst_c = 0; dst_c < NCORES; ++dst_c) {
+                        uint32_t dx = 0, dy = 0;
+                        unpack_xy(get_common_arg_val<uint32_t>(3 + dst_c), dx, dy);
+                        noc_semaphore_inc(get_noc_addr(dx, dy, p1_sem_addrs[1]), NCORES);
+                    }
+                    noc_async_atomic_barrier();
                 }
-                noc_async_atomic_barrier();
             }
             noc_semaphore_wait(p1_sems[1], NCORES);
             noc_semaphore_set(p1_sems[1], 0);

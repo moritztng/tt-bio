@@ -270,12 +270,20 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
            cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
         cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
+    b1_same = ("WS_B1_SAME_CB", "1") in defines
     if bw:
         cbs += [cb(B1_CB, nh), cb(DY_CB, 2 * kt)]
         defines = tuple(defines) + (("WS_RELU_BW", "1"),)
     elif bias is not None:
-        cbs += [cb(W12_CB, kt * nh, w12.dtype), cb(B1_CB, nh), cb(B3_CB, ct)]
+        if b1_same:
+            cbs += [cb(W12_CB, (kt + 1) * nh, w12.dtype), cb(B3_CB, ct, bias[1].dtype)]
+        else:
+            cbs += [cb(W12_CB, kt * nh, w12.dtype), cb(B1_CB, nh, bias[0].dtype), cb(B3_CB, ct, bias[1].dtype)]
         defines = tuple(defines) + (("WS_RELU", "1"),)
+    if rows is None and (not b1_same and ("WS_B1_MM", "1") in defines or ("WS_B3_MM", "1") in defines):
+        cbs.append(cb(26, 1, ttnn.bfloat8_b))
+    if rows is None and ("WS_B3_MM", "1") in defines:
+        cbs.append(cb(27, 1, ttnn.bfloat8_b))
     if ("WS_L1ACC", "1") in defines:
         cbs.append(cb(ACC_CB, _SW, ttnn.float32))
     res32 = ("WS_RES32", "1") in defines
@@ -302,7 +310,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         import struct
         # The normalised x the matmuls read (bf16, or bfp8 under WS_ACT8). One row deep: the packer writes it only after
         # the unpacker has popped the last row, and the math thread cannot start that row's norm earlier anyway.
-        cbs[0] = cb(X_CB, kt, act_dt)
+        cbs[0] = cb(X_CB, kt + (1 if b1_same else 0), act_dt)
         no_gb = ("LN_NO_GB", "1") in defines
         fast_var = ("LN_FAST_VAR", "1") in defines
         onepass = ("LN_ONEPASS", "1") in defines
@@ -545,6 +553,18 @@ _FID_CPP = {
 }
 
 
+def _pws_fcr_mm(flag: str) -> bool:
+    """`TT_BIO_PWS_<flag>`, defaulting to RFD4's Wormhole lever `pws_fcr_mm`.
+
+    The six flags of the graded `stack_mm_fcr` (`LN_FCR`, `B1_MM`, `B3_MM`, `PB_FCR`, `PB_FCR_1NR`,
+    `PB_FCR_NC`) move together, so they read one lever. The lever is in RFD4's Wormhole sets only
+    (`rfd4.trunk.WH_PWS_T1_LEVERS`), so every other model and Blackhole see what they saw before, and
+    each env var still overrides its own flag in both directions for an A/B or a bisect.
+    """
+    from .tenstorrent import lever
+    return env_flag("TT_BIO_PWS_" + flag, lever("pws_fcr_mm"))
+
+
 @ops.fused_kernel("pair_relu")
 def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_weights=None, resid=None, pb=None,
               keep_x=False, *, fast=False, folded=False, act8=False, aux_fidelity=None, ln_pb_fast=False):
@@ -599,6 +619,18 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
         fast_defs += (("LN_XC_BF16", "1"), ("LN_TMP_BF16", "1"), ("LN_VAR_BF16", "1"), ("LN_RSTD_BF16", "1"))
         if fast:
             fast_defs += (("LN_FUSE_RSTD", "1"), ("WS_FC1_SRCAREG", "1"))
+    if _pws_fcr_mm("LN_FCR") and ln_pb_fast and fast and ln is not None:
+        fast_defs += (("LN_FAST_COL_RSQRT", "1"),)
+    if env_flag("TT_BIO_PWS_STAGGER", False):
+        fast_defs += (("WS_STAGGER", "1"),)
+    if (b1 is not None and b2 is not None and b1.dtype == ttnn.bfloat8_b and b2.dtype == ttnn.bfloat8_b
+            and w1 is not None and w1.dtype == ttnn.bfloat8_b and act8
+            and _pws_fcr_mm("B1_MM")):
+        fast_defs += (("WS_B1_MM", "1"),)
+    if (b1 is not None and b2 is not None and b1.dtype == ttnn.bfloat8_b and b2.dtype == ttnn.bfloat8_b
+            and w2 is not None and w2.dtype == ttnn.bfloat8_b and x.dtype == ttnn.bfloat8_b and act8
+            and _pws_fcr_mm("B3_MM")):
+        fast_defs += (("WS_B3_MM", "1"),)
     res_x = fast and resid is x and ln is not None
     if pb is not None:
         assert pb_eligible(x) and resid is x, "pb needs pb_eligible(x) and the in-place pair stream"
@@ -613,6 +645,12 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
                      ("WS_PB_INVC", bits(1.0 / int(x.padded_shape[-1]))), ("WS_PB_EPS", bits(float(eps))))
         if fast:
             pbd += (("WS_PB_SQ1", "1"),)
+        if _pws_fcr_mm("PB_FCR"):
+            pbd += (("WS_PB_FAST_COL_RSQRT", "1"),)
+            if _pws_fcr_mm("PB_FCR_1NR"):
+                pbd += (("WS_PB_FCR_1NR", "1"),)
+            if _pws_fcr_mm("PB_FCR_NC"):
+                pbd += (("WS_PB_FCR_NOCLAMP", "1"),)
         if ln_pb_fast:
             pbd += (("WS_PB_INVC_TILE", "1"), ("WS_PB_SQ_BF16", "1"))
             if fast:
@@ -622,7 +660,7 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
             elif x.dtype == ttnn.bfloat8_b:
                 pbd += (("WS_PB_MIN_RECFG", "1"),)
         from .tenstorrent import is_wormhole
-        if not is_wormhole():
+        if not is_wormhole() or env_flag("TT_BIO_PWS_PB_PAIR", False):
             pbd += (("WS_PB_PAIR", "1"),)
         res_defs = (("WS_RESID", "1"), ("WS_RES_X", "1")) if res_x else (
             ("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"))

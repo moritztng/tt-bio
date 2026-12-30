@@ -44,6 +44,15 @@
 #ifndef T1_GATH_WR
 #define T1_GATH_WR 0
 #endif
+#ifndef T1_WPAIR4_TILE
+#define T1_WPAIR4_TILE 0
+#endif
+#ifndef T1_EXP_SWAR
+#define T1_EXP_SWAR 0
+#endif
+#ifndef T1_IL32_ONE_PKT
+#define T1_IL32_ONE_PKT 0
+#endif
 
 // T1PROF (bench-only, trimul_tail.T1_PROF): T1's reader and writer add up wall-clock cycles per stage (t1_prof::K)
 // and each dumps its 16 counters as one 64 B page of a uint32 [512, 16] DRAM tensor, row (noc0 y * 16 + x) * 2 + risc.
@@ -137,9 +146,14 @@ struct Gather {
 
     // `hold_cb`: IL 8 bfp8 only, HB bytes per output tile of every channel tile this core gathers.
     void init(uint32_t stage_cb, uint32_t hold_cb = 0, bool skip_stage = false) {
+        constexpr uint32_t TILE_SLOTS = (B8 && IL == 8 && WPAIR > 0 && T1_WPAIR4_TILE > 0)
+            ? (T1_WPAIR4_TILE > SLOTS ? SLOTS : T1_WPAIR4_TILE)
+            : 0u;
 #ifndef T1_DIRECT_L1
         if (!skip_stage) {
-            constexpr uint32_t SN = (B8 && IL == 8 && WPAIR > 0) ? (SLOTS * 8) : (NB == 32 ? 32 : 2 * NB);
+            constexpr uint32_t SN = (B8 && IL == 8 && WPAIR > 0)
+                ? (TILE_SLOTS * 17u + (SLOTS - TILE_SLOTS) * 8u)
+                : (NB == 32 ? 32 : 2 * NB);
             cb_reserve_back(stage_cb, SN);
             stage0 = get_write_ptr(stage_cb);
 #if !defined(T1_DIRECT_L1) && !defined(T1_DIRECT_L1_B8) && (T1_GATH_WR == 1 || T1_GATH_WR == 2)
@@ -152,8 +166,12 @@ struct Gather {
         }
 #endif
         if constexpr (B8 && IL == 8) {
-            cb_reserve_back(hold_cb, 1);
-            hold0 = get_write_ptr(hold_cb);
+            if constexpr (!WPAIR || !T1_PAIR4 || TILE_SLOTS < SLOTS) {
+                cb_reserve_back(hold_cb, 1);
+                hold0 = get_write_ptr(hold_cb);
+            } else {
+                hold0 = 0;
+            }
         }
         dirty[0] = dirty[1] = false;
         any_dirty = false;
@@ -364,21 +382,32 @@ struct Gather {
             // WPAIR == 1: batched writes + per-tile barrier/flush.
             // WPAIR == 2: interleaved mant+exp per tile + deferred flush at the next pair's hl == 0.
             // T1_PAIR4: all 4 items h=0..3 contiguous; hold stores 64 B/tile and writes 64 B exponents once at h==3.
+            // T1_WPAIR4_TILE=K: first K slots hold full 1088 B bfp8 tiles in stage_cb and write 1088 B once at h==3.
             // T1_WPAIR_OP: 0 plain noc_async_write, 1 one_packet(+trid=0 when T1_GOUT_FL==2), 2 separate 512B/exp loops.
             static_assert(SLOTS > 0, "T1_WPAIR requires SLOTS > 0");
+            constexpr uint32_t TILE_SLOTS = (T1_WPAIR4_TILE > 0)
+                ? (T1_WPAIR4_TILE > SLOTS ? SLOTS : T1_WPAIR4_TILE)
+                : 0u;
+            static_assert(TILE_SLOTS == 0 || T1_PAIR4, "T1_WPAIR4_TILE requires T1_PAIR4=1");
             constexpr uint32_t EHB = T1_PAIR4 ? 2 * HB : HB;
-            const uint32_t hold_p4 = T1_PAIR4 ? (hold0 + slot * 32 * EHB) : hold;
             const uint32_t hq = (r0 >> 4) & 1u;
+            const bool is_tile_slot = (TILE_SLOTS > 0) && (slot < TILE_SLOTS);
+            const uint32_t m_stride = is_tile_slot ? TB8 : (2 * FB8);
+            const uint32_t h_stride = is_tile_slot ? TB8 : EHB;
+            const uint32_t hold_p4 = is_tile_slot
+                ? (stage0 + slot * 32 * TB8)
+                : (T1_PAIR4 ? (hold0 + (slot - TILE_SLOTS) * 32 * EHB) : hold);
+            const bool need_flush = is_tile_slot ? (!hq && !hl) : !hl;
             const bool has_z_gath = GM && masked && ((zl | zr) != 0);
             if constexpr (T1_WPAIR_TRID) {
                 static_assert(SLOTS <= 8, "T1_WPAIR_TRID uses trids 4..11 (max 8 slots)");
-                if (!hl && ((slot_dirty >> (slot & 7u)) & 1u)) {
+                if (need_flush && ((slot_dirty >> (slot & 7u)) & 1u)) {
                     T1P_T(tf);
                     noc_async_write_flushed_with_trid(4u + (slot & 7u));
                     slot_dirty &= static_cast<uint8_t>(~(1u << (slot & 7u)));
                     T1P_ADD(WR_FLUSH, tf);
                 }
-            } else if (!hl && any_dirty) {
+            } else if (need_flush && any_dirty) {
                 T1P_T(tf);
 #if T1_GOUT_FL == 2 || T1_GOUT_FL == 3 || T1_GOUT_FL == 4 || T1_GOUT_FL == 5
                 noc_async_write_flushed_with_trid(0);
@@ -389,7 +418,9 @@ struct Gather {
                 T1P_ADD(WR_FLUSH, tf);
             }
             T1P_T(tg);
-            const uint32_t mslot = stage0 + slot * 32 * (2 * FB8);
+            const uint32_t mslot = is_tile_slot
+                ? (stage0 + slot * 32 * TB8 + EB + hq * (2 * FB8))
+                : (stage0 + TILE_SLOTS * 32 * TB8 + (slot - TILE_SLOTS) * 32 * (2 * FB8));
 #if T1_GATH_WR == 1 || T1_GATH_WR == 2
             const uint64_t local_stage = get_noc_addr(stage0);
             if constexpr (!(SKIP & 32)) {
@@ -398,11 +429,13 @@ struct Gather {
                 ncrisc_noc_write_set_state<false, true>(noc_index, write_reg_cmd_buf, local_stage, RB8);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 1);
             }
+#elif T1_GATH_WR == 3
+            // Direct BabyRISC 4-word L1 copy: zero NoC packets/cmdbuf stalls, overlaps with DRAM traffic.
 #elif T1_GATH_WR == 0
             noc_async_read_one_packet_set_state(get_noc_addr(stage0), RB8);
 #endif
             for (uint32_t c = 0; c < 32 && !(SKIP & 32); ++c) {
-                const uint32_t st = mslot + c * (2 * FB8);
+                const uint32_t st = mslot + c * m_stride;
                 uint32_t s0 = src + EB + (c >> 4) * 2 * FB8 + (c & 15) * RB8;
                 uint32_t d0 = st + hl * 8 * RB8;
                 if (has_z_gath) {
@@ -415,6 +448,15 @@ struct Gather {
                             noc_index, write_cmd_buf, sl, d0);
                         ncrisc_noc_write_with_state<noc_mode, false, false, true>(
                             noc_index, write_reg_cmd_buf, sr, d0 + FB8);
+#elif T1_GATH_WR == 3
+                        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(sl);
+                        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(sr);
+                        const uint32_t a0 = p0[0], a1 = p0[1], a2 = p0[2], a3 = p0[3];
+                        const uint32_t b0 = p1[0], b1 = p1[1], b2 = p1[2], b3 = p1[3];
+                        volatile tt_l1_ptr uint32_t* q0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
+                        volatile tt_l1_ptr uint32_t* q1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
+                        q0[0] = a0; q0[1] = a1; q0[2] = a2; q0[3] = a3;
+                        q1[0] = b0; q1[1] = b1; q1[2] = b2; q1[3] = b3;
 #else
                         noc_async_read_one_packet_with_state(sl, d0);
                         noc_async_read_one_packet_with_state(sr, d0 + FB8);
@@ -427,6 +469,15 @@ struct Gather {
                             noc_index, write_cmd_buf, s0, d0);
                         ncrisc_noc_write_with_state<noc_mode, false, false, true>(
                             noc_index, write_reg_cmd_buf, s0 + FB8, d0 + FB8);
+#elif T1_GATH_WR == 3
+                        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(s0);
+                        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(s0 + FB8);
+                        const uint32_t a0 = p0[0], a1 = p0[1], a2 = p0[2], a3 = p0[3];
+                        const uint32_t b0 = p1[0], b1 = p1[1], b2 = p1[2], b3 = p1[3];
+                        volatile tt_l1_ptr uint32_t* q0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
+                        volatile tt_l1_ptr uint32_t* q1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB8);
+                        q0[0] = a0; q0[1] = a1; q0[2] = a2; q0[3] = a3;
+                        q1[0] = b0; q1[1] = b1; q1[2] = b2; q1[3] = b3;
 #else
                         noc_async_read_one_packet_with_state(s0, d0);
                         noc_async_read_one_packet_with_state(s0 + FB8, d0 + FB8);
@@ -437,6 +488,31 @@ struct Gather {
             // Exponent 4x4 transpose overlapped with the in-flight local mantissa reads/writes.
             if constexpr (!(SKIP & 32)) {
                 const uint32_t hq_off = T1_PAIR4 ? hq * HB : 0u;
+#if T1_EXP_SWAR
+                for (uint32_t side = 0; side < 2; ++side)
+                    for (uint32_t c = 0; c < 32; c += 4) {
+                        const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
+                        const uint32_t doff = hq_off + side * 16 + hl * 8;
+                        uint32_t* d0p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 0) * h_stride + doff);
+                        uint32_t* d1p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 1) * h_stride + doff);
+                        uint32_t* d2p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 2) * h_stride + doff);
+                        uint32_t* d3p = reinterpret_cast<uint32_t*>(hold_p4 + (c + 3) * h_stride + doff);
+                        #pragma GCC unroll 2
+                        for (uint32_t iq = 0; iq < 2; ++iq) {
+                            const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + (iq * 4) * TB8 + so);
+                            const uint32_t w0 = sp[0], w1 = sp[TB8 / 4], w2 = sp[2 * TB8 / 4], w3 = sp[3 * TB8 / 4];
+                            const uint32_t a0 = (w0 & 0x00FF00FFu) | ((w1 & 0x00FF00FFu) << 8);
+                            const uint32_t a1 = ((w0 >> 8) & 0x00FF00FFu) | (w1 & 0xFF00FF00u);
+                            const uint32_t b0 = (w2 & 0x00FF00FFu) | ((w3 & 0x00FF00FFu) << 8);
+                            const uint32_t b1 = ((w2 >> 8) & 0x00FF00FFu) | (w3 & 0xFF00FF00u);
+                            d0p[iq] = (a0 & 0x0000FFFFu) | ((b0 & 0x0000FFFFu) << 16);
+                            d1p[iq] = (a1 & 0x0000FFFFu) | ((b1 & 0x0000FFFFu) << 16);
+                            d2p[iq] = (a0 >> 16) | (b0 & 0xFFFF0000u);
+                            d3p[iq] = (a1 >> 16) | (b1 & 0xFFFF0000u);
+                        }
+                    }
+                asm volatile("" ::: "memory");
+#else
                 for (uint32_t side = 0; side < 2; ++side)
                     for (uint32_t c = 0; c < 32; c += 4) {
                         const uint32_t so = ((c >> 4) * 2 + side) * 16 + (c & 15);
@@ -447,9 +523,10 @@ struct Gather {
                             transpose4(w, o);
                             for (uint32_t j = 0; j < 4; ++j)
                                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                                    hold_p4 + (c + j) * EHB + hq_off + side * 16 + hl * 8 + i0) = o[j];
+                                    hold_p4 + (c + j) * h_stride + hq_off + side * 16 + hl * 8 + i0) = o[j];
                         }
                     }
+#endif
             }
             T1P_ADD(GATH, tg);
             T1P_T(tb);
@@ -468,6 +545,8 @@ struct Gather {
                 ncrisc_noc_set_transaction_id(noc_index, write_cmd_buf, 0);
                 ncrisc_noc_set_transaction_id(noc_index, write_reg_cmd_buf, 0);
             }
+#elif T1_GATH_WR == 3
+            if constexpr (!(SKIP & 32)) asm volatile("" ::: "memory");
 #else
             noc_async_read_barrier();
 #endif
@@ -481,7 +560,7 @@ struct Gather {
                         volatile tt_l1_ptr uint16_t* m =
                             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
                         for (uint32_t c = 0; c < 32; ++c) {
-                            const uint32_t st = mslot + c * (2 * FB8);
+                            const uint32_t st = mslot + c * m_stride;
                             volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
                                 st + side * FB8 + (r & 15) * RB8);
                             for (uint32_t k = 0; k < 16; ++k)
@@ -491,13 +570,10 @@ struct Gather {
                 asm volatile("" ::: "memory");
             }
             T1P_ADD(GATH, tm);
-            if (hl) {
+            if (hl && (!is_tile_slot || hq == 1)) {
                 T1P_T(tw2);
                 const bool do_out = !(SKIP & 64) && !(masked && (SKIP & 2048)) && !(!masked && (SKIP & 4096));
                 if (do_out) {
-                    const uint32_t mo = EB + hq * (2 * FB8);
-                    const uint32_t eo = T1_PAIR4 ? 0u : hq * HB;
-                    const bool do_exp = !(SKIP & 65536) && (!T1_PAIR4 || hq == 1);
                     if constexpr (T1_WPAIR_TRID) noc_async_write_set_trid(4u + (slot & 7u));
                     auto wr_pkt = [](uint32_t s, uint64_t d, uint32_t len) {
 #if T1_WPAIR_OP >= 1
@@ -510,18 +586,26 @@ struct Gather {
                         noc_async_write(s, d, len);
 #endif
                     };
-                    if constexpr (WPAIR == 2 && T1_WPAIR_OP != 2) {
-                        for (uint32_t c = 0; c < 32; ++c, page += SS) {
-                            const uint64_t dst = out.get_noc_addr(page);
-                            wr_pkt(mslot + c * (2 * FB8), dst + mo, 2 * FB8);
-                            if (do_exp) wr_pkt(hold_p4 + c * EHB, dst + eo, EHB);
-                        }
-                    } else {
+                    if (is_tile_slot) {
                         for (uint32_t c = 0; c < 32; ++c, page += SS)
-                            wr_pkt(mslot + c * (2 * FB8), out.get_noc_addr(page, mo), 2 * FB8);
-                        if (do_exp)
-                            for (uint32_t c = 0; c < 32; ++c)
-                                wr_pkt(hold_p4 + c * EHB, out.get_noc_addr(page0 + c * SS, eo), EHB);
+                            wr_pkt(hold_p4 + c * TB8, out.get_noc_addr(page), TB8);
+                    } else {
+                        const uint32_t mo = EB + hq * (2 * FB8);
+                        const uint32_t eo = T1_PAIR4 ? 0u : hq * HB;
+                        const bool do_exp = !(SKIP & 65536) && (!T1_PAIR4 || hq == 1);
+                        if constexpr (WPAIR == 2 && T1_WPAIR_OP != 2) {
+                            for (uint32_t c = 0; c < 32; ++c, page += SS) {
+                                const uint64_t dst = out.get_noc_addr(page);
+                                wr_pkt(mslot + c * (2 * FB8), dst + mo, 2 * FB8);
+                                if (do_exp) wr_pkt(hold_p4 + c * EHB, dst + eo, EHB);
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < 32; ++c, page += SS)
+                                wr_pkt(mslot + c * (2 * FB8), out.get_noc_addr(page, mo), 2 * FB8);
+                            if (do_exp)
+                                for (uint32_t c = 0; c < 32; ++c)
+                                    wr_pkt(hold_p4 + c * EHB, out.get_noc_addr(page0 + c * SS, eo), EHB);
+                        }
                     }
                     if constexpr (T1_WPAIR_TRID) {
                         noc_async_write_set_trid(0);
@@ -700,6 +784,35 @@ struct Gather {
                     }
                     asm volatile("" ::: "memory");
                 } else if constexpr ((NB & 3u) == 0u) {
+#if T1_EXP_SWAR
+                    for (uint32_t j = 0; j < NB; j += 4) {
+                        const uint32_t c = c0 + j;
+                        const uint32_t bo = (c >> 4) * 32 + (c & 15);
+                        uint32_t* d0p = reinterpret_cast<uint32_t*>(gbase + (j + 0) * SB);
+                        uint32_t* d1p = reinterpret_cast<uint32_t*>(gbase + (j + 1) * SB);
+                        uint32_t* d2p = reinterpret_cast<uint32_t*>(gbase + (j + 2) * SB);
+                        uint32_t* d3p = reinterpret_cast<uint32_t*>(gbase + (j + 3) * SB);
+                        for (uint32_t side = 0; side < 2; ++side) {
+                            const uint32_t so = bo + side * 16;
+                            for (uint32_t iq = 0; iq < IL / 4; ++iq) {
+                                const uint32_t i0 = iq * 4;
+                                const uint32_t r = r0 + i0;
+                                const uint32_t ewi = (((r >> 4) * 2 + side) * 16 + (r & 15)) >> 2;
+                                const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + i0 * TB8 + so);
+                                const uint32_t w0 = sp[0], w1 = sp[TB8 / 4], w2 = sp[2 * TB8 / 4], w3 = sp[3 * TB8 / 4];
+                                const uint32_t a0 = (w0 & 0x00FF00FFu) | ((w1 & 0x00FF00FFu) << 8);
+                                const uint32_t a1 = ((w0 >> 8) & 0x00FF00FFu) | (w1 & 0xFF00FF00u);
+                                const uint32_t b0 = (w2 & 0x00FF00FFu) | ((w3 & 0x00FF00FFu) << 8);
+                                const uint32_t b1 = ((w2 >> 8) & 0x00FF00FFu) | (w3 & 0xFF00FF00u);
+                                d0p[ewi] = (a0 & 0x0000FFFFu) | ((b0 & 0x0000FFFFu) << 16);
+                                d1p[ewi] = (a1 & 0x0000FFFFu) | ((b1 & 0x0000FFFFu) << 16);
+                                d2p[ewi] = (a0 >> 16) | (b0 & 0xFFFF0000u);
+                                d3p[ewi] = (a1 >> 16) | (b1 & 0xFFFF0000u);
+                            }
+                        }
+                    }
+                    asm volatile("" ::: "memory");
+#else
                     for (uint32_t j = 0; j < NB; j += 4) {
                         const uint32_t c = c0 + j;
                         for (uint32_t side = 0; side < 2; ++side) {
@@ -716,6 +829,7 @@ struct Gather {
                             }
                         }
                     }
+#endif
                 } else {
                     // NB < 4 (e.g. GIN_MOVE_NB == 2 on ESMFold2 c_z 256): byte-wise copy as pre-6d1e8cb905.
                     volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src);
@@ -818,7 +932,11 @@ struct Gather {
                         noc_async_write(st + eo, out.get_noc_addr(page, eo), HB);
                         noc_async_write(st + mo, out.get_noc_addr(page, mo), 2 * FB8);
                     } else if constexpr (B8) {
+#if T1_IL32_ONE_PKT
+                        noc_async_write_one_packet(st, out.get_noc_addr(page), TB8);
+#else
                         noc_async_write(st, out.get_noc_addr(page), TB8);
+#endif
                     } else {
                         const uint64_t dst = out.get_noc_addr(page, off0);
 #if T1_GATH_WR == 1 || T1_GATH_WR == 2

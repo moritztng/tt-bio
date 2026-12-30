@@ -87,7 +87,7 @@ ALWI void p1_block_math(uint32_t in0, uint32_t in1, uint32_t idst, uint32_t ct, 
 
 namespace {
 
-template <uint32_t KT_C>
+template <uint32_t KT_C, bool COMPACT_TZ = false>
 ALWI void retile_slot_in_place(uint32_t slot) {
     using namespace bres_t2;
     constexpr uint32_t RT = 4;
@@ -115,41 +115,77 @@ ALWI void retile_slot_in_place(uint32_t slot) {
         pack_untilize_uninit(CB_RM);
         cb_push_back(CB_RM, TILE);
 
-        // 2. Tilize each row-major page [c x j] -> CB_TZ (bf16).
-        reconfig_data_format_srca(CB_RM);
-        pack_reconfig_data_format(CB_TZ);
-        tilize_init(CB_RM, 1, CB_TZ);
-        cb_wait_front(CB_RM, TILE);
-        cb_reserve_back(CB_TZ, TILE);
-        for (uint32_t i0 = 0; i0 < TILE; i0 += RT) {
-            tile_regs_acquire();
-            for (uint32_t k = 0; k < RT; ++k) {
-                UNPACK((llk_unpack_tilize(CB_RM, (i0 + k) * TILE, 1)));
-                MATH((llk_math_eltwise_unary_datacopy<A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(k)));
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, CB_TZ, i0 + k);
-            tile_regs_release();
-        }
-        cb_push_back(CB_TZ, TILE);
-        cb_pop_front(CB_RM, TILE);
-        tilize_uninit(CB_RM, CB_TZ);
+        if constexpr (COMPACT_TZ) {
+            // 2+3. Fuse tilize (2 tiles) + transpose into CB_RETILE_X so CB_TZ shrinks 64 KB -> 4 KB.
+            constexpr uint32_t RT_TZ = 2;
+            cb_wait_front(CB_RM, TILE);
+            for (uint32_t i0 = 0; i0 < TILE; i0 += RT_TZ) {
+                reconfig_data_format_srca(CB_RM);
+                pack_reconfig_data_format(CB_TZ);
+                tilize_init(CB_RM, 1, CB_TZ);
+                cb_reserve_back(CB_TZ, RT_TZ);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < RT_TZ; ++k) {
+                    UNPACK((llk_unpack_tilize(CB_RM, (i0 + k) * TILE, 1)));
+                    MATH((llk_math_eltwise_unary_datacopy<A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(k)));
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t k = 0; k < RT_TZ; ++k) pack_tile<true>(k, CB_TZ, k);
+                tile_regs_release();
+                cb_push_back(CB_TZ, RT_TZ);
+                tilize_uninit(CB_RM, CB_TZ);
 
-        // 3. Transpose [c x j] -> [j x c] and pack into CB_RETILE_X at [i * KT_C + ct].
-        reconfig_data_format_srca(CB_TZ);
-        pack_reconfig_data_format(CB_RETILE_X);
-        transpose_wh_init_short(CB_TZ);
-        cb_wait_front(CB_TZ, TILE);
-        for (uint32_t i0 = 0; i0 < TILE; i0 += RT) {
-            tile_regs_acquire();
-            for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(CB_TZ, i0 + k, k);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, CB_RETILE_X, (i0 + k) * KT_C + ct);
-            tile_regs_release();
+                reconfig_data_format_srca(CB_TZ);
+                pack_reconfig_data_format(CB_RETILE_X);
+                transpose_wh_init_short(CB_TZ);
+                cb_wait_front(CB_TZ, RT_TZ);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < RT_TZ; ++k) transpose_wh_tile(CB_TZ, k, k);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t k = 0; k < RT_TZ; ++k) pack_tile<true>(k, CB_RETILE_X, (i0 + k) * KT_C + ct);
+                tile_regs_release();
+                cb_pop_front(CB_TZ, RT_TZ);
+            }
+            cb_pop_front(CB_RM, TILE);
+        } else {
+            // 2. Tilize each row-major page [c x j] -> CB_TZ (bf16).
+            reconfig_data_format_srca(CB_RM);
+            pack_reconfig_data_format(CB_TZ);
+            tilize_init(CB_RM, 1, CB_TZ);
+            cb_wait_front(CB_RM, TILE);
+            cb_reserve_back(CB_TZ, TILE);
+            for (uint32_t i0 = 0; i0 < TILE; i0 += RT) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < RT; ++k) {
+                    UNPACK((llk_unpack_tilize(CB_RM, (i0 + k) * TILE, 1)));
+                    MATH((llk_math_eltwise_unary_datacopy<A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(k)));
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, CB_TZ, i0 + k);
+                tile_regs_release();
+            }
+            cb_push_back(CB_TZ, TILE);
+            cb_pop_front(CB_RM, TILE);
+            tilize_uninit(CB_RM, CB_TZ);
+
+            // 3. Transpose [c x j] -> [j x c] and pack into CB_RETILE_X at [i * KT_C + ct].
+            reconfig_data_format_srca(CB_TZ);
+            pack_reconfig_data_format(CB_RETILE_X);
+            transpose_wh_init_short(CB_TZ);
+            cb_wait_front(CB_TZ, TILE);
+            for (uint32_t i0 = 0; i0 < TILE; i0 += RT) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < RT; ++k) transpose_wh_tile(CB_TZ, i0 + k, k);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t k = 0; k < RT; ++k) pack_tile<true>(k, CB_RETILE_X, (i0 + k) * KT_C + ct);
+                tile_regs_release();
+            }
+            cb_pop_front(CB_TZ, TILE);
         }
-        cb_pop_front(CB_TZ, TILE);
     }
     cb_push_back(CB_RETILE_X, CH_COUNT);
 
@@ -186,13 +222,22 @@ void kernel_main() {
     constexpr uint32_t NCORES = get_compile_time_arg_val(9);
     constexpr uint32_t EPS_BITS = get_compile_time_arg_val(10);
     constexpr bool PERSIST_W = get_compile_time_arg_val(11);
+    constexpr bool P2_STEAL = get_compile_time_arg_val(12);
 
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t count_ch = get_arg_val<uint32_t>(2);
     const uint32_t num_p2_blocks = get_arg_val<uint32_t>(4);
 
     using PL = PoolLayout<ST, KT_C, NT_Z, MB, TA, PERSIST_W>;
+#ifdef BRES_T2_OG4
+    constexpr uint32_t OG = ST >= 4 ? 4 : ST;
+    constexpr uint32_t OG_REM = ST >= 4 ? (ST % 4) : 0;
+    constexpr uint32_t N_MAIN = ST - OG_REM;
+#else
     constexpr uint32_t OG = ST % 4 == 0 ? 4 : (ST % 2 == 0 ? 2 : 1);
+    constexpr uint32_t OG_REM = 0;
+    constexpr uint32_t N_MAIN = ST;
+#endif
     constexpr uint32_t SP_TILES = ST * ST;
     constexpr uint32_t BLK = MB * NT_Z;
     constexpr uint32_t RT = 4;
@@ -238,11 +283,13 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
             MATH((throttled_mop_status = 0));
 #endif
+            bool need_og_reinit = false;
             for (uint32_t db = 0; db < cur_b; ++db) {
                 for (uint32_t ci = 0; ci < count_ch; ++ci) {
                     cb_wait_front(CB_P1_B, SP_TILES);
                     for (uint32_t r = 0; r < ST; ++r) {
                         if constexpr (TA) {
+                            reconfig_data_format_srca(CB_P1_A_RAW);
                             transpose_wh_init_short(CB_P1_A_RAW);
                             pack_reconfig_data_format(CB_P1_A);
                             cb_wait_front(CB_P1_A_RAW, ST);
@@ -263,11 +310,21 @@ void kernel_main() {
 #ifdef ARCH_BLACKHOLE
                             MATH((throttled_mop_status = 0));
 #endif
+                            need_og_reinit = false;
                             pack_reconfig_data_format(CB_P1_OUT);
+                        } else if constexpr (OG_REM > 0) {
+                            if (need_og_reinit) {
+                                mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG, 1, ST);
+                                MATH((llk_math_matmul_init<P1_FID, MM_THROTTLE>(CB_P1_A, CB_P1_B, TB, OG, 1)));
+#ifdef ARCH_BLACKHOLE
+                                MATH((throttled_mop_status = 0));
+#endif
+                                need_og_reinit = false;
+                            }
                         }
                         cb_wait_front(CB_P1_A, ST);
                         cb_reserve_back(CB_P1_OUT, ST);
-                        for (uint32_t n0 = 0; n0 < ST; n0 += OG) {
+                        for (uint32_t n0 = 0; n0 < N_MAIN; n0 += OG) {
                             tile_regs_acquire();
                             for (uint32_t k = 0; k < ST; ++k) {
                                 state_configure(CB_P1_B, CB_P1_A, __builtin_LINE());
@@ -278,6 +335,24 @@ void kernel_main() {
                             tile_regs_wait();
                             for (uint32_t i = 0; i < OG; ++i) pack_tile(i, CB_P1_OUT);
                             tile_regs_release();
+                        }
+                        if constexpr (OG_REM > 0) {
+                            mm_block_init_short(CB_P1_A, CB_P1_B, TB, OG_REM, 1, ST);
+                            MATH((llk_math_matmul_init<P1_FID, MM_THROTTLE>(CB_P1_A, CB_P1_B, TB, OG_REM, 1)));
+#ifdef ARCH_BLACKHOLE
+                            MATH((throttled_mop_status = 0));
+#endif
+                            tile_regs_acquire();
+                            for (uint32_t k = 0; k < ST; ++k) {
+                                state_configure(CB_P1_B, CB_P1_A, __builtin_LINE());
+                                UNPACK((llk_unpack_AB_matmul(CB_P1_A, CB_P1_B, k, k * ST + N_MAIN, OG_REM, 1, ST)));
+                                MATH((p1_block_math<P1_FID, TB>(CB_P1_A, CB_P1_B, 0, OG_REM, 1)));
+                            }
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            for (uint32_t i = 0; i < OG_REM; ++i) pack_tile(i, CB_P1_OUT);
+                            tile_regs_release();
+                            need_og_reinit = true;
                         }
                         cb_pop_front(CB_P1_A, ST);
                         cb_push_back(CB_P1_OUT, ST);
@@ -297,13 +372,19 @@ void kernel_main() {
             rebind_up(CB_TZ, PL::rt_tz_off, PL::rt_tz_sz, BF16_TILE_BYTES);
             rebind_up(CB_RETILE_X, PL::rt_x_off, PL::rt_x_sz, BFP8_TILE_BYTES);
             for (uint32_t s = 0; s < cur_owned; ++s) {
-                retile_slot_in_place<KT_C>(s);
+                retile_slot_in_place<KT_C, PERSIST_W>(s);
             }
         }
 
         // Notify reader that CB_POOL is free for Phase 2 Wp/g/z.
         cb_reserve_back(CB_SYNC_RT, 1);
         cb_push_back(CB_SYNC_RT, 1);
+
+        if constexpr (P2_STEAL) {
+            // Wait for reader to finish all-core retile barrier and pull stolen Mb-row blocks into CB_XBUF[1].
+            cb_wait_front(CB_SYNC_P1, 1);
+            cb_pop_front(CB_SYNC_P1, 1);
+        }
 
         // Rebind Phase 2 CBs inside CB_POOL (CB_XC aliases CB_P during LayerNorm).
         if constexpr (!PERSIST_W) {
@@ -323,10 +404,12 @@ void kernel_main() {
         for (uint32_t bi = 0; bi < num_p2_blocks; ++bi) {
             const uint32_t row0 = get_arg_val<uint32_t>(5 + bi * 4 + 2);
             const uint32_t raw_slot = get_arg_val<uint32_t>(5 + bi * 4 + 3);
-            const uint32_t db = raw_slot >> 8;
+            const uint32_t db = (raw_slot >> 8) & 0xffu;
             if (db >= cur_b) continue;
             const uint32_t slot = raw_slot & 0xffu;
-            const uint32_t x_tile_off = slot * (KT_C * TILE) + row0 * KT_C;
+            const uint32_t dst_row0_p1 = (raw_slot >> 16) & 0xffu;
+            const uint32_t ln_row0 = dst_row0_p1 ? (dst_row0_p1 - 1u) : row0;
+            const uint32_t x_tile_off = slot * (KT_C * TILE) + ln_row0 * KT_C;
 
             // LayerNorm (no_gb, centered fp32 in CB_XC) -> CB_LN (bf16), using FPU acc_to_dest
             // (matching trimul_tail_res/compute_ln.cpp T2_LN_FUSED & 1) batched across MB rows.
@@ -579,6 +662,11 @@ void kernel_main() {
                 reconfig_data_format_srca(CB_Z);
                 copy_tile_to_dst_init_short(CB_Z);
                 for (uint32_t i = 0; i < G; ++i) copy_tile(CB_Z, t0 + i, G + i);
+#if defined(ARCH_WORMHOLE)
+                // tt-metal#36411: llk_unpack_A_init leaves RISCV_DEBUG_REG_DBG_FEATURE_DISABLE bit 11 set on TRISC0.
+                UNPACK(tensix_sync());
+                UNPACK(reg_write(RISCV_DEBUG_REG_DBG_FEATURE_DISABLE, 0));
+#endif
                 add_binary_tile_init();
                 for (uint32_t i = 0; i < G; ++i) add_binary_tile(i, G + i, i);
 #else

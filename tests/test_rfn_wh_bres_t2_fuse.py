@@ -241,3 +241,79 @@ def test_pool_layout_and_runtime_args_abi():
     assert len(covered_ch) == 256
     assert total_owned == 11 * 11
     assert len(covered_p2) == 11 * 11 * (32 // 2)
+
+
+def test_phase2_steal_plan_and_runtime_args_abi():
+    p2_blks, steal_reads, bal = F.build_phase2_steal_plan(11, 11, ncores=72, mb=2)
+    assert bal >= 0.995
+    counts = [len(b) for b in p2_blks]
+    assert max(counts) == 27 and min(counts) == 26
+    owners = F.x_owner_map_chunked(1, 11, 11, 72)
+    covered = set()
+    for c, blks in enumerate(p2_blks):
+        for si, sj, src_row0, raw_slot in blks:
+            db = (raw_slot >> 8) & 0xFF
+            slot = raw_slot & 0xFF
+            dst_row0_p1 = (raw_slot >> 16) & 0xFF
+            assert db == 0 and slot in (0, 1)
+            key = (si, sj, src_row0)
+            assert key not in covered
+            covered.add(key)
+            if dst_row0_p1:
+                assert owners[(0, si, sj)] != (c, slot)
+                assert 0 <= dst_row0_p1 - 1 <= 30 and (dst_row0_p1 - 1) % 2 == 0
+            else:
+                assert owners[(0, si, sj)] == (c, slot)
+    assert len(covered) == 11 * 11 * 16
+
+    # Verify every stolen block matches a steal_read targeting the donor's retiled slot 1.
+    for c in range(72):
+        stolen_blks = [b for b in p2_blks[c] if (b[3] >> 16) & 0xFF]
+        assert len(stolen_blks) == len(steal_reads[c])
+        dst_seen = set()
+        for blk, (donor_c, src_row0, dst_row0) in zip(stolen_blks, steal_reads[c]):
+            si, sj, b_src_row0, raw_slot = blk
+            assert owners[(0, si, sj)] == (donor_c, 1)
+            assert src_row0 == b_src_row0
+            assert ((raw_slot >> 16) & 0xFF) == dst_row0 + 1
+            assert dst_row0 not in dst_seen
+            dst_seen.add(dst_row0)
+
+    rt = F.build_core_runtime_args(11, 8, ncores=72, mb=2, b_chunk=1, p2_steal=True)
+    assert len(rt) == 72
+    lens = {len(r) for r in rt}
+    assert len(lens) == 1
+    steal_off = 5 + 4 * 27
+    for c, row in enumerate(rt):
+        assert row[0] == c
+        assert row[steal_off] == len(steal_reads[c])
+        active_end = steal_off + 1 + 3 * row[steal_off]
+        assert all(v == 0 for v in row[active_end:])
+
+    # Verify compile-time arg & define markers stay consistent with BH tests.
+    kdir = pathlib.Path(__file__).resolve().parent.parent / "tt_bio" / "kernels" / "bres_t2_fuse"
+    reader_src = (kdir / "reader.cpp").read_text()
+    writer_src = (kdir / "writer.cpp").read_text()
+    compute_src = (kdir / "compute.cpp").read_text()
+    assert "TensorAccessorArgs<19>()" in reader_src
+    assert "TensorAccessorArgs<14>()" in writer_src
+    assert "BR_MCAST" in writer_src and "noc_semaphore_set_multicast" in writer_src
+    assert "P2_STEAL" in reader_src and "P2_STEAL" in compute_src
+    assert "dst_row0_p1" in compute_src
+
+
+def test_compact_tz_unlocks_persist_w_on_wh_352():
+    for ta in (False, True):
+        pl_pw = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=ta, ncores=72, b_chunk=1, persist_w=True)
+        pl_no = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=ta, ncores=72, b_chunk=1, persist_w=False)
+        assert pl_no["rt_total"] == 409_600  # preserves BH test expectation when persist_w=False
+        assert pl_pw["rt_total"] == 348_160
+        assert pl_pw["pool_size"] == 348_160
+        assert pl_pw["p1_total"] <= pl_pw["pool_size"]
+        assert pl_pw["p2_total"] <= pl_pw["pool_size"]
+        assert pl_pw["total_l1"] <= F.default_l1_cap_85(72)
+    pl_ta1_pw = F.pool_layout_bytes(11, 8, 12, mb=2, transpose_a=True, ncores=72, b_chunk=1, persist_w=True)
+    assert pl_ta1_pw["p1_total"] == 344_256
+    assert pl_ta1_pw["total_l1"] == 1_149_024
+
+

@@ -92,10 +92,11 @@ struct PoolLayout {
     static constexpr uint32_t SP = ST * ST;
     static constexpr uint32_t BLK = MB * NT_Z;
 
-    // Phase 1 offsets
+    // Phase 1 offsets (single-buffer p1_araw when PERSIST_W so WH 352 TA=1 fits 5*69,632=348,160 B;
+    // compute pops CB_P1_A_RAW right after transpose before the matmul loop, preserving read overlap).
     static constexpr uint32_t p1_b_sz = 2 * SP * BFP8_TILE_BYTES;
     static constexpr uint32_t p1_a_sz = 2 * ST * (TA ? BF16_TILE_BYTES : BFP8_TILE_BYTES);
-    static constexpr uint32_t p1_araw_sz = TA ? (2 * ST * BFP8_TILE_BYTES) : 0;
+    static constexpr uint32_t p1_araw_sz = TA ? ((PERSIST_W ? 1u : 2u) * ST * BFP8_TILE_BYTES) : 0;
     static constexpr uint32_t p1_out_sz = 2 * ST * BFP8_TILE_BYTES;
     static constexpr uint32_t p1_b_off = 0;
     static constexpr uint32_t p1_a_off = align_up(p1_b_off + p1_b_sz, 32);
@@ -103,9 +104,10 @@ struct PoolLayout {
     static constexpr uint32_t p1_out_off = align_up(p1_araw_off + p1_araw_sz, 32);
     static constexpr uint32_t p1_total = align_up(p1_out_off + p1_out_sz, 32);
 
-    // Retile offsets
+    // Retile offsets (when PERSIST_W, fuse tilize+transpose in 2-tile chunks so rt_total=348,160=5*69,632
+    // fits WH 352 b1/b4 inside 0.85 L1 cap with Wp kept resident across all chunks).
     static constexpr uint32_t rt_rm_sz = TILE * BF16_TILE_BYTES;
-    static constexpr uint32_t rt_tz_sz = TILE * BF16_TILE_BYTES;
+    static constexpr uint32_t rt_tz_sz = (PERSIST_W ? 2u : TILE) * BF16_TILE_BYTES;
     static constexpr uint32_t rt_x_sz = KT_C * TILE * BFP8_TILE_BYTES;
     static constexpr uint32_t rt_rm_off = 0;
     static constexpr uint32_t rt_tz_off = align_up(rt_rm_off + rt_rm_sz, 32);

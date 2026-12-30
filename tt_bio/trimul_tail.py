@@ -1143,7 +1143,7 @@ def _t2_pace(kt, nt, x, g, moved, psig=0, retile=None, resid=None):
         return (0, 0, 0)
     is_wormhole = _tt().is_wormhole
     if is_wormhole():
-        ax, ag, aw = (0, 4, 4) if _t2_wh_h3_m4_ok(resid=resid, retile=retile) else (0, 0, 0)
+        ax, ag, aw = (8, 4, 4) if _t2_wh_h3_m4_ok(resid=resid, retile=retile) else (0, 0, 0)
     elif _t2_bh_v3_ok(resid=resid, retile=retile):
         ax, ag, aw = 4, 0, 0
     elif retile is not None and (kt, nt) == (8, 8) and int(retile.shape[2]) // TILE == 16:
@@ -1882,6 +1882,24 @@ def _lever(name):
     return _tt_mod().lever(name)
 
 
+def _t1_exp_swar() -> bool:
+    """`TT_BIO_T1_EXP_SWAR`, defaulting to RFD4's Wormhole lever `t1_exp_swar`.
+
+    T1's gather transposes the bfp8 exponents with SWAR word ops instead of the byte loop. Bit-exact
+    (op-level `maxd=0.0`): the same bytes land in the same places. Read through one predicate because
+    `_build_t1` compiles the define and `_t1_launches` keys the program cache on it; two readings would
+    let a defaulted-on run reuse a program built without the define.
+    """
+    return env_flag("TT_BIO_T1_EXP_SWAR", _lever("t1_exp_swar"))
+
+
+def _t1_il32_one_pkt() -> bool:
+    """`TT_BIO_T1_IL32_OP` (opt-in): T1's IL32 bfp8 tile write as one packet. One predicate for the
+    same reason as `_t1_exp_swar`: `_build_t1` compiles the define and `_t1_launches` keys the program
+    cache on it."""
+    return env_flag("TT_BIO_T1_IL32_OP", False)
+
+
 T2_MV_CACHE = False
 _T2_MV_CACHE = {}
 def _t2_free_l1(dev):
@@ -1976,7 +1994,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         nu = int(xcm.shape[0]) * retile * retile
         if T2PK_MB is None:
             unsplit_bal = nu / (((nu + ncores - 1) // ncores) * ncores)
-            if unsplit_bal < 0.85:
+            if unsplit_bal < T2PK_MIN_BAL:
                 # Defer exact tail-split balance check until Mb is selected below.
                 pass
         all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
@@ -1989,7 +2007,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         for mb in mbs:
             if TILE % mb or (mb * nt) % 4:
                 continue
-            if T2PK_MB is None and _t2pk_tail_split(nu, ncores, mb)[1] < 0.85:
+            if T2PK_MB is None and _t2pk_tail_split(nu, ncores, mb)[1] < T2PK_MIN_BAL:
                 continue
             for rin in ins:
                 cb_b = _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype, psig=psig, ln_batch=False,
@@ -2002,7 +2020,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
             if picked is not None:
                 break
         if picked is None:
-            if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs if TILE % mb == 0 and (mb * nt) % 4 == 0):
+            if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL for mb in mbs if TILE % mb == 0 and (mb * nt) % 4 == 0):
                 T2PK_WHY["balance"] = T2PK_WHY.get("balance", 0) + 1
                 T2_STATS[1] += 1
                 return None
@@ -2182,6 +2200,8 @@ def _t2pk_mbs(block, bh_t2_ok: bool, wh_h3_m4: bool = False, wdt=ttnn.bfloat16) 
 
 
 T2PK_TAIL_SPLIT = None  # None = auto (split remainder units when unsplit balance < 0.85); int = force (1, 2, 4, 8)
+# Minimum unit balance required for T2PK (default 0.85; opt-in TT_BIO_T2PK_MIN_BAL=0.84 unlocks WH 352 b1: 121/144=0.8403).
+T2PK_MIN_BAL = float(os.environ.get("TT_BIO_T2PK_MIN_BAL", "0.85"))
 T2_SBW = None
 
 
@@ -2226,21 +2246,24 @@ def t2pk_would_serve(batch: int, H: int, kt: int, nt: int, grid, xdt, g, resid, 
         return False
     bh_t2_ok = _t2_bh_retile_ok(retile)
     bh_v3 = _t2_bh_v3_ok(resid=resid, retile=True)
-    mbs = _t2pk_mbs(block, bh_t2_ok, wdt=wdt)
+    wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=True)
+    mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4, wdt=wdt)
     ins = (_t2pk_ins(bh_t2_ok, retile, bh_v3=True) if bh_v3
            else ((1,) if (T2PK_IN == 1 or (_lever("t2_pk_in1") and bh_t2_ok)) else ((2, 1) if (_lever("t2_pk_in2") and bh_t2_ok) else _t2pk_ins(bh_t2_ok, retile))))
-    psig = _t2_psig(False, False, False, 0)
-    rt_alias = bool(T2_RT_ALIAS or bh_v3 or (_lever("t2_rt_alias") and bh_t2_ok))
+    psig = _t2_psig(False, False, False, 0, resid=resid, retile=True)
+    rt_alias = bool(T2_RT_ALIAS or bh_v3 or wh_h3_m4 or (_lever("t2_rt_alias") and bh_t2_ok))
+    mr_alias = bool(T2_MR_ALIAS or bh_v3 or wh_h3_m4)
+    xc_p_alias = bool(T2_XC_P_ALIAS or bh_v3 or wh_h3_m4)
     all_dram = (g.memory_config() == ttnn.DRAM_MEMORY_CONFIG and resid.memory_config() == ttnn.DRAM_MEMORY_CONFIG)
     cap = int(0.91 * TT._l1_bank_bytes()) if all_dram else _cb_room(TT)
-    if check_free_l1 and all_dram:
+    if check_free_l1:
         cap = min(cap, _t2_free_l1(TT.get_device()))
     return any(TILE % mb == 0 and (mb * nt) % 4 == 0
-               and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
+               and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL)
                and _t2pk_cb_bytes(kt, nt, mb, xdt, g.dtype, resid.dtype,
                                   psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
-                                  rt_alias=rt_alias, mr_alias=bool(T2_MR_ALIAS or bh_v3),
-                                  xc_p_alias=bool(T2_XC_P_ALIAS or bh_v3),
+                                  rt_alias=rt_alias, mr_alias=mr_alias,
+                                  xc_p_alias=xc_p_alias,
                                   fold_bias=fold_bias, wdt=wdt) <= cap
                for mb in mbs for rin in ins)
 
@@ -2325,7 +2348,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
         wh_h3_m4 = _t2_wh_h3_m4_ok(resid=resid, retile=xcm)
         bh_v3 = _t2_bh_v3_ok(resid=resid, retile=xcm)
         mbs = _t2pk_mbs(block, bh_t2_ok, wh_h3_m4=wh_h3_m4, wdt=wdt)
-        if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= 0.85 for mb in mbs):
+        if T2PK_MB is None and not any(_t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL for mb in mbs):
             why = "balance"
     if why is None:
         ins = (_t2pk_ins(bh_t2_ok, retile, bh_v3=True) if bh_v3
@@ -2343,7 +2366,7 @@ def t2pk_preflight(xcm, x, kt, nt, grid, g, resid, wg=None, moved=None, copy=Non
                 res_b += -(-_tiles // ncores) * MG.tile_bytes(_t.dtype)
         cap = int((0.91 if all_dram else 0.85) * TT._l1_bank_bytes()) - res_b
         if not any(TILE % mb == 0 and (mb * nt) % 4 == 0
-                   and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= 0.85)
+                   and (T2PK_MB is not None or _t2pk_tail_split(nu, ncores, mb)[1] >= T2PK_MIN_BAL)
                    and _t2pk_cb_bytes(kt, nt, mb, x.dtype, g.dtype, resid.dtype,
                                       psig=psig, ln_batch=False, stats=False, pk_in=rin, no_gb=no_gb,
                                       rt_alias=bool(T2_RT_ALIAS or wh_h3_m4 or bh_v3 or (_lever("t2_rt_alias") and bh_t2_ok)),
@@ -2500,6 +2523,9 @@ def t1_rows(plan_il, units, ncores):
     """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units run as two
     16-row halves where balance_split says so (`units` of them on `ncores`). Under `trimul_t1_il4` a plan of
     16 or 8 rows halves the same way, down to 4 (T1_IL4). T1_ROWS forces it."""
+    _fil = int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0)
+    if _fil in (8, 16, 32):
+        return _fil
     if T1_ROWS:
         return min(plan_il, T1_ROWS)
     if plan_il == 32:
@@ -2794,6 +2820,7 @@ T1_OR_WH_V2 = True     # True = on Wormhole, auto-apply verified r1_pj1_ov1_pd0_
 # Opt-in reader/writer diag knobs for wpair (bit-exact, 0 = off):
 T1_WPAIR_OP = 0                   # 1: one_packet(+trid=0 w/ T1_GOUT_FL>=2); 2: separate 512 B then exp write loops
 T1_PAIR4 = 0                      # 1: 4-item tile order (h=0..3 contiguous), 64 B coalesced exp write at h==3
+T1_WPAIR4_TILE = 0                # K (0..SLOTS): first K slots hold full 1088 B bfp8 tiles in stage_cb, 1 write at h==3
 T1_ZPIPE = 0                      # 1: overlap u_next PRE*RB z reads behind gathers; 2: overlap RB then RB (needs T1_GATH_WR)
 T1_GOUT_FL = 0                    # 1: double-buffered 4x g_out flush; 2: trid=2 one_packet; 4: ping-pong trid=2/3; 5: deferred last row
 T1_WPAIR_TRID = 0                 # 1: per-slot trid=4..11 for wpair=2 DRAM writes (no all-slot flush at hl==0)
@@ -2952,7 +2979,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
                ng=None, qn=None, pre=False, stats=False, skip_rd_stage=False, dbl_out=None,
                ln_batch=None, fgd=None, zpre=None, no_gb=0, t1_lnf=0, b8b=False, wstream=False, wpair=0,
                pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0, fold_bias=False, ws_qc=1, ws_wo_res=False,
-               t1_or_ln_mb=None, t1_or_drop_eps=0):
+               t1_or_ln_mb=None, t1_or_drop_eps=0, wpair4_tile=0):
     """T1's circular buffers per core for one launch of the (kt, ct2, ntg) plan,
     ([(index, tiles)], [(index, fp32 tiles)]); tiles are bf16 but in T1_W_CBS under `w8` and T1_B8_CBS under `b8`.
     Independent of N: N only sets how many units each core runs. `split` (T1_SPLIT): c_2's two channel tiles become
@@ -3000,11 +3027,19 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     if (b8 or b8b) and il == 8:
         slots = qn // (2 if split else 1)
         use_p4 = bool(T1_PAIR4 if pair4 is None else pair4)
-        hmult = 2 if (use_p4 and wpair and b8 and split and not skip_rd_stage) else 1
-        bf += [(26, -(-slots // 2) * hmult)] + ([(27, -(-slots // 2) * hmult)] if (split and b8) else [])
-    if wpair and b8 and il == 8 and split and not skip_rd_stage:
         wslots = -(-qn // 2)
-        bf = [(i, wslots * 8 if i in (24, 25) else t) for i, t in bf]
+        tslots = min(int(wpair4_tile), wslots) if (wpair and b8 and split and not skip_rd_stage and use_p4 and wpair4_tile) else 0
+        hmult = 2 if (use_p4 and wpair and b8 and split and not skip_rd_stage) else 1
+        hslots = wslots - tslots if (wpair and b8 and split and not skip_rd_stage and use_p4) else slots
+        hcnt = -(-hslots // 2) * hmult
+        if hcnt:
+            bf += [(26, hcnt)] + ([(27, hcnt)] if (split and b8) else [])
+    if wpair and b8 and il == 8 and split and not skip_rd_stage:
+        use_p4 = bool(T1_PAIR4 if pair4 is None else pair4)
+        wslots = -(-qn // 2)
+        tslots = min(int(wpair4_tile), wslots) if (use_p4 and wpair4_tile) else 0
+        st_tiles = tslots * 17 + (wslots - tslots) * 8
+        bf = [(i, st_tiles if i in (24, 25) else t) for i, t in bf]
     if ng:
         gsbw = 4 if ng % 4 == 0 else (2 if ng % 2 == 0 else 1)
         bf += [(18, 2 * kt * gsbw if (wstream and not ws_wo_res) else kt * ng),  # Wg_out: 2-slot streamed or resident
@@ -3111,13 +3146,14 @@ def t1_cb_bytes(kt, ct2, ntg, mask, rb=None, nb=None, w8=False, split=False, b8=
                 qn=None, pre=False, fg=False, skip_rd_stage=False, dbl_out=None, ln_batch=None, fgd=None, zpre=None,
                 no_gb=0, t1_lnf=0, xn8=False, b8b=False, wstream=False, wpair=0, stats=False, g8=False, x8=False,
                 pair4=None, t1_or=False, t1_or_rb=1, t1_or_pj_dbl=0, t1_or_xc_bfp8=0, fold_bias=False, ws_qc=1, ws_wo_res=False,
-                t1_or_ln_mb=None, t1_or_drop_eps=0):
+                t1_or_ln_mb=None, t1_or_drop_eps=0, wpair4_tile=0):
     use_wpair = bool(wpair and b8 and il == 8 and split and not skip_rd_stage)
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask, rb, nb, il=il, w8=w8, split=split, b8=b8, plan=plan, ng=ng, qn=qn, pre=pre, fg=fg,
                          stats=stats, skip_rd_stage=skip_rd_stage, dbl_out=dbl_out, ln_batch=ln_batch, fgd=fgd, zpre=zpre,
                          no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, wstream=wstream, wpair=wpair, pair4=pair4,
                          t1_or=t1_or, t1_or_rb=t1_or_rb, t1_or_pj_dbl=t1_or_pj_dbl, t1_or_xc_bfp8=t1_or_xc_bfp8,
-                         fold_bias=fold_bias, t1_or_ln_mb=t1_or_ln_mb, t1_or_drop_eps=t1_or_drop_eps, ws_qc=ws_qc, ws_wo_res=ws_wo_res)
+                         fold_bias=fold_bias, t1_or_ln_mb=t1_or_ln_mb, t1_or_drop_eps=t1_or_drop_eps, ws_qc=ws_qc, ws_wo_res=ws_wo_res,
+                         wpair4_tile=wpair4_tile)
     return (sum(t * (MG.tile_bytes(ttnn.bfloat8_b) if ((t1_cb_b8(i, w8, b8, b8b) and not (use_wpair and i in (24, 25)))
                                                        or (xn8 and i == 1) or (g8 and i == 19) or (x8 and i == 7)
                                                        or (t1_or and t1_or_xc_bfp8 and i == 16))
@@ -3424,7 +3460,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
               split=False, mcast=False, fg=False, pair=False, launch=None, stats=None, gm=False, opts=None,
               no_gb=0, xn8=False, b8b=False, wstream=False, wpair=0, pair4=None,
               zpipe=None, gout_fl=None, outer_res=None, z_out=None, t1_or_cfg=None, fold_bias=False, p_half=0,
-              sigpoly_ov=None, wpair_trid=None, ln_fid=None):
+              sigpoly_ov=None, wpair_trid=None, ln_fid=None, wpair4_tile=0):
     """The program of channel group `group` of the T1_PLANS entry for this call, `il` row tiles per item.
     `ln1` (T1_LN1): 1 the launch also writes xn into `xn`, 2 it reads xn as `x` and runs no layer_norm.
     `launch`: this launch's (Q0, QN, N0, NG) from t1_layout, else t1_group's for `group`.
@@ -3547,6 +3583,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     if opt_wfl:
         abl.append(("T1WFL", "1"))
     wpair = int(wpair) if (wpair and b8 and il == 8 and split and not skip_rd_stage) else 0
+    eff_wpt = int(wpair4_tile) if (wpair and use_pair4 and wpair4_tile) else 0
     if wpair:
         abl.append(("T1_WPAIR", str(wpair)))
         if T1_WPAIR_OP:
@@ -3556,12 +3593,18 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             abl.append(("T1_WPAIR_TRID", str(eff_wpair_trid)))
         if use_pair4:
             abl.append(("T1_PAIR4", "1"))
+        if eff_wpt:
+            abl.append(("T1_WPAIR4_TILE", str(eff_wpt)))
     eff_zpipe = int(T1_ZPIPE) if zpipe is None else int(zpipe)
     eff_gout_fl = int(T1_GOUT_FL) if gout_fl is None else int(gout_fl)
     if eff_zpipe and opt_gwr and split and not (ln1 == 2) and (eff_zpipe != 2 or qn >= 4):
         abl.append(("T1_ZPIPE", str(eff_zpipe)))
     if eff_gout_fl:
         abl.append(("T1_GOUT_FL", str(eff_gout_fl)))
+    if _t1_exp_swar():
+        abl.append(("T1_EXP_SWAR", "1"))
+    if _t1_il32_one_pkt():
+        abl.append(("T1_IL32_ONE_PKT", "1"))
     sp_sig = _sigpoly(True, allow_lut2z=True) if sigpoly_ov is None else int(sigpoly_ov)
     if _t1_psig() or (fg and sp_sig and not RNE & 2):
         abl.append(("T1_PSIG", "1"))
@@ -3650,7 +3693,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
                          no_gb=no_gb, t1_lnf=t1_lnf, b8b=b8b, plan=(1, il) if wstream else None, wstream=wstream, wpair=wpair,
                          pair4=use_pair4, t1_or=t1_or, t1_or_rb=or_rb, t1_or_pj_dbl=or_pj_dbl,
                          t1_or_xc_bfp8=or_xc_b8, fold_bias=bool(fold_bias and no_gb), ws_qc=ws_qc, ws_wo_res=ws_wo_res,
-                         t1_or_ln_mb=or_mb if t1_or else None, t1_or_drop_eps=or_drop_eps)
+                         t1_or_ln_mb=or_mb if t1_or else None, t1_or_drop_eps=or_drop_eps, wpair4_tile=eff_wpt)
     g8 = outs[2].dtype == ttnn.bfloat8_b
     use_xn8 = bool(xn8 and ln1 == 0)
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
@@ -3868,7 +3911,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or l1_out not in ("a", "b")):
             raise ValueError("gather mask probe requires binary mask and single-group b placement")
         gm = mask is not None and (fg or T1_GMASK)
-        nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp, wstream=wstream, il=il, xn8=ws_xn8 if wstream else False)
+        if int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0) in (8, 16, 32):
+            _fnb = int(os.environ.get("TT_BIO_T1_FORCE_NB", "0") or 0)
+            _l1_dm = float(os.environ.get("TT_BIO_T1_L1_FRAC", "0.85") or 0.85) * _tt()._l1_bank_bytes()
+            nb, split = _fnb or _t1_nb_pref(pkey), False
+            for _n in ((_fnb,) if _fnb else (_t1_nb_pref(pkey), _t1_nb_pref(pkey) // 2, 4, 2)):
+                if _n >= 2 and t1_cb_bytes(*pkey, "gather" if gm else mask is not None, nb=_n, w8=w8, split=True,
+                                           b8=b8, il=il, fg=fg, fgd=t1_opts[10], zpre=t1_opts[11],
+                                           no_gb=1 if (T1_LN_NO_GB or no_gb) else 0, xn8=bool(xn8 or T1_XN8),
+                                           g8=g8, x8=x.dtype == ttnn.bfloat8_b) <= _l1_dm:
+                    nb, split = _n, True
+                    break
+        else:
+            nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp, wstream=wstream, il=il, xn8=ws_xn8 if wstream else False)
         if l1_out:
             _free_l1 = _tq()._free_l1
             if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
@@ -3892,13 +3947,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     want_wpair = int(T1_WPAIR) if T1_WPAIR else (2 if wpair else 0)
     want_gwrp4 = bool(gwrp4)
     want_pair4 = bool(T1_PAIR4 or want_gwrp4)
+    want_wpt = (int(os.environ["TT_BIO_T1_WPAIR4_TILE"]) if "TT_BIO_T1_WPAIR4_TILE" in os.environ else int(T1_WPAIR4_TILE)) if want_pair4 else 0
     use_or = False
     or_cfg = None
     if outer_res is not None:
         pi, pj = outer_res
         kt_or = int(x.padded_shape[-1]) // TILE
         gout_dt = ttnn.bfloat8_b if g8 else ttnn.bfloat16
-        l1_gate_or = (0.87 if (T1_PAIR4 and T1_ALLOW_PAIR4_L1) else 0.85) * _tt()._l1_bank_bytes()
+        _l1_frac_or = (
+            float(os.environ["TT_BIO_T1_L1_FRAC"])
+            if "TT_BIO_T1_L1_FRAC" in os.environ
+            else (0.87 if (T1_PAIR4 and T1_ALLOW_PAIR4_L1) else 0.85)
+        )
+        l1_gate_or = _l1_frac_or * _tt()._l1_bank_bytes()
         mask_tag = "gather" if gm else mask is not None
         ok_base = (
             stats is None and groups == 1 and not wstream and not pair
@@ -3987,7 +4048,10 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            ln_fid_eff,
            pair, stats is not None, T1_STATS_RND, wstream, want_wpair,
            int(T1_WPAIR_OP), int(want_pair4), int(want_gwrp4), eff_zpipe, eff_gout_fl,
-           eff_wpair_trid, T1_PROF is not None, use_or, lut2z_ns_req,
+           eff_wpair_trid, int(want_wpt), T1_PROF is not None, use_or, lut2z_ns_req,
+           _t1_exp_swar(),
+           _t1_il32_one_pkt(),
+           int(os.environ.get("TT_BIO_T1_FORCE_IL", "0") or 0),
            or_cfg if use_or else None,
            (int(or_opts["wr_mode"]), int(bool(or_opts["zo_op"])), int(or_opts["pfid"]), int(or_opts["qfid"]),
             int(bool(or_opts["no_pre"])), _t1_or_ln_mb_eff(or_cfg[0], or_cfg[2], ln_mb_opt=or_opts["ln_mb"]),
@@ -4032,6 +4096,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         if entry is None:
             wp_g = 0
             p4_g = False
+            wpt_g = 0
             sp_sig_g = None
             opts_g = t1_opts
             if want_wpair and b8 and il == 8 and split and not wstream:
@@ -4058,6 +4123,15 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                         if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=True, **cb_kw_lut) <= l1_gate:
                             sp_sig_g = 4
                             opts_g = opts_g[:6] + (True,) + opts_g[7:10] + (3,) + opts_g[11:]
+                    if want_wpt > 0:
+                        _wpt_l1 = (float(os.environ["TT_BIO_T1_L1_FRAC"]) * _l1_bank_bytes()
+                                   if "TT_BIO_T1_L1_FRAC" in os.environ else l1_gate)
+                        _wpt_fgd = opts_g[10]
+                        _cb_kw_wpt = dict(cb_kw, fgd=_wpt_fgd)
+                        for _wt in range(min(want_wpt, -(-q_g // 2)), 0, -1):
+                            if t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=True, wpair4_tile=_wt, **_cb_kw_wpt) <= _wpt_l1:
+                                wpt_g = _wt
+                                break
                 elif t1_cb_bytes(*pkey, "gather" if gm else mask is not None, pair4=False, **cb_kw) <= l1_gate:
                     wp_g = want_wpair
             entry = _CACHE[launch_key] = _build_t1(
@@ -4066,7 +4140,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
                 wstream=wstream, wpair=wp_g, pair4=p4_g, zpipe=eff_zpipe, gout_fl=eff_gout_fl,
                 outer_res=outer_res if use_or else None, z_out=z_out if use_or else None,
                 t1_or_cfg=or_cfg if use_or else None, fold_bias=_fb, p_half=_l2zf,
-                sigpoly_ov=sp_sig_g, wpair_trid=eff_wpair_trid, ln_fid=ln_fid_eff)
+                sigpoly_ov=sp_sig_g, wpair_trid=eff_wpair_trid, ln_fid=ln_fid_eff, wpair4_tile=wpt_g)
         src = xn if ln1 == 2 else x
         r_addrs = (src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
                    wgo.buffer_address(), ln_w.buffer_address(), ln_b.buffer_address(),
