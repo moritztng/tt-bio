@@ -338,6 +338,7 @@ def _apply_pl_checkpoint(
         ("feats_pair_repr", "pair", "nn.pair_repr_builder.init_repr_factory.linear_out.weight"),
         ("feats_pair_cond", "pair", "nn.pair_repr_builder.cond_factory.linear_out.weight"),
     ]
+    ckpt_custom: set[str] = set()
     for feat_key, mode, weight_key in factory_specs:
         feats = list(nn_cfg.get(feat_key) or [])
         if not feats or weight_key not in out_state:
@@ -351,6 +352,7 @@ def _apply_pl_checkpoint(
                 known_dim += int(probe.get_creator(fname, **nn_cfg).get_dim())
             except OSError:
                 unknowns.append(fname)
+        ckpt_custom.update(unknowns)
         if not unknowns:
             if known_dim != target_dim:
                 raise ValueError(
@@ -389,6 +391,22 @@ def _apply_pl_checkpoint(
             raise ValueError(
                 f"PL checkpoint {ckpt_path.name}: declared dims for {feat_key} sum to {used_declared}, "
                 f"expected {remaining}"
+            )
+
+    # A cond spec that names a channel this checkpoint does not register must be refused, not
+    # ignored. The adapter-safetensors branch below already compares the registry's channels with
+    # the checkpoint's `cond.<channel>.*` keys and raises on any mismatch; a PL `.ckpt` carries its
+    # channels as custom feature names instead, and had no such check. An undeclarable name simply
+    # never matched a feature, so the spec was accepted, the design ran, it billed, and it came
+    # back byte-identical to the unconditioned run with nothing to say the name was meaningless
+    # (live: `__no_such_channel__`, job a706b23b9b00, 2026-12-30).
+    if declared_dims:
+        unregistered = sorted(set(declared_dims) - ckpt_custom)
+        if unregistered:
+            raise ValueError(
+                f"PL checkpoint {ckpt_path.name}: cond spec declares channel(s) {unregistered} "
+                f"that this checkpoint does not register; registered channels: "
+                f"{sorted(ckpt_custom)}"
             )
 
     config["nn"] = nn_cfg
