@@ -41,6 +41,11 @@ rows = [row(t0 + 10 * B, "c", [0])]
 for t in range(t0, t0 + 3 * B, 60):
     assert book.lapse(rows, t, busy=lambda: set()) == rows
 
+# a dead release leg's booking goes even before its start; a live leg's, a hand-made release hold and other owners stay
+rows = [row(t0 + 60, o, [3]) for o in ("release:spd_qb1_card3:11", "release:spd_qb1_card3:12", "release:lead-supervisor-0632", "x:11")]
+assert [r[2] for r in book.drop_dead_legs(rows, alive=lambda p: p == 12)] == [r[2] for r in rows[1:]]
+assert book.drop_dead_legs([row(t0, "release:spd_qb1_card3:%d" % os.getpid(), [3])])
+
 # busy_now on this host returns a set and never raises
 assert isinstance(book.busy_now(), set)
 print("ok")
