@@ -379,7 +379,15 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "diff_lanes", "dit_qsplit", "dit_sdpa_rd", "dit_sig_cons", "dit_sig_bf16",
                                    "dit_hifi2", "dit_w8", "dit_qkvf_h2", "triatt_lofi_sn", "dit_gres_m2", "dit_gres_96", "dit_fc12g_b2a_96",
                                    "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse", "dit_fc12g_fpu", "dit_qkvg_104",
-                                   "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_skip_ones_mask"}
+                                   "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_skip_ones_mask",
+                                   "opm_prologue", "opm_fused_chunked", "triatt_ln_w8", "trimul_t2_w8",
+                                   "trimul_t2_wmc", "trimul_t2fold"}
+# opm_prologue + opm_fused_chunked + triatt_ln_w8 + trimul_t2_w8 + trimul_t2_wmc + trimul_t2fold (spd-m-boltz2-9, graded
+# 2026-12-30 as one stack): 44-fold BH normal grade (11 complexes x seeds 101-104, 5 samples, qb1/qb2) PASS, 0 failed:
+# CA-lDDT +0.0017 [+0.0008, +0.0026], DockQ -0.0027 [-0.0110, +0.0068], TM +0.0028 [-0.0038, +0.0113], lrmsd +0.726
+# [-0.076, +1.557], pLDDT +0.0005, docking 24/44 both arms, same-seed pose median 1.468 A vs 2.046 A A/A floor.
+# ABBA (b2bh, p300c, AICLK 1350, 5 quads all same sign): -0.101 +- 0.022 s/fold (~-2.3%). Fast measured -0.8% (ns), so
+# the four fast-flat members are in _B2_BH_FAST_DROP and fast is unchanged.
 # trimul_t1_fgate, trimul_t1_fgmask, trimul_ln_fused (S9 bisect fallback fgate_poly6_lnf, graded 2026-12-20):
 # runs Blackhole bh_fg path on pkey=(4,8,4) (il=16, nb=4; l1_out="a" at (1,512) and dram_il at all other S) with
 # poly6 sigmoid and fused norm_in on T1/T2. Not bit-exact. trimul_t1_lut2z stays off (S9 FAILED set512 on tm
@@ -481,12 +489,12 @@ _B2_BH_FAST_EXTRA = frozenset({
     "trimul_t1_lofi", "trimul_bres_lofi", "pair_trans_pb_lofi", "trimul_t1_gwrp4",
     "triatt_tail_wmc", "trimul_t1_il4", "ws_ln_resid", "dit_qkvg_sig", "dit_10x12",
     "single_track_fuse", "trimul_t2_lofi", "pwa_heads",
-    "trimul_t1_lut2z", "trimul_sig_lut2", "triatt_ln_w8", "trimul_t2_w8",
+    "trimul_t1_lut2z", "trimul_sig_lut2",
     "triatt_bias_prescale", "dit_mask_chain", "dit_mask_mcast",
     "pair_bfp8z", "of3_pair_bfp8z", "t2_z8_fpu", "t2_pk_all", "t2_pk_in2",
     "dit_adaln_lofi",
 })
-_B2_BH_FAST_DROP = frozenset({"dit_qkvg_104"})
+_B2_BH_FAST_DROP = frozenset({"dit_qkvg_104", "opm_prologue", "opm_fused_chunked", "trimul_t2_wmc", "trimul_t2fold"})
 BH_LEVERS_FAST = (BH_LEVERS_NORMAL - _B2_BH_FAST_DROP) | _B2_BH_FAST_EXTRA
 
 _B2_T1_NB_8 = {(4, 8, 4): 8}
