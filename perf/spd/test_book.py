@@ -175,3 +175,45 @@ rows = [win(t0 + 4 * 3600, 600, "p", [1]), win(t0 + 4 * 3600, 600, "q", [2])]
 assert book.pull(rows, 1, t0, feed_end=no_feed) and book.pull(rows, 2, t0 + 60, feed_end=no_feed)
 assert not book.pull(rows, 1, t0 + book.PULL_S, feed_end=no_feed) and book.pull(rows, 2, t0 + book.PULL_S, feed_end=no_feed)
 print("ok pull cards")
+
+# fairness (12-30): a booking that release legs pushed back for FAIR_S goes next, once, and never at a release's expense for long
+import contextlib, io, json
+def cli(now, *a):
+    book.time.time = lambda: now
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = book.main(list(a))
+    return rc, out.getvalue().split()
+_t, _busy = book.time.time, book.busy_now
+book.BLOCKS = book.BAD = d
+book.LOCKS, book.lapse.__defaults__ = d + "/none_*", (lambda: {0, 1, 2, 3},)
+for f in (book.F, book.F + ".first", book.F + ".seen", book.F + ".pull"):
+    os.path.exists(f) and os.remove(f)
+FT = 2 * 10**9
+assert cli(FT, "take", "release:a", "2", "3600")[0] == 0
+assert int(cli(FT, "add", "lane", "2,3", "4000")[1][0]) == FT + 3600
+t = FT
+while t < FT + 3600 + book.FAIR_S - 600:      # leg after leg, each booked before the last ends
+    t += 600
+    cli(t, "take", "release:a", "2", "3600")
+    assert cli(t, "turn", "2")[0] == 0, "not due yet"
+t = FT + 3600 + book.FAIR_S
+cli(t - 300, "take", "release:a", "2", "600")
+assert cli(t, "turn", "2")[0] == book.NOT_YOUR_TURN and cli(t, "turn", "1")[0] == 0
+cli(t + 5, "take", "release:b", "3", "900")   # a leg that already held card 3 delays it by its own length only
+start = {r[2]: r[0] for r in book.read(t + 5)}["lane"]
+assert start == t + 5 + 900, start - t
+cli(t + 10, "rm", "release:a"); cli(t + 10, "rm", "release:b")
+s, e = map(int, cli(t + 20, "add", "lane", "2,3", "4000")[1])
+assert s <= t + 80
+assert cli(e - 5, "turn", "3")[0] == book.NOT_YOUR_TURN      # its turn lasts until its end
+assert cli(e + 5, "turn", "3")[0] == 0
+# after a turn the releases have the card for FAIR_S, whoever else is due
+cli(e + 6, "take", "release:c", "2", "600"); cli(e + 6, "add", "lane2", "2", "3000")
+h = json.load(open(book.F + ".first")); h["first"]["lane2"] = e - book.FAIR_S; json.dump(h, open(book.F + ".first", "w"))
+assert cli(e + 10, "turn", "2")[0] == 0
+for k in range(0, book.FAIR_S + 60, 600):
+    cli(e + 10 + k, "take", "release:c", "2", "900")
+assert cli(e + book.FAIR_S + 60, "turn", "2")[0] == book.NOT_YOUR_TURN
+book.time.time = _t
+print("ok fair")

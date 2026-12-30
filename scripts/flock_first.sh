@@ -13,6 +13,10 @@
 # its card for SECONDS with `book.py take`, which moves any booking it lands on to the next free slot, and the reaper
 # drops the booking the moment this script exits. Without it the booker cannot see the leg: on 11-03 qb1 runners
 # found their booked windows started under a release leg and rebooked by hand, one 11.5 h out.
+#
+# With --book the leg first asks `book.py turn CARD` (every 20 s while it waits). A booking that release legs have pushed
+# back for FAIR_S is due: the leg then leaves the flock alone and continues the waiters it stopped, one of which is that
+# booking's runner. FLOCK_FIRST_URGENT=1 (a customer hotfix) does not ask.
 set -u
 book= span=
 [ "${1:-}" = --book ] && { book=$2 span=$3; shift 3; }
@@ -40,6 +44,17 @@ stop_waiters() {
         grep -qx "$p" "$reg" 2>/dev/null && continue
         kill -STOP "$p" 2>/dev/null && echo "$p" >> "$reg"
     done
+}
+
+asked=-99 mine=0
+my_turn() {
+    [ -z "$book" ] || [ -n "${FLOCK_FIRST_URGENT:-}" ] && return 0
+    if (( SECONDS - asked >= ${FLOCK_FIRST_ASK:-20} )); then
+        asked=$SECONDS
+        python3 "$book" turn "$card" 9>&-
+        [ $? = 9 ] && mine=1 || mine=0     # only a clear "not yours" holds a release, never a broken or older booker
+    fi
+    return $mine
 }
 
 # One background process both renews a live --book entry before it expires (so a leg running past its
@@ -73,7 +88,16 @@ setsid bash -c '
 exec 9>>"$lock"
 # The wait is named gate_fanout-wait so a host-wide release-priority watcher (qb1's relprio.sh
 # matches "gate_fanout") never stops the gate's own waiter.
-until flock -n 9; do stop_waiters; ( exec -a gate_fanout-wait flock -w 2 9 ) && break; done
+while :; do
+    if my_turn; then
+        flock -n 9 && break
+        stop_waiters
+        ( exec -a gate_fanout-wait flock -w 2 9 ) && break
+    else
+        [ -s "$reg" ] && { xargs -r kill -CONT < "$reg" 2>/dev/null; : > "$reg"; }
+        sleep 2
+    fi
+done
 if [ -n "$book" ]; then
     read -r _ end < <(python3 "$book" take "$owner" "$card" "$span" --note "release leg (flock_first)" 9>&-)
     [ -n "${end:-}" ] && echo "$end" > "$endf"

@@ -2393,3 +2393,19 @@ def test_host_env_expands_card_placeholder_in_command_and_probe():
     assert "TT_METAL_CACHE=/r/mc-c7" in seen[0]
     assert "mkdir -p /r/mc-c7" in seen[0]
 
+
+
+def test_flock_first_leaves_the_card_to_a_due_booking(tmp_path):
+    """A booker that says rc 9 holds the leg off the lock and frees the waiters; any other failure does not."""
+    lock, says, log = tmp_path / "spd_qbX_card2.lock", tmp_path / "rc", tmp_path / "log"
+    book = tmp_path / "book.py"
+    book.write_text(f"import sys\nif sys.argv[1] == 'turn': sys.exit(int(open({str(says)!r}).read()))\nprint(1, 2)\n")
+    says.write_text("9")
+    env = {**os.environ, "FLOCK_FIRST_ASK": "1", "FLOCK_FIRST_GRACE": "0"}
+    leg = subprocess.Popen(["bash", str(REPO / "scripts" / "flock_first.sh"), "--book", str(book), "600", str(lock),
+                            "sh", "-c", f"echo leg >> {log}"], env=env)
+    time.sleep(1)
+    subprocess.run(["flock", str(lock), "sh", "-c", f"echo lane >> {log}"], check=True, timeout=10)
+    assert leg.poll() is None and log.read_text() == "lane\n"
+    says.write_text("1")   # a crash of the booker exits 1: the release goes on
+    assert leg.wait(timeout=20) == 0 and log.read_text() == "lane\nleg\n"
