@@ -34,7 +34,9 @@ def test_mol1_set_only_at_448(wh, fast, monkeypatch):
         assert "trimul_t1_wstream" not in got
     for c_z in (128, 256, 384):           # Protenix-v1, Protenix-v2, OpenDDE: no Mol-1 lever
         other = _levers(c_z, wh, fast, monkeypatch)
-        assert not other & {"trimul_t1_c320", "trimul_t1_c448", "opm_prologue", "opm_fused_chunked", "opm_fused"}
+        assert not other & {"trimul_t1_c320", "trimul_t1_c448", "opm_fused"}
+        if c_z != 256:                    # Protenix-v2 carries the OPM pair from its own trunk stack on both chips
+            assert not other & {"opm_prologue", "opm_fused_chunked"}
     assert P.MOL1_BH | P.MOL1_BH_L3 | P.MOL1_WH | P.MOL1_BH_FAST | P.MOL1_WH_FAST <= set(T.LEVERS)
     assert "opm_fused" not in got         # Boltz-2's resident opm_fused stays off Protenix / Mol-1
     if not wh or fast:
