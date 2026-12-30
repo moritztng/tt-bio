@@ -285,11 +285,12 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_act_l1_tok", "dit_cond_l1_b1", "opm_fused", "atom_dit_fuse",
                                                     "dit_fc12g_fpu", "dit_qkvg_104",
                                                     "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused",
-                                                    "trimul_skip_ones_mask"}
+                                                    "trimul_skip_ones_mask", "opm_prologue", "opm_fused_chunked",
+                                                    "triatt_ln_w8", "trimul_t2_w8", "trimul_t2_wmc", "trimul_t2fold"}
     assert B.WH_LEVERS_NORMAL <= B.WH_LEVERS_FAST
     assert B.BH_LEVERS_NORMAL - B._B2_BH_FAST_DROP <= B.BH_LEVERS_FAST
     assert B.BH_LEVERS_FAST - (B.BH_LEVERS_NORMAL - B._B2_BH_FAST_DROP) == B._B2_BH_FAST_EXTRA
-    assert B._B2_BH_FAST_DROP == {"dit_qkvg_104"}
+    assert B._B2_BH_FAST_DROP == {"dit_qkvg_104", "opm_prologue", "opm_fused_chunked", "trimul_t2_wmc", "trimul_t2fold"}
     assert not ({"diffusion_bf16", "dit_sdpa", "atom_sdpa"} & (B.LEVERS_FAST | B.WH_LEVERS_FAST | B.BH_LEVERS_FAST))
 
 
