@@ -1487,7 +1487,13 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     rafe_sd = _sub(
         model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
     compact = None
-    if (env_flag("TT_BIO_OF3_COMPACT_APC_SINGLE", _hp.COMPACT_APC_SINGLE)
+    # Default: on for --fast on Blackhole (11-set grade at 512 tokens, both models, PASS: spd-m-of3-11
+    # bh_of3_compact1_fast_g512; -5 to -8 % of a fold). Normal mode (-1 to -2 %, below the bar) and
+    # Wormhole (ungraded) keep the host path. An explicit TT_BIO_OF3_COMPACT_APC_SINGLE decides.
+    from tt_bio import tenstorrent as _tt
+    compact_default = _hp.COMPACT_APC_SINGLE or (
+        bool(_tt._FAST_MODE) and _tt.arch_name() == "blackhole")
+    if (env_flag("TT_BIO_OF3_COMPACT_APC_SINGLE", compact_default)
             and not env_flag(DEVICE_REF_ATOM, False)):
         singles = _hp.ref_atom_single_inputs(host.features)
         compact = _hp.prep_input_atom_encoder_compact(
