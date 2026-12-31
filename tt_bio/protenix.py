@@ -645,11 +645,9 @@ MOL1_WH_G11 = frozenset({
     "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
 })
 # Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, levers + _MOL1_WH_FAST_KNOBS; grades and speed in
-# state/whx/DDEV2-MOL1-W2.md). `atom_dit_fuse` and `dit_bf16` are left out. The S512 diffusion
-# rollout hung ("fetch queue wait" timeout) with three sets that had `atom_dit_fuse`, the last one
-# without `dit_bf16`. The full set minus `atom_dit_fuse` ran 16/16 folds on 9TH6_512 and 9DBP_512.
-# That makes it the main suspect, not a proven root cause: a set that passed the same 16 folds
-# hung later on another input. `dit_bf16` gave no measurable speed and is not cleared either.
+# state/whx/DDEV2-MOL1-W2.md). The knobs apply only while every lever below is active, so
+# TT_BIO_LEVERS=-<one of them> also turns every knob off: do not read such an arm as a one-lever A/B.
+# `dit_bf16` is left out (no measurable speed).
 MOL1_WH_W2 = frozenset({
     "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_qkvg_sig",
     "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4",
@@ -723,16 +721,18 @@ _MOL1_WH_FAST_KNOBS = (
     ("dit_mcast", "SIG_POLY", True),
     ("dit_mcast", "SILU_POLY", True),
     ("dit_mcast", "WH_QKVG_384", True),
-    ("protenix", "_DIT_FC12G_LOFI", True),
+    # The DiT LoFi knobs and _ADALN_FSIG stay off, as in OpenDDE v2's set. With them on, the 512-token
+    # diffusion rollout hung at random ("fetch queue wait" timeout) in every set tried.
+    ("protenix", "_DIT_FC12G_LOFI", False),
     ("protenix", "_DIT_SHOIST_GX", 12),
-    ("protenix", "_DIT_SHOIST_LOFI", True),
+    ("protenix", "_DIT_SHOIST_LOFI", False),
     ("protenix", "_DIT_SHOIST_SBW", 4),
     ("protenix", "_ATOM_LIN_HIFI2", False),
     ("protenix", "_ATOM_DIT_B8", False),
-    ("tenstorrent", "_ADALN_FSIG", True),
+    ("tenstorrent", "_ADALN_FSIG", False),
     ("tenstorrent", "_ADALN_G1_FAST", True),
-    ("tenstorrent", "_DIT_GRES_LOFI", True),
-    ("tenstorrent", "_DIT_QKVG_LOFI", True),
+    ("tenstorrent", "_DIT_GRES_LOFI", False),
+    ("tenstorrent", "_DIT_QKVG_LOFI", False),
 )
 MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST | MOL1_WH_G11 | MOL1_WH_W2
 # Blackhole --fast adds the shared trunk pack graded on Galaxy .33 (ttnn 0.68.0, _ttnn.so md5 1038d032,
