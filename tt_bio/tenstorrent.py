@@ -2233,6 +2233,7 @@ def forget_trimul_inproj_refusals() -> None:
     next refusal, if there is one, records again.
     """
     _TRIMUL_INPROJ_FUSED_CAP.clear()
+    _TRIMUL_T1_HALVINGS.clear()
     _trimul_tail.T1_REFUSED.clear()
 
 
@@ -2242,12 +2243,28 @@ def forget_trimul_inproj_refusals() -> None:
 # so the share stops at a third. Never below the fused projection's measured cap, so a part that reports no DRAM keeps it.
 T1_DRAM_DEN = 3
 
+# Times DRAM refused a shape's channel loop while T1's outputs were live. Kept apart from the fused budget above,
+# because under T1 no fused projection exists: charged to it, one refusal at T1's whole-hidden "chunk" halved the
+# budget below a single 32-channel chunk, so the incumbent route started at a sub-tile chunk with its slices joined
+# on the host, in every later trimul of the process. ESMFold2 at 1536 tokens on Wormhole took ~12 min per trunk step
+# that way instead of ~25 s.
+_TRIMUL_T1_HALVINGS: dict = {}
+
 
 def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
     """Bytes T1's outputs (a, b, g_out) may occupy at this shape: the part's T1 share of DRAM, halved with the
     shape's fused budget each time the device refused that shape."""
     share = max(_TRIMUL_INPROJ_FUSED_BYTES, _dram_total_bytes() // T1_DRAM_DEN)
-    return share * _trimul_inproj_budget(seq_len, hidden, batch) // _TRIMUL_INPROJ_FUSED_BYTES
+    halvings = _TRIMUL_T1_HALVINGS.get(_trimul_chunk_key(seq_len, hidden, batch), 0)
+    return (share * _trimul_inproj_budget(seq_len, hidden, batch) // _TRIMUL_INPROJ_FUSED_BYTES) >> halvings
+
+
+def _t1_refused_chunk(seq_len: int, hidden: int, batch: int) -> int:
+    """Record a DRAM refusal met while T1's outputs were live and return the channel chunk the incumbent route
+    retries at: the width it would have started at without T1. If DRAM refuses that too, the fused budget narrows it."""
+    key = _trimul_chunk_key(seq_len, hidden, batch)
+    _TRIMUL_T1_HALVINGS[key] = _TRIMUL_T1_HALVINGS.get(key, 0) + 1
+    return _trimul_inproj_chunk_cap(seq_len, hidden, batch, _trimul_chunk_size(seq_len, hidden, batch))
 
 
 # Narrowest channel chunk the in-projection may take. The channel loop consumes the fused
@@ -13694,6 +13711,7 @@ class TriangleMultiplication(Module):
                         and (large_seq or "clash with L1 buffers" not in msg)):
                     raise
                 learned_from_refusal()
+                t1_held = t1 is not None
                 if t1 is not None:
                     # T1's a and b may already be consumed, so the retry takes the incumbent route
                     # from a fresh input norm; its g_out goes with g_out_fused below.
@@ -13771,6 +13789,16 @@ class TriangleMultiplication(Module):
                     taped_gout_off = 0
                     taped_gout_pg_ok = False
                 if held_oom:
+                    continue
+                if oom and t1_held:
+                    chunk_size = _t1_refused_chunk(H, self._hidden, batch)
+                    n_pairs = self._hidden // chunk_size
+                    group = _trimul_inproj_group(H, chunk_size, batch, n_pairs)
+                    host_acc = host_acc or _sub_tile_join(x_in, chunk_size)
+                    gp_in_chunks = self._gp_in_chunks(chunk_size, group)
+                    print(f"[tt-bio] trimul DRAM refused a block beside T1's outputs (seq {H}): retrying without "
+                          f"T1 at chunk {chunk_size} x group {group}. The tt-metal 'Out of Memory' line above is "
+                          f"expected and handled; the result is unchanged.", file=sys.stderr, flush=True)
                     continue
                 if oom:
                     was = (chunk_size, group)
