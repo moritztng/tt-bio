@@ -55,6 +55,8 @@ IDLE_WARM_S = 5.0
 #: ``wait`` on a run's events). Half of ``IDLE_WARM_S``, so a worker waiting for work is
 #: always seen as live by the rule above.
 LONG_POLL_S = IDLE_WARM_S / 2
+#: The most events one answer of a run's events carries; the rest follow on the next ask.
+EVENTS_PAGE = 500
 #: A job whose lease spent longer than this before it started loaded its weights (``load_s``);
 #: shorter is the between-jobs bookkeeping of a worker that already held them.
 COLD_LOAD_S = 2.0
@@ -844,15 +846,19 @@ class ControllerStore:
         (``LONG_POLL_S`` at most) or until the run ends, so a reader that polls with it
         learns of the end at once and of progress at its usual pace."""
         return self._hold(self._ended, wait, lambda: self._events(run_id, after),
-                          lambda answer: answer["status"] != "running")
+                          lambda answer: answer["status"] != "running"
+                          or len(answer["events"]) == EVENTS_PAGE)
 
     def _events(self, run_id: str, after: int) -> dict[str, Any]:
         with self._connect() as conn:
+            # One snapshot for all the reads: in autocommit a job could end between them, and the
+            # reader would get a final status without that job's `done` event.
+            conn.execute("BEGIN")
             events = [
                 {"seq": row["seq"], **json.loads(row["event_json"])}
                 for row in conn.execute(
-                    "SELECT seq, event_json FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 500",
-                    (run_id, after),
+                    "SELECT seq, event_json FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
+                    (run_id, after, EVENTS_PAGE + 1),
                 )
             ]
             run = conn.execute("SELECT status FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -866,9 +872,12 @@ class ControllerStore:
                 """,
                 (run_id,),
             ).fetchone()
+        status = run["status"] if run else "missing"
+        if len(events) > EVENTS_PAGE:
+            status = "running"  # a reader stops at a final status, so not before the last page
         return {
-            "events": events,
-            "status": run["status"] if run else "missing",
+            "events": events[:EVENTS_PAGE],
+            "status": status,
             "total": totals["total"] or 0,
             "ok": totals["ok"] or 0,
             "failed": totals["failed"] or 0,

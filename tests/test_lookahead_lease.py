@@ -107,11 +107,12 @@ def test_a_held_job_survives_its_worker_being_killed(tmp_path):
     after it come back to the queue once the lease lapses, and another chip folds them. The held
     job spent one of its MAX_LEASES attempts without running, so the default of two still leaves it
     a whole worker."""
-    store = H.ControllerStore(tmp_path / "c.sqlite3", lease_s=0.2)
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
     _run(store, "r", 2)
     first = store.lease({"worker": _worker("a", WARM)})["jobs"][0]["id"]
     held = store.lease({"worker": _worker("a", WARM), "finishing": [first], "run_id": "r"})["jobs"][0]["id"]
-    time.sleep(0.4)                                    # worker a is gone: its leases lapse
+    with store._write() as conn:                       # worker a is gone: its leases lapse
+        conn.execute("UPDATE jobs SET lease_until=? WHERE worker_id='a'", (time.time() - 1,))
     got = [store.lease({"worker": _worker("b", WARM)})["jobs"][0]["id"]]
     got.append(store.lease({"worker": _worker("b", WARM), "finishing": got})["jobs"][0]["id"])
     assert sorted(got) == sorted([first, held])

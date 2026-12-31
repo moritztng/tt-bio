@@ -5,6 +5,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Fixed
+- **A run's last results could be missed by the client following it.** The controller could report a run as
+  finished without the final job's `done` event, when that job ended while the answer was being read or when more
+  than 500 events were still unread. It now reads each answer from one snapshot and reports a run as finished
+  only with its last events.
+
 ## [0.63.4] - 2026-12-31
 
 ### Fixed

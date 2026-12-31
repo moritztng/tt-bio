@@ -275,3 +275,54 @@ def test_a_controller_that_does_not_hold_is_polled_no_faster_than_before(tmp_pat
         assert time.monotonic() - t0 < 0.2
     finally:
         server.shutdown()
+
+
+def test_a_final_status_never_comes_without_the_last_jobs_event(tmp_path, clock):
+    """A reader stops at the first final status, so the job that ends the run between the
+    controller's event read and its status read must not show in the status alone."""
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    run = _run(store, "j")
+    store.lease({"worker": _worker("a")})
+    connect = store._connect
+
+    class FinishBeforeTheStatusRead:
+        def __init__(self):
+            self.conn, self.done = connect(), False
+
+        def __enter__(self):
+            self.conn.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.conn.__exit__(*exc)
+
+        def execute(self, sql, *args):
+            if "FROM runs" in sql and not self.done:
+                self.done, store._connect = True, connect
+                store.complete_job({"run_id": run, "worker_id": "a",
+                                    "result": {"id": "j", "status": "ok"},
+                                    "event": {"event": "done", "row": {"id": "j", "status": "ok"}}})
+            return self.conn.execute(sql, *args)
+
+    store._connect = FinishBeforeTheStatusRead
+    answer = store.events(run, 0)
+    assert answer["status"] == "running" or "done" in [e["event"] for e in answer["events"]]
+    assert "done" in [e["event"] for e in store.events(run, 0)["events"]]
+
+
+def test_a_run_reads_as_running_until_its_last_page_of_events(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(H, "EVENTS_PAGE", 2)
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    run = _run(store, "j")
+    store.lease({"worker": _worker("a")})
+    for _ in range(4):
+        store.record_event({"run_id": run, "worker_id": "a", "event": {"event": "step"}})
+    store.complete_job({"run_id": run, "worker_id": "a", "result": {"id": "j", "status": "ok"},
+                        "event": {"event": "done", "row": {"id": "j", "status": "ok"}}})
+    seen, after, status = [], 0, "running"
+    while status == "running":
+        answer = store.events(run, after)
+        status, after = answer["status"], answer["events"][-1]["seq"]
+        seen += [e["event"] for e in answer["events"]]
+    assert status == "ok" and "done" in seen
+
