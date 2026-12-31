@@ -1747,3 +1747,38 @@ def test_a_worker_device_death_names_the_fatal_not_the_dispatcher(rg_fresh):
 def test_a_single_traceback_still_reports_its_own_exception(rg_fresh):
     text = "Traceback (most recent call last):\n  File \"a\", line 1\nValueError: bad shape\n"
     assert rg_fresh._fold_error(text) == "ValueError: bad shape"
+
+
+_HUNG_LOG = """\
+  TIMEOUT: device timeout in fetch queue wait, potential hang detected
+\u2717 7bz5: TT_THROW @ /x/system_memory_manager.cpp:663: tt::exception
+tt-bio worker tt-quietbox2:tt2: its chip stopped answering (device timeout) and needs a reset (tt-smi -r) before its next use; exiting
+"""
+
+
+def _gate_for_hung_tests():
+    spec = importlib.util.spec_from_file_location("release_gate_hung", REPO_ROOT / "scripts" / "release_gate.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("log", [
+    _HUNG_LOG,
+    _HUNG_LOG.replace("tt::exception", "tt::exception " + "x" * 600),
+    _HUNG_LOG + "Traceback (most recent call last):\n  File 'd'\nRuntimeError: every local worker exited\n",
+])
+def test_a_hung_chip_is_named_in_the_fold_error(log):
+    """gate_fanout retires the card on this line, so it must survive the 400-character cut."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import gate_fanout
+    release_gate = _gate_for_hung_tests()
+    error = release_gate._fold_error(log)
+    assert gate_fanout.CHIP_HUNG.search(error) and len(error) <= 400
+    assert error.endswith("before its next use; exiting")
+
+
+def test_an_out_of_memory_fold_error_names_no_hung_chip():
+    log = "\u2717 x: TT_THROW @ bank_manager.cpp:439: tt::exception\n  Out of Memory: Not enough space\n"
+    release_gate = _gate_for_hung_tests()
+    assert release_gate._fold_error(log) == "\u2717 x: TT_THROW @ bank_manager.cpp:439: tt::exception"

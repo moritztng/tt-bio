@@ -247,6 +247,11 @@ INIT_FAILED_TRIES = 2
 #: has already passed a leg on another card of that arch: a tree that breaks bring-up everywhere must not retire them
 #: all. A retired card's leg goes back on the queue once (Gate.bounced); if a second card dies under it, it is recorded.
 BRINGUP_FAILED = re.compile(r"device bring-up failed the local-dispatch check")
+#: The worker's (or tt-metal's) words for a chip that no longer answers; the match is the whole line. Such a
+#: card needs a reset, so it is retired without a probe: record:openfold3@p300c on qb2:2 (12-31 17:54Z) said so,
+#: the probe could not look and read it healthy, and a soak that booked the card next hung on it for 2 h.
+#: Not read from a pytest leg, whose tracebacks quote this text from the tests that raise it; those are probed.
+CHIP_HUNG = re.compile(r"[^\n]*(?:chip stopped answering|TIMEOUT: device timeout)[^\n]*")
 #: A pool job notes the host's boot id when it starts. g114 rebooted under five legs of two gates on
 #: 2026-10-11 19:30Z; they never wrote an exit code and their runners waited for one for over an
 #: hour. A different boot id and no exit code means the leg died with the host: run it once more.
@@ -2421,13 +2426,18 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
         # and ladder:boltz2, next on it, died at its first open with a sysmem TT_THROW.
         if not rc and leg.card:
             opened.setdefault(host.arch, set()).add((host.name, card))
-        proved = CARD_STUCK.search(text) or (
-            BRINGUP_FAILED.search(text) or INIT_FAILED.search(text)
-            if opened.get(host.arch, set()) - {(host.name, card)} else None)
+        proved = CARD_STUCK.search(text)
+        # A card that fails bring-up often times out too, so the bring-up guard decides first.
+        if not proved and (BRINGUP_FAILED.search(text) or INIT_FAILED.search(text)):
+            if opened.get(host.arch, set()) - {(host.name, card)}:
+                proved = BRINGUP_FAILED.search(text) or INIT_FAILED.search(text)
+        elif not proved and leg.family not in PYTEST:
+            proved = CHIP_HUNG.search(text)
         dead = None if not rc or card in (None, POOL) else (proved[0] if proved else host.card_dead(card))
         if dead:
             with open(log, "a") as f:
-                f.write(f"\n# {host.name}:{card} failed the card probe after this leg: {dead}\n")
+                how = "is dead by this leg's own output" if proved else "failed the card probe after this leg"
+                f.write(f"\n# {host.name}:{card} {how}: {dead}\n")
         m = re.search(r"^##LEG-START (\d+)", text, re.M)
         start = float(m.group(1)) if m else None
         m = re.search(r"^##CHIP (\d+)", text, re.M)

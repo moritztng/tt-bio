@@ -2564,3 +2564,53 @@ def test_flock_first_leaves_the_card_to_a_due_booking(tmp_path):
     assert leg.poll() is None and log.read_text() == "lane\n"
     says.write_text("1")   # a crash of the booker exits 1: the release goes on
     assert leg.wait(timeout=20) == 0 and log.read_text() == "lane\nleg\n"
+
+
+#: What record:openfold3@p300c printed on qb2:2, 12-31 17:54Z, once release_gate passed the sentence on.
+_HUNG_LEG = ("    FAIL census fold exited 1: \u2717 7bz5: TT_THROW @ system_memory_manager.cpp:663: tt::exception / "
+             "tt-bio worker tt-quietbox2:tt2: its chip stopped answering (device timeout) and needs a reset "
+             "(tt-smi -r) before its next use; exiting\n")
+
+
+def _leg_on_a_booked_card(tmp_path, monkeypatch, output, leg=None):
+    """Run one failing leg that prints `output` on a card whose probe cannot look: booked, so no stdout."""
+    def fake_run(host, card, leg, rdir, f):
+        f.write("##LEG-START 5\n" + output)
+        return 1
+    monkeypatch.setattr(gf, "run_over_ssh", fake_run)
+    monkeypatch.setattr(gf, "CARD_PROBE_GAP_S", 0)
+    h = gf.Host("g", {"arch": "bh", "card_type": "p", "root": "/r", "book": "/b/book.py"}, "c" * 40)
+    h.ssh = lambda *a, **kw: subprocess.CompletedProcess(a, 0, "", "")
+    assert h.card_dead(2) is None
+    leg = leg or gf.Leg("record:openfold3", ["PY"], "record")
+    ex = gf.make_executor("c" * 40, tmp_path, gf.Ledger(tmp_path / "l"), {(leg.name, "bh"): "k"}, "o")
+    return ex(h, 2, leg)
+
+
+@pytest.mark.parametrize("output", [_HUNG_LEG, "  TIMEOUT: device timeout in fetch queue wait, potential hang detected\n"],
+                         ids=["worker", "tt_metal"])
+def test_a_device_timeout_in_the_leg_marks_the_card_dead(tmp_path, monkeypatch, output):
+    with pytest.raises(gf.CardDead) as e:
+        _leg_on_a_booked_card(tmp_path, monkeypatch, output)
+    assert output.strip() == e.value.why.strip()   # the whole line, for chip_recover's --dead reason
+
+
+@pytest.mark.parametrize("output", [
+    "\u2717 x: TT_THROW @ bank_manager.cpp:439: tt::exception\n  Out of Memory: Not enough space to allocate\n",
+    "TT_THROW: Statically allocated circular buffers on core range [(x=0,y=0)] clash with L1 buffers\n",
+    "ValueError: residue index out of range\n",
+    "\u2717 7bz5: TT_THROW @ system_memory_manager.cpp:663: tt::exception\n",
+])
+def test_an_ordinary_fold_failure_does_not_mark_the_card(tmp_path, monkeypatch, output):
+    assert _leg_on_a_booked_card(tmp_path, monkeypatch, output)["verdict"] == "FAIL"
+
+
+@pytest.mark.parametrize("output, leg", [
+    # A tree that breaks bring-up times out on every card: nothing else has passed, so no card is retired.
+    ("RuntimeError: device bring-up failed the local-dispatch check\nTIMEOUT: device timeout\n", None),
+    # pytest quotes the source of a failing test, and some tests raise these words themselves.
+    ('E   raise RuntimeError("TIMEOUT: device timeout in fetch queue wait")\n',
+     gf.Leg("pytest_device:0/4", ["PY"], "pytest_device")),
+])
+def test_a_quoted_or_bringup_timeout_is_left_to_the_probe(tmp_path, monkeypatch, output, leg):
+    assert _leg_on_a_booked_card(tmp_path, monkeypatch, output, leg)["verdict"] == "FAIL"

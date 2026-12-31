@@ -2500,7 +2500,30 @@ def _exception_after(lines: list[str], start: int) -> str:
     return ""
 
 
+def _with_hung_chip(error: str, text: str, limit: "int | None" = None) -> str:
+    """`error`, followed by the log's line saying the chip stopped answering, if it has one.
+
+    gate_fanout reads that line to retire the card without a probe. It only reaches the leg's output
+    from here: record:openfold3@p300c (12-31) reported "TT_THROW @ system_memory_manager.cpp:663:
+    tt::exception", the sentence stayed in the failure log, and the hung card kept taking work. Under
+    `limit`, `error` is cut and the line is not.
+    """
+    lines = text.splitlines()
+    hung = next((ln.strip() for mark in ("its chip stopped answering", "TIMEOUT: device timeout")
+                 for ln in lines if mark in ln), None)
+    if not hung or hung in error:
+        return error
+    if limit:
+        error = error[:max(0, limit - len(hung) - 3)]
+    return f"{error} / {hung}"
+
+
 def _fold_error(text: str) -> str:
+    """A failed fold's error line (`_fold_error_line`), plus the hung-chip line, in 400 characters."""
+    return _with_hung_chip(_fold_error_line(text), text, 400)
+
+
+def _fold_error_line(text: str) -> str:
     """A failed fold's OWN error line, not whatever happened to print last.
 
     Tailing the log is wrong whenever the wrapper outlives the fold:
@@ -3270,7 +3293,7 @@ def run_capacity(keep: bool, leg) -> dict:
     row["seconds"] = time.monotonic() - t0
     text = _fold_log_text(log)
     if timed_out:
-        row["error"] = f"predict timed out after {FOLD_TIMEOUT_S}s"
+        row["error"] = _with_hung_chip(f"predict timed out after {FOLD_TIMEOUT_S}s", text)
         return row
     if rc != 0:
         row["error"] = f"predict exited {rc}: {_fold_error(text)}"
@@ -3734,8 +3757,8 @@ def _run_census_fold(model: str, rung: int, workdir: Path, tag: str,
     wall = time.monotonic() - t0
     aiclk, load = _aiclk_cell(clk), _load_cell(clk)
     if timed_out:
-        return {"error": f"census fold timed out after {timeout_s}s"
-                         f" ({_keep_failed_fold_log(log, label)})"}
+        error = _with_hung_chip(f"census fold timed out after {timeout_s}s", _fold_log_text(log))
+        return {"error": f"{error} ({_keep_failed_fold_log(log, label)})"}
     if rc != 0:
         text = _fold_log_text(log)
         refusal = _size_limit_refusal(text)
@@ -3966,7 +3989,8 @@ def _rfd3_fusion_census_fold(spec: Path, label: str, workdir: Path) -> dict:
                                   env={**RFD3_FUSION_ENV, **os.environ},
                                   stdout=fp, stderr=subprocess.STDOUT)
     if timed_out:
-        return {"error": f"{label}: design timed out after {RFD3_FUSION_TIMEOUT_S}s"}
+        return {"error": _with_hung_chip(f"{label}: design timed out after {RFD3_FUSION_TIMEOUT_S}s",
+                                         _fold_log_text(log))}
     if rc != 0:
         return {"error": f"{label}: design exited {rc}: "
                          f"{_fold_error(_fold_log_text(log))}"}
@@ -5955,12 +5979,13 @@ def _l1_budget_fold(label: str, grid, cap: int, keep: bool, data: Path = L1_BUDG
     # count is not a failure -- an escaped one shows up as a nonzero exit code below.
     row["clashes"] = text.count("clash with L1 buffers")
     if timed_out:
-        row["error"] = f"predict timed out after {FOLD_TIMEOUT_S}s"
+        row["error"] = _with_hung_chip(f"predict timed out after {FOLD_TIMEOUT_S}s", text)
         return row
     if rc != 0:
         tail = [l for l in text.splitlines() if "clash with L1 buffers" in l]
         row["error"] = (f"predict exited {rc}"
                         + (f" — an L1/CB clash escaped: {tail[-1][-160:]}" if tail else ""))
+        row["error"] = _with_hung_chip(row["error"], text)
         return row
     results = out / _l1_budget_results_dir(data)
     cifs = sorted((results / "structures").glob("*.cif")) if (results / "structures").exists() else []
