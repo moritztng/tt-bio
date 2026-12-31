@@ -55,7 +55,7 @@ def _ca(cif: Path):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sizes", default="640,256,896,512,768,1088")
+    ap.add_argument("--sizes", default="640,256,896,512,768,1088,1536,1568")
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
