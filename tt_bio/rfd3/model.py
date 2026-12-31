@@ -3105,6 +3105,9 @@ def _dit_shoist_asym_on():
 # On by default on Blackhole; RFD3_RMSNORM_ADDCMUL_AT=0/1 overrides (WH stays off until verified).
 _DIT_RNAA = env_flag("RFD3_RMSNORM_ADDCMUL_AT", False) if os.environ.get("RFD3_RMSNORM_ADDCMUL_AT") is not None else None
 _DIT_SHOIST_B8_ENV = env_flag("RFD3_DIT_SHOIST_B8", False) if os.environ.get("RFD3_DIT_SHOIST_B8") is not None else None
+# WH-only 1D program configs for the _hoist matmul (see _hoist_1d_pc). Opt-in until graded.
+_DIT_SHOIST_PCWH = env_flag("RFD3_DIT_SHOIST_PCWH", False)
+_DIT_SHOIST_PCWH2 = env_flag("RFD3_DIT_SHOIST_PCWH2", False)
 
 
 def _dit_rnaa_on():
@@ -3134,13 +3137,28 @@ def _hoist_1d_pc(dev, m, k, n, b8=False, fused_activation=None):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
     cx, cy, pn, oh, ow = (11, 10, 8, 11, 8) if (gx >= 11 and gy >= 10) else (8, 9, 12, 11, 12)
+    sw = 4
     if gx < cx or gy < cy:
-        return None
+        # Wormhole's 8x8 Tensix grid fits neither Blackhole winner (they want 11 columns or
+        # 9 rows), so WH -- where shb8 is default-on -- silently falls back to the generic
+        # program config for this 704x384x27648 matmul. Two WH-shaped 1D N-sharded candidates
+        # for the same 864 N tiles, keeping in0_block_w 6 and per_core_M 22 from the BH winners:
+        #   shpcw   8x8 = 64 cores, per_core_N 14 (896 >= 864, 3.7 % padded), subblock 1x7
+        #   shpcw2  8x6 = 48 cores, per_core_N 18 (864 exact, no padding),    subblock 1x6
+        # Opt-in until graded on WH.
+        if gx < 8 or gy < 8:
+            return None
+        if _DIT_SHOIST_PCWH:
+            cx, cy, pn, oh, ow, sw = 8, 8, 14, 11, 14, 7
+        elif _DIT_SHOIST_PCWH2:
+            cx, cy, pn, oh, ow, sw = 8, 6, 18, 11, 18, 6
+        else:
+            return None
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=(cx, cy),
         in0_block_w=6,
         out_subblock_h=1,
-        out_subblock_w=4,
+        out_subblock_w=sw,
         out_block_h=oh,
         out_block_w=ow,
         per_core_M=22,
