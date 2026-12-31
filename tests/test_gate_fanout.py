@@ -1394,6 +1394,27 @@ def test_a_ladder_leg_runs_only_on_a_host_timing_it_at_its_baselines_cap(tmp_pat
     assert "--record-full m" in text and "--record-lever" not in text
 
 
+def test_a_rung_group_is_owed_when_the_host_with_the_cap_does_not_walk_it():
+    """rel-b940fdc2a (12-31): the p150a baselines of openbind and openfold3 had no cap, qb1 runs at 8, and qb2 (p300c
+    at 5) matched its own baseline but walks no rung past 1024. The plan must owe those groups, not queue them."""
+    roster = {"caps": {"p150a": {"m": None, "n": 8}, "p300c": {"m": 5, "n": 5}},
+              "rungs": {"p150a": {"m": [256, 1152], "n": [256, 1152]}, "p300c": {"m": [256], "n": [256]}}}
+
+    def host(card_type, cap):
+        return gf.Host(card_type, {"arch": "bh", "card_type": card_type, "root": "/r",
+                                   "args": {"ladder": ["--host-threads", str(cap)]}}, "f" * 40)
+    workers = [(host("p150a", 8), 0), (host("p300c", 5), 0)]
+
+    def leg(model, *rungs):
+        lg = gf.Leg(f"ladder:{model}@{rungs[0]}-{rungs[-1]}", [], "ladder")
+        lg.rungs = rungs
+        return lg
+    assert gf.cap_granted(roster, workers, "bh", leg("m", 256))         # qb2 walks it at its cap
+    assert not gf.cap_granted(roster, workers, "bh", leg("m", 1152))    # only the p150a walks it, at another cap
+    assert gf.cap_granted(roster, workers, "bh", leg("n", 1152))
+    assert not gf.cap_granted(roster, workers, "wh", leg("n", 256))
+
+
 def test_a_gate_never_hands_a_ladder_leg_to_a_host_at_another_cap(tmp_path):
     roster = {"caps": {"bh": {"m": 8}}}
     off, on = _host("qb2", "bh", tmp_path), _host("qb1", "bh", tmp_path)

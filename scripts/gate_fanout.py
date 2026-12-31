@@ -570,6 +570,13 @@ def cap_fits(roster: dict, host, lg) -> bool:
     return model not in caps or caps[model] == host.ladder_cap
 
 
+def cap_granted(roster: dict, workers: list, arch: str, lg) -> bool:
+    """Whether one granted host of `arch` both walks `lg`'s rungs and times them at its baseline's cap. Asked
+    apart, qb2 answered for the cap and qb1 for the rungs: openbind and openfold3 were re-recorded on a p150a
+    with no cap (987851da24), and rel-b940fdc2a left their 1152-1536 legs UNRUN after ten hours (12-31)."""
+    return any(h.arch == arch and rungs_fit(roster, h, lg) and cap_fits(roster, h, lg) for h, _ in workers)
+
+
 def owed_levers(docs, levers, models) -> dict:
     """{card_type: {model: [flag, ...]}}: census levers a ladder model's fold will resolve that its
     size-ladder baseline has no row for, so its ladder leg fails "new lever not in the baseline" at
@@ -2644,7 +2651,7 @@ def main() -> int:
                    else next(filter(None, map(ledger.get, [k, *olds])), None)
                    or next(filter(None, (ledger.read_hit(x, sha) for x in [scope, *scope_old])), None))
             owes = owed_by(roster, ctype[a], lg)
-            if not owes and not any(h.arch == a and cap_fits(roster, h, lg) for h, _ in workers):
+            if not owes and not cap_granted(roster, workers, a, lg):
                 owes = [CAP_OWED]
             if owes:
                 results.append({"leg": lg.name, "arch": slot, "verdict": "OWED", "owed": owes,
