@@ -1597,7 +1597,8 @@ def test_a_leg_held_by_a_lend_is_reused_once_another_runner_passes_it(tmp_path, 
     assert [(r["leg"], r["verdict"]) for r in g.results] == [(leg.name, "REUSED")]
 
 
-def test_card_free_legs_run_on_a_free_host_when_the_first_one_is_lent(tmp_path):
+def test_card_free_legs_run_on_a_free_host_when_the_first_one_is_lent(tmp_path, monkeypatch):
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.01)      # the lent worker's last wait, 30 s of this suite
     lent = _pool_host("g107", tmp_path, paused=True)
     free = _pool_host("g114", tmp_path)
     workers = [(lent, gf.POOL), (free, gf.POOL)]
