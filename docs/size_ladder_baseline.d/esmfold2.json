@@ -21,7 +21,7 @@
             "896": 64.2,
             "1024": 83.9,
             "1280": 165.0,
-            "1536": 319.0
+            "1536": 295.6
           },
           "levers": {
             "256": {
@@ -2290,11 +2290,13 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 0,
-                "declined": 0,
-                "frac": 0.0,
+                "served": 120,
+                "declined": 96,
+                "frac": 0.5555555555555556,
                 "how": "wrap",
-                "reason": "declines all 0 calls: above the row-blocked pair-FFN window: `_split_plan` plans that path only for 320 <= L <= 1024 (`PAIR_FFN_ROW_BLOCK_SEQ`, tt_bio/esmc.py:321, read at esmc.py:687), so past 1024 aa the unblocked FFN runs, the same state as 256 aa below the window. The row block is taken above the window only after a DRAM refusal (esmc.py:871), and none fired at this rung. This model reaches the projection only through the split fc1 inside `_row_blocked` (esmc.py:650), so it is never entered; inside the window it is called and refuses on `dtype:(8,32)` [carried from tt-galaxy-wh-l] [carried from p150a]"
+                "rejects": {
+                  "dtype:(8,8)": 96
+                }
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -2306,11 +2308,10 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 0,
+                "served": 120,
                 "declined": 0,
-                "frac": 0.0,
-                "how": "wrap",
-                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from rung 1024] [carried from tt-galaxy-wh-l] [carried from p150a]"
+                "frac": 1.0,
+                "how": "wrap"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -2329,26 +2330,24 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 9312,
+                "served": 8528,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 0,
+                "served": 1536,
                 "declined": 0,
-                "frac": 0.0,
-                "how": "stats",
-                "reason": "no call site at any rung: 0 served and 0 declined at all six. The gated variant is not on ESMFold2's path (the same reading boltz-2's baseline records for this lever). [carried from rung 1024] [carried from tt-galaxy-wh-l] [carried from p150a]"
+                "frac": 1.0,
+                "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 0,
+                "served": 1536,
                 "declined": 0,
-                "frac": 0.0,
-                "how": "stats-shared",
-                "reason": "declines all 0 calls: it unlocks the gated channel move, which is only offered once the trimul's pair tensors are in DRAM. At 256 aa they are L1-resident -- REBLOCK_PERMUTE refuses every call here on window_BufferType.L1 -- so nothing is offered at this rung; it serves every call from 512 up. Default on since 7bfa4ad19 [carried from p300c] [carried from p150a] [carried from rung 256] [carried from tt-galaxy-wh-l] [carried from p150a]"
+                "frac": 1.0,
+                "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -2536,7 +2535,7 @@
               165.0
             ],
             "1536": [
-              319.0
+              295.6
             ]
           },
           "aiclk": {
@@ -2612,13 +2611,13 @@
               "n": 36
             },
             "1536": {
-              "card": "5",
+              "card": "13",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 66
+              "n": 63
             }
           },
           "load": {
@@ -2673,9 +2672,9 @@
               ]
             },
             "1536": {
-              "max": 0.29,
+              "max": 0.5,
               "rep_median": [
-                0.24
+                0.14
               ]
             }
           },
@@ -2800,16 +2799,16 @@
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.056,
+              "clash_frac": 0.0521,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.7084,
-              "radius_of_gyration_A": 81.702,
-              "plddt_mean": 0.268853,
+              "ca_ca_median_A": 79.0022,
+              "radius_of_gyration_A": 81.82,
+              "plddt_mean": 0.267611,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.708 A outside [3.6, 4.0]",
+                "median CA-CA 79.002 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "5.6% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "5.2% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             }
           },
@@ -2836,7 +2835,7 @@
             "768->896": 1.48,
             "896->1024": 2.004,
             "1024->1280": 3.031,
-            "1280->1536": 3.616
+            "1280->1536": 3.198
           }
         }
       }
