@@ -1138,10 +1138,12 @@ RF3_1024AA_XTAL_MEASURED = 1.9687
 # legs carry, env-tunable for the same reason.
 # The warm-worker leg (scripts/rf3_port/warm_cell.py): a mixed-size queue in ONE process, because
 # every other rf3 leg folds one input in a fresh process and production does not. The sizes are the
-# size ladder's own cdk2x2 rungs. The largest comes last, so it folds against everything the
-# earlier shapes left resident, the state a large job meets on a serving worker.
+# size ladder's cdk2x2 fixtures, at least one in every bucket production jobs fail in, up to 1568
+# (tt_bio.size_limits refuses rf3 above 1600 on Wormhole). The largest comes last, so it folds
+# against everything the earlier shapes left resident, the state a large job meets on a serving
+# worker.
 RF3_WARM_CELL = REPO_ROOT / "scripts" / "rf3_port" / "warm_cell.py"
-RF3_WARM_SIZES = (640, 256, 896, 512, 768, 1088)
+RF3_WARM_SIZES = (640, 256, 896, 512, 768, 1088, 1536, 1568)
 RF3_WARM_MAX_REPEAT_A = 1.0
 RF3_WARM_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RF3_WARM_TIMEOUT", "2400"))
 RF3_1024AA_TIMEOUT_S = int(os.environ.get("RELEASE_GATE_RF3_1024AA_TIMEOUT", "1800"))
