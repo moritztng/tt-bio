@@ -1835,7 +1835,11 @@ class Gate:
                 self.sitting[host.name] = self.sitting.get(host.name, 0) + n
 
     def _fits(self, host: Host, lg: Leg, card=None) -> bool:
-        return not host.lent(lg, card) and cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
+        return not host.lent(lg, card) and self._can_run(host, lg)
+
+    def _can_run(self, host: Host, lg: Leg) -> bool:
+        """Whether this host's card could ever run `lg`, lend or no lend."""
+        return cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
             and type_fits(host, lg)
 
     def _rivals(self, host: Host, card) -> list:
@@ -1881,7 +1885,8 @@ class Gate:
         gap with the leg UNRUN (rel-e84edcc7f, 11-29)."""
         is_timed = (host.name, card) in self.timed
         with self.mu:
-            return any((is_timed or not lg.timed) and (host.lent(lg, card) or lg.timed and self._fits(host, lg, card))
+            return any((is_timed or not lg.timed) and self._can_run(host, lg)
+                       and (host.lent(lg, card) or lg.timed)
                        for lg in self.todo.get(self._queue(host, card), []))
 
     def _blocked(self, host: Host, card) -> bool:

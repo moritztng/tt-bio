@@ -1429,6 +1429,20 @@ def test_a_gate_never_hands_a_ladder_leg_to_a_host_at_another_cap(tmp_path):
     assert ran == ["qb1"]
 
 
+def test_a_booked_card_does_not_wait_for_a_leg_it_can_never_run(tmp_path):
+    """rel-29b99eae8 (12-31): four ladders recorded at a cap no host granted kept qb2's two booked
+    cards polling until another row's window ended, hours after the last leg had run."""
+    host = _host("qb2", "bh", tmp_path)
+    host.cfg["yield"] = True
+    host.lend = (time.time(), None, False, None, None, None)
+    host.booked = ((time.time() - 60, time.time() + 3600, frozenset({0})),)
+    gate = gf.Gate({"bh": [gf.Leg("ladder:m", [], "ladder")]}, [(host, 0)], set(),
+                   lambda *a: pytest.fail("ran"), tmp_path, roster={"caps": {"bh": {"m": 8}}})
+    assert not gate._lent_out(host, 0)
+    gate.roster = {}
+    assert gate._lent_out(host, 0)
+
+
 def test_only_a_ladder_leg_owes_levers_and_a_bare_leg_name_does_not_crash_the_plan():
     roster = {"owed": {"w": {"m": ["B"]}}}
     assert gf.owed_by(roster, "w", gf.Leg("ladder:m", ["PY"], "ladder")) == ["B"]
