@@ -108,6 +108,7 @@ re-seed on purpose with `"args": {"perf": ["--update-baseline", "--note", "<why>
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import fcntl
 import fnmatch
@@ -964,6 +965,7 @@ class Leg:
     rungs: tuple = ()      # a ladder group leg's rungs (any card type's), () for a whole ladder
     card_types: tuple = ()  # the card types that may run it, () for any
     known_s: int = 0       # the longest this leg is known to need: its last pass, or a run stopped at its budget
+    stale: bool = False    # known_s was measured on different work (leg_work): a budget, never the cap
 
     @property
     def budget(self) -> int:
@@ -971,9 +973,9 @@ class Leg:
 
     @property
     def expect_s(self) -> int:
-        """The wall this leg is expected to need: its known wall on its arch, else its budget. A guess
+        """The wall this leg is expected to need: its known wall on its arch for this work, else its budget. A guess
         (EXPECT) would start an unknown leg on a reserved lend it cannot finish in, and its recall reruns it."""
-        return self.known_s or self.budget
+        return self.budget if self.stale or not self.known_s else self.known_s
 
     @property
     def tag(self) -> str:
@@ -1102,6 +1104,68 @@ def known_walls(hist: dict, prior: list) -> dict:
         if r.get("rc") == TIMED_OUT and r.get("wall_s"):
             out[r["leg"]] = max(out.get(r["leg"], 0), r["wall_s"])
     return out
+
+
+@functools.lru_cache(maxsize=None)
+def _gate_constants(sha: str, repo: Path) -> dict | None:
+    """release_gate.py's module-level constants at `sha` as ast dumps (comments and layout do not count),
+    None when this clone cannot read them."""
+    p = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:scripts/release_gate.py"],
+                       capture_output=True, text=True)
+    if p.returncode:
+        return None
+    try:
+        body = ast.parse(p.stdout).body
+    except SyntaxError:
+        return None
+    out = {}
+    for node in body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            for target in getattr(node, "targets", None) or [node.target]:
+                for n in ast.walk(target):
+                    if isinstance(n, ast.Name):
+                        out[n.id] = out.get(n.id, "") + ast.dump(node.value)
+    return out
+
+
+def leg_work(sha: str | None, name: str, repo: Path = REPO) -> tuple | None:
+    """What leg `name` ran at `sha`, as far as its wall depends on it: an rg arm's own constants
+    (<ARM>_*) and, for a ladder leg, the rungs and steps. () for every other family. None is unknown."""
+    family, _, arm = name.partition(":")
+    if family not in ("rg", "ladder"):
+        return ()
+    consts = _gate_constants(sha, repo) if sha else None
+    if consts is None:
+        return None
+    if family == "ladder":
+        mine = lambda k: k.startswith("SIZE_LADDER_") and (
+            k.endswith("RUNGS") or k in ("SIZE_LADDER_DESIGN", "SIZE_LADDER_BOLTZGEN_FIXTURES", "SIZE_LADDER_STEPS"))
+    else:
+        prefix = lambda a: re.sub(r"\W", "_", a).upper() + "_"
+        own = prefix(arm)
+        # rg:rf3 must not take RF3_WARM_* for its own: a longer arm's constants are that arm's.
+        longer = tuple(p for p in map(prefix, re.findall(r"value='([^']+)'", consts.get("DEFAULT_ARMS", "")))
+                       if p != own and p.startswith(own))
+        mine = lambda k: k.startswith(own) and not k.startswith(longer)
+    return tuple(sorted((k, v) for k, v in consts.items() if mine(k)))
+
+
+def set_walls(legs: list, ledger: "Ledger", arch: str | None, prior: list, sha: str, repo: Path = REPO) -> None:
+    """Set each leg's known_s from the newest ledger pass, and `prior` stopped run, of the work it has at
+    `sha`. With none, a wall of different work still sets the budget and order but is marked stale, so it
+    is not the cap: rg:rf3-warm grew two sizes and kept the 154 s of its shorter self (e3d73c731c, 12-31)."""
+    work = {lg.name: leg_work(sha, lg.name, repo) for lg in legs}
+
+    def same(r):
+        w = work.get(r["leg"])
+        return w is not None and leg_work(r.get("sha"), r["leg"], repo) == w
+
+    rows = ledger.walls(arch)
+    anything = known_walls(ledger.history(rows=rows), prior)
+    comparable = known_walls(ledger.history(keep=same, rows=rows), [r for r in prior if same(r)])
+    for lg in legs:
+        lg.stale = lg.name in anything and lg.name not in comparable
+        lg.known_s = comparable.get(lg.name) or anything.get(lg.name, 0)
 
 
 def select(legs: list, patterns: list) -> list:
@@ -1598,21 +1662,28 @@ class Ledger:
             (d / f"{v}.txt").write_text(text)
         (d / "spec").write_text(spec + "\n")
 
-    def history(self, arch: str | None = None) -> dict:
-        """leg name -> the latest wall clock any passing run of it on `arch` (any arch when None) took, for
-        ordering, budgets and the pool job's cap. Arch-blind, WH ladder:opendde (~14,200 s) read its Blackhole
-        wall (4342 s) and declared a cap that fits a 2 h reserved lend it cannot finish in (11-02)."""
-        seen = {}
+    def walls(self, arch: str | None = None) -> list:
+        """The rows of `arch` (any arch when None) that have a wall, newest first."""
+        rows = []
         for p in self.path.glob("*.json"):
             try:
                 r = json.loads(p.read_text())
             except ValueError:
                 continue
-            if arch and r.get("arch") not in (arch, None):
-                continue
-            if r.get("wall_s") and r.get("ended", "") >= seen.get(r["leg"], ("", 0))[0]:
-                seen[r["leg"]] = (r["ended"], r["wall_s"])
-        return {k: v[1] for k, v in seen.items()}
+            if r.get("wall_s") and (not arch or r.get("arch") in (arch, None)):
+                rows.append(r)
+        return sorted(rows, key=lambda r: r.get("ended", ""), reverse=True)
+
+    def history(self, arch: str | None = None, keep=None, rows: list | None = None) -> dict:
+        """leg name -> the latest wall clock any passing run of it on `arch` (any arch when None) took, among
+        the rows `keep` accepts, for ordering, budgets and the pool job's cap. Arch-blind, WH ladder:opendde
+        (~14,200 s) read its Blackhole wall (4342 s) and declared a cap that fits a 2 h reserved lend it
+        cannot finish in (11-02). `rows` is walls(arch) already read (the ledger is 40k files)."""
+        seen = {}
+        for r in self.walls(arch) if rows is None else rows:
+            if r["leg"] not in seen and (keep is None or keep(r)):
+                seen[r["leg"]] = r["wall_s"]
+        return seen
 
     def read_hit(self, scope: str, sha: str, repo: Path = REPO) -> dict | None:
         """The newest passing row in `scope` whose recorded reads are unchanged at `sha`."""
@@ -2087,7 +2158,7 @@ def pool_job(host: Host, leg: Leg, rdir: str, name: str) -> str:
     The log is opened for append: a recalled leg's fold child outlives the SIGINT by up to the agent's
     SIGTERM delay, and with a plain `>` its last line landed on top of the give-back note at the shared
     offset, so the leg read as a FAIL (rel-cc3cbaf09 parity:opendde-abag wh, .110 chip 18, 10-28 02:53Z).
-    `# cap:` is the leg's known wall, not its budget: a reserved lend (at most 2 h) starts a LEND_SKIP job only if
+    `# cap:` is the leg's known wall for its current work (set_walls), not its budget: a reserved lend (at most 2 h) starts a LEND_SKIP job only if
     its cap ends first, and the budget-sized cap pool.sh read off `timeout 14400` never did (f4177cee0's WH OF3
     ladders, .107, 11-02). A leg that overruns is recalled and given back, which requeues it."""
     cmd = host.command(leg, POOL_CARD, rdir)
@@ -2670,12 +2741,10 @@ def main() -> int:
             else:
                 todo.setdefault("any", []).append(lg)
     for a, q in todo.items():
-        hist = known_walls(ledger.history(None if a == "any" else a),
-                           [r for r in prior if a == "any" or r.get("arch") in (a, None)])
-        for lg in q:
-            lg.known_s = hist.get(lg.name, 0)
+        set_walls(q, ledger, None if a == "any" else a,
+                  [r for r in prior if a == "any" or r.get("arch") in (a, None)], sha)
         # Record legs first: the ladder legs of the release commit wait on their fragments.
-        q.sort(key=lambda lg: (lg.family != "record", -hist.get(lg.name, EXPECT[lg.family])))
+        q.sort(key=lambda lg: (lg.family != "record", -(lg.known_s or EXPECT[lg.family])))
     plan = {"sha": sha, "content": content, "envs": envs, "card_types": ctype, "archs": archs,
             "workers": [f"{h.name}:{c}" for h, c in workers], "timed": sorted(map(list, timed)),
             "env_probe": probes, "run": {a: [lg.name for lg in q] for a, q in todo.items()},

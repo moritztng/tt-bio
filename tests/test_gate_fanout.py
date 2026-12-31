@@ -2329,6 +2329,75 @@ def test_a_pool_job_declares_its_expected_wall_as_its_cap_so_a_reserved_lend_can
     assert "\n# cap: 3900\n" in gf.pool_job(h, leg, str(tmp_path / "r"), "x")
 
 
+def _work_repo(tmp_path):
+    """A repo whose release_gate.py holds the constants a wall depends on. commit(**changes) -> its sha."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    consts = {"DEFAULT_ARMS": ("rf3", "rf3-warm"), "RF3_WARM_SIZES": (640, 768), "RF3_FLOOR": 0.5,
+              "SIZE_LADDER_RUNGS": (256, 512), "UNRELATED": 1}
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(note="", **changes):
+        consts.update(changes)
+        (repo / "scripts" / "release_gate.py").write_text(
+            f"# {note}\n" + "".join(f"{k} = {v!r}\n" for k, v in consts.items()))
+        git("add", "."), git("commit", "-qm", "x", "--allow-empty")
+        return git("rev-parse", "HEAD")
+    git("init", "-q"), git("config", "user.email", "t@t"), git("config", "user.name", "t")
+    return repo, commit
+
+
+def _caps(tmp_path, repo, sha, walls, prior=()):
+    """{leg: (its pool job's `# cap:`, leg)} at `sha` for a ledger holding one pass of each of `walls`."""
+    led = gf.Ledger(tmp_path / "ledger")
+    for i, (name, (at, wall)) in enumerate(walls.items()):
+        led.put(f"k{i}", {"leg": name, "arch": "wh", "sha": at, "wall_s": wall, "ended": "1"})
+    legs = [gf.Leg(n, ["PY", "-c", "pass"], n.split(":")[0]) for n in walls]
+    gf.set_walls(legs, led, "wh", list(prior), sha, repo)
+    h = gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "ssh": "localhost",
+                      "lock": str(tmp_path / "chip{card}.lock"), "python": sys.executable,
+                      "pool": {"queue": str(tmp_path / "queue"), "prio": 0, "row": "spd-shipflow"}}, "b" * 40)
+    cap = lambda lg: int(re.search(r"\n# cap: (\d+)\n", gf.pool_job(h, lg, str(tmp_path / "r"), "x"))[1])
+    return {lg.name: (cap(lg), lg) for lg in legs}
+
+
+def test_a_wall_from_a_different_ladder_is_not_the_cap(tmp_path):
+    """rg:rf3-warm grew two sizes and was capped by the 154 s of its shorter self: the pool would have killed
+    it at 492 s (e3d73c731c, 12-31). The same holds for a ladder leg whose rungs changed."""
+    repo, commit = _work_repo(tmp_path)
+    old = commit()
+    new = commit(RF3_WARM_SIZES=(640, 768, 1536), SIZE_LADDER_RUNGS=(256, 512, 1024))
+    long = gf.BUDGET["ladder"]                                  # a stale wall that outlasts the flat budget
+    walls = {"rg:rf3-warm": (old, 154), "ladder:rf3": (old, 4000), "ladder:boltz2": (old, long),
+             "ladder:opendde": ("0" * 40, 900)}                 # a commit this clone does not have
+    stopped = {"leg": "rg:rf3-warm", "sha": old, "rc": gf.TIMED_OUT, "wall_s": 200}
+    got = _caps(tmp_path, repo, new, walls, [stopped])
+    assert got["rg:rf3-warm"][0] == gf.BUDGET["rg"]
+    assert got["ladder:rf3"][0] == got["ladder:opendde"][0] == gf.BUDGET["ladder"]
+    assert got["ladder:boltz2"][0] == got["ladder:boltz2"][1].budget == round(gf.BUDGET_X * long)
+
+
+def test_an_unchanged_leg_keeps_its_known_wall(tmp_path):
+    repo, commit = _work_repo(tmp_path)
+    old = commit()
+    edited = commit("a comment", UNRELATED=2)
+    walls = {"rg:rf3": (old, 600), "rg:rf3-warm": (old, 154), "ladder:rf3": (old, 4000), "ux:boltz2": ("0" * 40, 30)}
+    got = _caps(tmp_path, repo, edited, walls)
+    assert {n: c for n, (c, _) in got.items()} == {n: w for n, (_, w) in walls.items()}
+    # RF3_WARM_* is rg:rf3-warm's work, not rg:rf3's
+    got = _caps(tmp_path, repo, commit(RF3_WARM_SIZES=(640,)), walls)
+    assert got["rg:rf3"][0] == 600 and got["rg:rf3-warm"][0] == gf.BUDGET["rg"]
+    # an older pass of today's work beats a newer pass of different work
+    led = gf.Ledger(tmp_path / "ledger")
+    led.put("newer", {"leg": "rg:rf3-warm", "arch": "wh", "sha": commit(RF3_WARM_SIZES=(96,)), "wall_s": 9,
+                      "ended": "2"})
+    leg = gf.Leg("rg:rf3-warm", [], "rg")
+    gf.set_walls([leg], led, "wh", [], edited, repo)
+    assert leg.expect_s == 154 and not leg.stale
+
+
 def test_a_chip_whose_mark_clears_mid_gate_rejoins_it(tmp_path, monkeypatch):
     """11-17: qb2:2 and :3 were cleared at 14:58Z, the gate ran WH legs until 20:23Z, and every BH leg
     ended UNRUN because a worker that saw a mark once left for good. A benched chip waits while any
