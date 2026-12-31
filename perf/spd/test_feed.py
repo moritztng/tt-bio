@@ -1367,6 +1367,10 @@ def test_a_bh_waiter_holds_a_book_window_while_running_and_drops_it_on_exit(tmp_
     log = Path(f"{sh}.log").read_text().splitlines()
     assert log[0].strip() == "feed:4-bk", log
     assert any("\tfeed:4-bk\t5\tspd-feed" in line for line in log[1:]), log
+    for _ in range(100):   # the EXIT trap removes the window just after .end is written
+        if "feed:4-bk" not in (tmp_path / "spd/feed/windows.tsv").read_text():
+            break
+        time.sleep(0.1)
     assert "feed:4-bk" not in (tmp_path / "spd/feed/windows.tsv").read_text()
 
 
