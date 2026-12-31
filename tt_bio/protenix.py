@@ -645,10 +645,13 @@ MOL1_WH_G11 = frozenset({
     "ws_chain", "ws_l1dest", "ws_ln_resid", "ws_ln_t1l1", "ws_lut2", "ws_psilu", "ws_resid", "ws_resid2",
 })
 # Wormhole fast Wave 2 pack (whx-ddev2-mol1-w2, levers + _MOL1_WH_FAST_KNOBS; grades and speed in
-# state/whx/DDEV2-MOL1-W2.md). dit_bf16 is left out: with it the S512 diffusion rollout hung
-# ("fetch queue wait" timeout); without it 32/32 soak folds were clean. Root cause unknown.
+# state/whx/DDEV2-MOL1-W2.md). `atom_dit_fuse` and `dit_bf16` are left out. The S512 diffusion
+# rollout hung ("fetch queue wait" timeout) with three sets that had `atom_dit_fuse`, the last one
+# without `dit_bf16`. The full set minus `atom_dit_fuse` ran 16/16 folds on 9TH6_512 and 9DBP_512.
+# That makes it the main suspect, not a proven root cause: a set that passed the same 16 folds
+# hung later on another input. `dit_bf16` gave no measurable speed and is not cleared either.
 MOL1_WH_W2 = frozenset({
-    "atom_dit_fuse", "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_qkvg_sig",
+    "atom_sdpa", "bres_ta_hifi3", "diffusion_bf16", "dit_qkvg_sig",
     "t2_ln_fold_gb", "t2_retile_batch", "t2_sbw4", "t2_sig_lut2", "t2_wh_h3_m4",
     "triatt_head_groups", "triatt_ln_b8", "triatt_ln_b8g", "triatt_ln_w8",
     "triatt_tail_free", "triatt_tail_pg", "triatt_tail_wh_gpt", "triatt_tail_zt",
