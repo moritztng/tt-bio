@@ -19,6 +19,8 @@ and costs a few percent rather than crashing.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import ttnn
 
@@ -26,6 +28,9 @@ from tt_bio.rf3.atom_encoder import (ATOM_KEYS, ATOM_WINDOW, AtomAttentionEncode
 from tt_bio.tenstorrent import CORE_GRID_MAIN, batched_matmul
 
 C_TOKEN_DIFFUSION = 768
+
+#: Largest atom-by-token gather `_trunk_pair` builds in one piece. 1088 tokens stays under it.
+_TRUNK_PAIR_BYTES = 1_000_000_000
 
 
 class DiffusionAtomEncoder(AtomAttentionEncoder):
@@ -73,9 +78,27 @@ class DiffusionAtomEncoder(AtomAttentionEncoder):
         p = ttnn.linear(p, self.z_w, compute_kernel_config=self.compute_kernel_config)
         _, i_tok, _, c_pair = p.shape
         k = n_pad // ATOM_WINDOW
-        g = ttnn.matmul(a2t, ttnn.reshape(p, (1, i_tok, i_tok * c_pair)),
-                        compute_kernel_config=self.compute_kernel_config)
-        g = ttnn.reshape(g, (1, n_pad, i_tok, c_pair))
+        p = ttnn.reshape(p, (1, i_tok, i_tok * c_pair))
+        # The permute below holds its input and output at once, each [Lp, c_pair, I]:
+        # 1.21 GB apiece at 1536 tokens, which a warm Wormhole chip cannot place twice.
+        # Every step is per window row, so large folds take the windows in groups.
+        groups = math.ceil(n_pad * i_tok * c_pair * 2 / _TRUNK_PAIR_BYTES)
+        if groups == 1:
+            return self._gather_windows(a2t, a2t_win, p, k, i_tok, c_pair)
+        step = math.ceil(k / groups)
+        out = []
+        for lo in range(0, k, step):
+            hi = min(lo + step, k)
+            rows = ttnn.slice(a2t, [0, lo * ATOM_WINDOW, 0],
+                              [1, hi * ATOM_WINDOW, i_tok])
+            win = ttnn.slice(a2t_win, [0, lo, 0, 0], [1, hi, i_tok, ATOM_KEYS])
+            out.append(self._gather_windows(rows, win, p, hi - lo, i_tok, c_pair))
+        return ttnn.concat(out, dim=0)
+
+    def _gather_windows(self, a2t, a2t_win, p, k, i_tok, c_pair) -> ttnn.Tensor:
+        """Both gathers for the `k` query windows whose atom rows `a2t` holds."""
+        g = ttnn.matmul(a2t, p, compute_kernel_config=self.compute_kernel_config)
+        g = ttnn.reshape(g, (1, k * ATOM_WINDOW, i_tok, c_pair))
         g = ttnn.permute(g, (0, 1, 3, 2))                      # [1, Lp, c_pair, I]
         g = ttnn.reshape(g, (1, k, ATOM_WINDOW * c_pair, i_tok))
         g = batched_matmul(g, a2t_win,
