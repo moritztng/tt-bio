@@ -11,6 +11,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   cached MSA never finished. Present since the shared search landed on 2026-11-13, including 0.63.0. Local
   databases (`--msa_db_path`) and single-chain inputs were not affected.
 
+## [0.63.3] - 2026-12-31
+
+### Fixed
+- **A `cond_spec` reached no loader and was billed anyway.** `conditioning` sat outside
+  `run_config_hash`, so a design job carrying a spec hashed like the plain job before it and the warm
+  worker kept the engine it already held: the spec never reached the checkpoint loader. On top of that,
+  a PL `.ckpt` carries its channels as custom feature names and had no channel check, so a declared
+  name matching no feature was ignored instead of refused. Live, a spec naming `__no_such_channel__`
+  ran to success, billed, and returned the design of the unconditioned run. `conditioning` is now part
+  of `run_config_hash` (hashed only when set, so a config naming none keeps its old hash), and
+  `_apply_pl_checkpoint` refuses an unregistered channel, naming the ones the checkpoint registers
+  (`tests/test_cond_spec_reloads_a_warm_worker.py`).
+
 ## [0.63.2] - 2026-12-30
 
 ### Fixed
