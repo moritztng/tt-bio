@@ -217,7 +217,13 @@ else:
             out["arc"].append({"card": c, "at": int(b.rsplit(".", 1)[1]), "result": open(b + ".result").read().strip()})
         elif os.path.exists("/proc/" + open(f).read().strip()):
             out["arc_busy"].append(c)
-    out["healthy"] = len(cards); out["cards"] = cards; queued = 0; held = set(); out["qprio"] = [0] * 10
+    # A cardblocked card takes no feed job, so it is no capacity: 12-31 qb1 cards 2 and 3 were fenced for bare metal, the
+    # box read healthy 4 and got the queue of four cards for two. It stays in `cards`, which the ARC check watches.
+    def fenced(c):
+        r = subprocess.run(["python3", bk, "active", str(c), "--except", "feed:"], capture_output=True, text=True)
+        return r.stdout.startswith("blocked:")
+    out["fenced"] = [c for c in cards if os.path.exists(bk) and fenced(c)]
+    out["healthy"] = len(cards) - len(out["fenced"]); out["cards"] = cards; queued = 0; held = set(); out["qprio"] = [0] * 10
     # an ended job older than a day was accounted long ago (the feed reads every 10 min); tailing every one of them
     # each tick timed the qb2 probe out at 120 s on 10-25 with 3357 records, and the box got no work. Archive them.
     JA = H + "/spd/feed/archive/" + time.strftime("%Y%m%d") + "/jobs"
@@ -252,7 +258,7 @@ else:
             return False
     rel = lambda c: subprocess.run(["pgrep", "-f", GATE_LEG % c], capture_output=True).returncode == 0
     # a box's own waiters take its free cards within a poll, so only a box with none waiting offers cards to steal
-    out["free"] = [] if queued else [c for c in cards if c not in held and lock_free(c) and not rel(c)]
+    out["free"] = [] if queued else [c for c in cards if c not in held and c not in out["fenced"] and lock_free(c) and not rel(c)]
     out["live"] = []
     out["queued"] = queued; out["paused"] = os.path.exists(J + "/PAUSE")
 print(json.dumps(out))

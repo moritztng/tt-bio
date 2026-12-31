@@ -802,6 +802,21 @@ def test_probe_drops_a_dead_arc_card_and_names_its_node(tmp_path):
     assert out["dead"] == {"2": 3} and out["cards"] == [0, 1, 3] and out["healthy"] == 3
 
 
+def test_probe_counts_no_capacity_on_a_cardblocked_card(tmp_path):
+    # 12-31 qb1: cards 2 and 3 (nodes 3 and 0) were fenced for bare metal and the feed queued for four cards
+    sysfs(tmp_path, {"0000:01:00.0": (1, "1350"), "0000:41:00.0": (2, "1350"), "0000:42:00.0": (3, "1350"),
+                     "0000:c1:00.0": (0, "1350")})
+    blocks = tmp_path / "blocks"; blocks.mkdir()
+    (blocks / "cardblock-qb1-3").write_text("# reserved\nallow: rfd4bm\n")
+    (blocks / "cardblock-qb1-0").write_text("# reserved\nallow: rfd4bm\n")
+    r = subprocess.run([sys.executable, "-c", feed.PROBE], capture_output=True, text=True, check=True,
+                       input=json.dumps({"kind": "bh", "paths": [], "cards": [0, 1, 2, 3], "sweep": False,
+                                         "lock": str(tmp_path / "l{c}"), "book": feed.BOOK}) + "\n",
+                       env=dict(os.environ, HOME=str(tmp_path), TT_SYSFS=str(tmp_path / "sys"), SPD_CARDBLOCKS=str(blocks), SPD_BOX="qb1"))
+    out = json.loads(r.stdout)
+    assert out["fenced"] == [2, 3] and out["healthy"] == 2 and out["free"] == [0, 1] and out["cards"] == [0, 1, 2, 3]
+
+
 def test_a_bh_waiter_leaves_a_card_to_a_waiting_runpy_gate_leg(tmp_path):
     # 10-16 qb2: rel-fix legs bc2_boundary / parity_af2ig-trunk-device waited on chips 1 and 3 with only
     # RELEASE_GATE_RUN_DIR naming the gate, the guard missed them and a feed waiter could take the chip first
