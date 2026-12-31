@@ -8905,6 +8905,15 @@ def set_fast_mode(enabled: bool) -> None:
     _FAST_MODE = bool(enabled)
 
 
+def fast_mode() -> bool:
+    """True while this worker process is in fast block-fp8 mode (`--fast`).
+
+    `load_model` calls `set_fast_mode` from the job config before any model is built, so a
+    default that differs per mode may read this at fold time.
+    """
+    return _FAST_MODE
+
+
 @contextlib.contextmanager
 def device_dtype_override(dtype):
     """Temporarily override the dtype used while constructing a device module."""

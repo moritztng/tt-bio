@@ -1449,6 +1449,24 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
         template_feat=template_feat, template_slots=template_slots, relpos=relpos, seed=seed)
 
 
+def _of3_compact_apc_default() -> bool:
+    """Is the compact on-card atom-pair path the default for THIS process's mode and card?
+
+    On for --fast on Blackhole: an 11-complex grade at 512 tokens, 44 paired folds per model,
+    passed for both OpenFold3 and OpenBind (spd-m-of3-11 `bh_of3_compact1_fast_g512`; lDDT_ca and
+    pLDDT move by 0.0001, docking success up a little, same-seed pose deviation under the 0.6 A
+    kill bar), and it cuts 5-8 % off a fold. Normal mode saves only 1-2 %, below the bar that
+    justifies a different numeric path, and Wormhole has no grade yet: both keep the host path.
+    `TT_BIO_OF3_COMPACT_APC_SINGLE` overrides either way, which is how the A/B measures it.
+
+    Read at fold time, not at import: `load_model` sets the mode from the job config first.
+    """
+    from tt_bio import openfold3_host_prep as _hp
+    from tt_bio.tenstorrent import arch_name, fast_mode
+
+    return bool(_hp.COMPACT_APC_SINGLE) or (fast_mode() and arch_name() == "blackhole")
+
+
 def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps: int,
                           diffusion_samples: int = 1, distogram: bool = False,
                           progress_fn=None, max_parallel_samples=None, after_draws=None):
@@ -1487,13 +1505,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     rafe_sd = _sub(
         model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
     compact = None
-    # Default: on for --fast on Blackhole (11-set grade at 512 tokens, both models, PASS: spd-m-of3-11
-    # bh_of3_compact1_fast_g512; -5 to -8 % of a fold). Normal mode (-1 to -2 %, below the bar) and
-    # Wormhole (ungraded) keep the host path. An explicit TT_BIO_OF3_COMPACT_APC_SINGLE decides.
-    from tt_bio import tenstorrent as _tt
-    compact_default = _hp.COMPACT_APC_SINGLE or (
-        bool(_tt._FAST_MODE) and _tt.arch_name() == "blackhole")
-    if (env_flag("TT_BIO_OF3_COMPACT_APC_SINGLE", compact_default)
+    if (env_flag("TT_BIO_OF3_COMPACT_APC_SINGLE", _of3_compact_apc_default())
             and not env_flag(DEVICE_REF_ATOM, False)):
         singles = _hp.ref_atom_single_inputs(host.features)
         compact = _hp.prep_input_atom_encoder_compact(
