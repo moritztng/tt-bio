@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.63.3] - 2026-12-31
+
 ### Fixed
 - **A `cond_spec` reached no loader and was billed anyway.** `conditioning` sat outside
   `run_config_hash`, so a design job carrying a spec hashed like the plain job before it and the warm
