@@ -29,8 +29,10 @@ from tt_bio.tenstorrent import CORE_GRID_MAIN, batched_matmul
 
 C_TOKEN_DIFFUSION = 768
 
-#: Largest atom-by-token gather `_trunk_pair` builds in one piece. 1088 tokens stays under it.
+#: A gather above the first size is built in groups of windows of at most the second.
+#: The gather is fp32: 0.61 GB at 1088 tokens (one piece), 1.21 GB at 1536.
 _TRUNK_PAIR_BYTES = 1_000_000_000
+_TRUNK_PAIR_GROUP_BYTES = 300_000_000
 
 
 class DiffusionAtomEncoder(AtomAttentionEncoder):
@@ -82,10 +84,10 @@ class DiffusionAtomEncoder(AtomAttentionEncoder):
         # The permute below holds its input and output at once, each [Lp, c_pair, I]:
         # 1.21 GB apiece at 1536 tokens, which a warm Wormhole chip cannot place twice.
         # Every step is per window row, so large folds take the windows in groups.
-        groups = math.ceil(n_pad * i_tok * c_pair * 2 / _TRUNK_PAIR_BYTES)
-        if groups == 1:
+        size = n_pad * i_tok * c_pair * 4
+        if size <= _TRUNK_PAIR_BYTES:
             return self._gather_windows(a2t, a2t_win, p, k, i_tok, c_pair)
-        step = math.ceil(k / groups)
+        step = math.ceil(k / math.ceil(size / _TRUNK_PAIR_GROUP_BYTES))
         out = []
         for lo in range(0, k, step):
             hi = min(lo + step, k)
