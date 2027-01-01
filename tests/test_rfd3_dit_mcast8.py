@@ -4,6 +4,7 @@ The gate window is read from the stack's wide hoisted gate tensor, either pre-si
 the sigmoid in the kernel (the deferred form RFD3_DIT_SHOIST_B8 produces). Also runs as a script, so a grid cell can
 check parity before it spends time on folds.
 """
+import sys
 import time
 
 import pytest
@@ -15,7 +16,10 @@ from tt_bio.addcmul_at import addcmul_at
 from tt_bio.rfd3 import model as M
 from tt_bio.tenstorrent import get_device
 
-ROWS, DIM, HID, WIN = 704, 768, 1536, 35      # the page fixture's token bucket; WIN = last block's transition gate
+DIM, HID, WIN = 768, 1536, 35      # WIN = last block's transition gate
+# (batch, rows). 704 is the page fixture's token bucket; the others are the M splits the op accepts: one partial
+# 16-tile chunk, one full, a one-tile tail, two full, and a batch flattened into M.
+SHAPES = [(1, 704), (1, 256), (1, 512), (1, 544), (1, 1024), (2, 512)]
 
 
 def _pcc(a, b):
@@ -33,16 +37,17 @@ def _us(dev, fn, warm=3, reps=30):
     return (time.perf_counter() - t0) * 1e6 / reps
 
 
+@pytest.mark.parametrize("batch,rows", SHAPES)
 @pytest.mark.parametrize("sig", [False, True])
-def test_transition_parity(sig):
+def test_transition_parity(sig, batch, rows):
     dev = get_device()
     gs = dev.compute_with_storage_grid_size()
     if int(gs.x) < 8 or int(gs.y) < 8:
         pytest.skip("needs an 8x8 grid")
     ck = M._default_compute_kernel_config()
     torch.manual_seed(0)
-    x, r = torch.randn(1, ROWS, DIM), torch.randn(1, ROWS, DIM)
-    h = torch.randn(1, ROWS, 36 * DIM) * 2 if sig else torch.rand(1, ROWS, 36 * DIM)
+    x, r = torch.randn(batch, rows, DIM), torch.randn(batch, rows, DIM)
+    h = torch.randn(batch, rows, 36 * DIM) * 2 if sig else torch.rand(batch, rows, 36 * DIM)
     w1, w2, w3 = torch.randn(DIM, HID) * 0.05, torch.randn(DIM, HID) * 0.05, torch.randn(HID, DIM) * 0.05
     off = WIN * DIM
     g = h[..., off:off + DIM]
@@ -52,13 +57,14 @@ def test_transition_parity(sig):
     def up(t, dt):
         return ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)
     bf16, b8 = ttnn.bfloat16, ttnn.bfloat8_b
+    mt, tail = rows // 32, (rows - 1) // 512 * 512
     tx, tr, th = up(x, bf16), up(r, bf16), up(h, b8 if sig else bf16)
     wm, w3b = up(DM.interleave_w2_8x8(w1, w2), b8), up(w3, b8)
     t1, t2, t3 = up(w1, bf16), up(w2, bf16), up(w3, bf16)
 
     def fused():
         out = DM.fc12g_b2a_w2_8x8(tx, wm, w3b, (th, off, DIM, None), tr, ck, exact_partials=True, sig_gate=sig,
-                                  mul_fpu=True, m_valid_tiles=ROWS // 32)
+                                  mul_fpu=True, m_valid_tiles=mt if mt % 16 else None)   # as the model
         assert out is not None, "fused transition declined"
         return out
 
@@ -80,14 +86,15 @@ def test_transition_parity(sig):
         y = ttnn.to_torch(o).float()
         ttnn.deallocate(o)
         # grade the update, not the residual that dominates the output; the last rows are the partial M chunk
-        got[name] = (_pcc(ref - r, y - r), _pcc((ref - r)[:, 512:], (y - r)[:, 512:]))
-    print("PARITY sig=%s fused pcc %.6f tail %.6f | chain %.6f tail %.6f | us fused %.1f chain %.1f" % (
-        sig, *got["fused"], *got["chain"], _us(dev, fused), _us(dev, chain)), flush=True)
+        got[name] = (_pcc(ref - r, y - r), _pcc((ref - r)[:, tail:], (y - r)[:, tail:]))
+    print("PARITY %dx%d sig=%s fused pcc %.6f tail %.6f | chain %.6f tail %.6f | us fused %.1f chain %.1f" % (
+        batch, rows, sig, *got["fused"], *got["chain"], _us(dev, fused), _us(dev, chain)), flush=True)
     for t in (tx, tr, th, wm, w3b, t1, t2, t3):
         ttnn.deallocate(t)
     assert min(got["fused"]) > 0.999, got
 
 
-if __name__ == "__main__":
-    for s in (False, True):
-        test_transition_parity(s)
+if __name__ == "__main__":      # [all]: the page bucket only, unless "all"
+    for b, n in SHAPES if "all" in sys.argv[1:] else SHAPES[:1]:
+        for s in (False, True):
+            test_transition_parity(s, b, n)

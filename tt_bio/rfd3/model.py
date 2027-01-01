@@ -544,8 +544,10 @@ DIT_MMG_CALLS = [0, 0]
 _DIT_MCAST_T = env_flag("RFD3_DIT_MCAST_T", False)
 DIT_MCAST_T_CALLS = [0, 0]
 # Wormhole 8x8 form of the same fused DiT transition (dit_mcast.fc12g_b2a_w2_8x8), bfp8 weights, deferred-sigmoid gate.
-# Before shb8 (gate pre-sigmoided, bf16) it measured fast -1.42 %, normal -1.19 %, graded PASS in both modes.
-_DIT_MCAST_T8 = env_flag("RFD3_DIT_MCAST_T8", False)
+# On by default on Wormhole; RFD3_DIT_MCAST_T8=0/1 overrides. WH @1000 MHz on top of shb8, s60..63, mean of a BASE leg
+# on each side: fast 34.207 -> 33.376 s (-2.4 %), normal 34.399 -> 33.890 s (-1.5 %); with RFD3_DIT_SHOIST_PCWH
+# 33.234 s (-2.8 %) and 33.734 s (-1.9 %).
+_DIT_MCAST_T8 = env_flag("RFD3_DIT_MCAST_T8", False) if os.environ.get("RFD3_DIT_MCAST_T8") is not None else None
 DIT_MCAST_T8_CALLS = [0, 0]
 _DIT_MCAST_O = env_flag("RFD3_DIT_MCAST_O", False)
 DIT_MCAST_O_CALLS = [0, 0]
@@ -574,6 +576,10 @@ _DIT_QKV_L1 = env_flag("RFD3_DIT_QKV_L1", False) if os.environ.get("RFD3_DIT_QKV
 _DIT_SDPA_K704 = (
     env_flag("RFD3_DIT_SDPA_K704", False) if os.environ.get("RFD3_DIT_SDPA_K704") is not None else None
 )
+
+
+def _dit_mcast_t8_on():
+    return is_wormhole() if _DIT_MCAST_T8 is None else _DIT_MCAST_T8
 
 
 def _dit_qkv_l1_on():
@@ -3109,9 +3115,14 @@ def _dit_shoist_asym_on():
 # On by default on Blackhole; RFD3_RMSNORM_ADDCMUL_AT=0/1 overrides (WH stays off until verified).
 _DIT_RNAA = env_flag("RFD3_RMSNORM_ADDCMUL_AT", False) if os.environ.get("RFD3_RMSNORM_ADDCMUL_AT") is not None else None
 _DIT_SHOIST_B8_ENV = env_flag("RFD3_DIT_SHOIST_B8", False) if os.environ.get("RFD3_DIT_SHOIST_B8") is not None else None
-# WH-only 1D program configs for the _hoist matmul (see _hoist_1d_pc). Opt-in until graded.
-_DIT_SHOIST_PCWH = env_flag("RFD3_DIT_SHOIST_PCWH", False)
+# WH-only 1D program configs for the _hoist matmul (see _hoist_1d_pc). PCWH is bit-identical to the generic config it
+# replaces (same CIF digests, stk8wh s60..63, both modes) and on by default on Wormhole; PCWH2 is opt-in.
+_DIT_SHOIST_PCWH = env_flag("RFD3_DIT_SHOIST_PCWH", False) if os.environ.get("RFD3_DIT_SHOIST_PCWH") is not None else None
 _DIT_SHOIST_PCWH2 = env_flag("RFD3_DIT_SHOIST_PCWH2", False)
+
+
+def _dit_shoist_pcwh_on():
+    return is_wormhole() if _DIT_SHOIST_PCWH is None else _DIT_SHOIST_PCWH
 
 
 def _dit_rnaa_on():
@@ -3153,8 +3164,7 @@ def _hoist_1d_pc(dev, m, k, n, b8=False, fused_activation=None):
         #   shpcw   8x7 = 56 cores, per_core_N 16 (54 cores carry work), out_block_w 8, subblock 1x4
         #   shpcw2  8x8 = 64 cores, per_core_N 14 (62 carry work, 896 >= 864), out_block_w 14, 1x2
         # shpcw needs only 7 rows, so it also covers a grid that has lost a row to dispatch.
-        # Opt-in until graded on WH.
-        if _DIT_SHOIST_PCWH and gx >= 8 and gy >= 7:
+        if _dit_shoist_pcwh_on() and gx >= 8 and gy >= 7:
             cx, cy, pn, oh, ow, sw = 8, 7, 16, 11, 8, 4
         elif _DIT_SHOIST_PCWH2 and gx >= 8 and gy >= 8:
             cx, cy, pn, oh, ow, sw = 8, 8, 14, 11, 14, 2
@@ -3248,7 +3258,7 @@ class RFD3AtomBlock(Module):
         else:
             self.t_fc_mcast = None
         self.t_fc_mcast8 = self.t_fc3_b8 = None
-        if _DIT_MCAST_T8 and dt == ttnn.bfloat16 and tuple(self.weights[t + "linear_1.weight"].shape) == (1536, 768):
+        if _dit_mcast_t8_on() and dt == ttnn.bfloat16 and tuple(self.weights[t + "linear_1.weight"].shape) == (1536, 768):
             from .. import dit_mcast as _DM
             self.t_fc_mcast8 = self.torch_to_tt(
                 t + "linear_1.weight", dtype=ttnn.bfloat8_b,
