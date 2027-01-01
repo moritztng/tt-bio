@@ -1,0 +1,2565 @@
+{
+  "what": "size-ladder baseline rows for opendde-v2, one file per model so parallel per-model recordings do not collide in one json",
+  "assembled_by": "scripts/release_gate.py --model size-ladder",
+  "rungs": [
+    256,
+    512,
+    640,
+    768,
+    896,
+    1024,
+    1280,
+    1536
+  ],
+  "cards": {
+    "tt-galaxy-wh-l": {
+      "recorded": "2027-01-01",
+      "host": "UF-EV-A4-GWH02",
+      "commit": "709626f646",
+      "host_threads": 2,
+      "models": {
+        "opendde-v2": {
+          "grid": "8x9",
+          "recorded": "2027-01-01",
+          "host": "UF-EV-A4-GWH02",
+          "commit": "709626f646",
+          "host_threads": 2,
+          "runtime_s": {
+            "256": 32.3,
+            "512": 91.0,
+            "640": 146.4,
+            "768": 257.2,
+            "896": 340.9,
+            "1024": 475.8,
+            "1280": 1500.3
+          },
+          "levers": {
+            "256": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 27,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: unreached at this size: triatt_ln norms the transposed view straight from the pair, so the transpose before ending attention is not called (same on opendde)"
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: unreached at this size: with the Wormhole set's triatt_ln and fused trimul kernels no call takes this projection leg (same on opendde). It fires at other rungs of this ladder; calls reappearing or vanishing there fail the arm"
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40
+                },
+                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: unreached at this size: with the Wormhole set's triatt_ln and fused trimul kernels no call takes this projection leg (same on opendde). It fires at other rungs of this ladder; calls reappearing or vanishing there fail the arm"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 1096,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 80,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 80,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: no call at this rung has more than one dividing k chunk, so there is no wider pick to offer"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: no fused (q_chunk, k_chunk) pair ran on these calls, which fall through to the stock ladder the baseline was timed on; zero declines means the route is never offered at this size"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: unreached at this size: with the Wormhole set's triatt_ln and fused trimul kernels no call takes this projection leg (same on opendde). It fires at other rungs of this ladder; calls reappearing or vanishing there fail the arm"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: no transpose at this rung runs L1-resident: either none is called (triatt_ln) or the pair does not fit L1 and goes by the row-major DRAM route, which the baseline runtimes include"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "setlen"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 20,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            },
+            "512": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 27,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 35,
+                "declined": 64,
+                "frac": 0.35353535353535354,
+                "how": "wrap",
+                "rejects": {
+                  "l1_dest_is_faster:1024x64x512": 64
+                }
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 32,
+                "frac": 0.5555555555555556,
+                "how": "wrap",
+                "rejects": {
+                  "k_tiles=16:(16,1)": 32
+                }
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40
+                },
+                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 180,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 1096,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 80,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 80,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 80,
+                "declined": 82,
+                "frac": 0.49382716049382713,
+                "how": "stats",
+                "rejects": {
+                  "l1_budget": 2,
+                  "pm_over_l1": 80
+                }
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: no fused (q_chunk, k_chunk) pair ran on these calls, which fall through to the stock ladder the baseline was timed on; zero declines means the route is never offered at this size"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 36,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 36,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "mm_default_entry_k1a_only": 36
+                },
+                "reason": "declines all 36 calls on mm_default_entry_k1a_only x36: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 36,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 36 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 64,
+                "declined": 3,
+                "frac": 0.9552238805970149,
+                "how": "wrap"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "setlen"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 20,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            },
+            "640": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 104,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 27,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 528,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 16,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 8,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40,
+                  "k_tiles=16": 8
+                },
+                "reason": "declines all 8 calls on t1:key=2x4x2 x40, t2:key=2x2 x40, k_tiles=16 x8: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 16,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 1152,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 208,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 208,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 1096,
+                "declined": 1088,
+                "frac": 0.5018315018315018,
+                "how": "stats",
+                "rejects": {
+                  "l1_budget": 1,
+                  "pm_over_l1": 1087
+                }
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 1096,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 8,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: unreached at this size: with the Wormhole set's triatt_ln and fused trimul kernels no call takes this projection leg (same on opendde). It fires at other rungs of this ladder; calls reappearing or vanishing there fail the arm"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 0,
+                "declined": 528,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 528 calls: no transpose at this rung runs L1-resident: either none is called (triatt_ln) or the pair does not fit L1 and goes by the row-major DRAM route, which the baseline runtimes include"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "setlen"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 20,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            },
+            "768": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 168,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 27,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 713,
+                "declined": 376,
+                "frac": 0.6547291092745638,
+                "how": "wrap",
+                "rejects": {
+                  "l1_dest_is_faster:1504x32x512": 376
+                }
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 336,
+                "declined": 272,
+                "frac": 0.5526315789473685,
+                "how": "wrap",
+                "rejects": {
+                  "dtype:(16,16)": 84,
+                  "k_tiles=16:(16,1)": 188
+                }
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40
+                },
+                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 1148,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 1216,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 336,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 336,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 1088,
+                "declined": 2386,
+                "frac": 0.31318364997121473,
+                "how": "stats",
+                "rejects": {
+                  "l1_budget": 3,
+                  "pm_over_l1": 2174,
+                  "fill_preconditions": 209
+                }
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 1088,
+                "declined": 208,
+                "frac": 0.8395061728395061,
+                "how": "stats"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 208,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 208 calls: no fused (q_chunk, k_chunk) pair ran on these calls, which fall through to the stock ladder the baseline was timed on; zero declines means the route is never offered at this size"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 208,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 208 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 208,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 208,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "mm_default_entry_k1a_only": 208
+                },
+                "reason": "declines all 208 calls on mm_default_entry_k1a_only x208: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 208,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 208 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 376,
+                "declined": 525,
+                "frac": 0.41731409544950054,
+                "how": "wrap"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 1,
+                "frac": 0.0,
+                "how": "setlen",
+                "reason": "overflow set holds 1 shape(s): a query shape overflows its per-core circular-buffer budget and takes the slow SDPA path. Recorded, not blessed: the arm fails on any growth of this set, and shrinking it to zero is an open win"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: served means a height above TRANSITION_H_CHUNK_SIZE=16; on Wormhole's 8x9 grid the small-grid rules (ratio-shrunk) keep these calls at the stock height, never below it"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            },
+            "896": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 27,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 744,
+                "declined": 440,
+                "frac": 0.6283783783783784,
+                "how": "wrap",
+                "rejects": {
+                  "l1_dest_is_faster:1760x32x512": 440
+                }
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 388,
+                "declined": 372,
+                "frac": 0.5105263157894737,
+                "how": "wrap",
+                "rejects": {
+                  "k_tiles=2:(2,2)": 40,
+                  "dtype:(16,16)": 112,
+                  "k_tiles=16:(16,1)": 220
+                }
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40
+                },
+                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 1352,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 1216,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 3872,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 3872,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 1088,
+                "declined": 2921,
+                "frac": 0.27138937390870543,
+                "how": "stats",
+                "rejects": {
+                  "l1_budget": 3,
+                  "pm_over_l1": 2174,
+                  "fill_preconditions": 744
+                }
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 1088,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 248,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 248 calls: no fused (q_chunk, k_chunk) pair ran on these calls, which fall through to the stock ladder the baseline was timed on; zero declines means the route is never offered at this size"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 248,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 248 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 248,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 248,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "mm_default_entry_k1a_only": 248
+                },
+                "reason": "declines all 248 calls on mm_default_entry_k1a_only x248: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 248,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 248 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 440,
+                "declined": 524,
+                "frac": 0.45643153526970953,
+                "how": "wrap"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 1,
+                "frac": 0.0,
+                "how": "setlen",
+                "reason": "overflow set holds 1 shape(s): a query shape overflows its per-core circular-buffer budget and takes the slow SDPA path. Recorded, not blessed: the arm fails on any growth of this set, and shrinking it to zero is an open win"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 0,
+                "declined": 4,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "ratio-shrunk": 4
+                },
+                "reason": "declines all 4 calls on ratio-shrunk x4: served means a height above TRANSITION_H_CHUNK_SIZE=16; on Wormhole's 8x9 grid the small-grid rules (ratio-shrunk) keep these calls at the stock height, never below it"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            },
+            "1024": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 40,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 27,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 776,
+                "declined": 504,
+                "frac": 0.60625,
+                "how": "wrap",
+                "rejects": {
+                  "l1_dest_is_faster:2016x32x512": 504
+                }
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 444,
+                "declined": 420,
+                "frac": 0.5138888888888888,
+                "how": "wrap",
+                "rejects": {
+                  "k_tiles=2:(2,2)": 40,
+                  "dtype:(16,16)": 128,
+                  "k_tiles=16:(16,1)": 252
+                }
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40
+                },
+                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 1548,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 1216,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 4224,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 4224,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 1088,
+                "declined": 3313,
+                "frac": 0.2472165416950693,
+                "how": "stats",
+                "rejects": {
+                  "l1_budget": 3,
+                  "pm_over_l1": 2174,
+                  "fill_preconditions": 1136
+                }
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: no call at this rung has more than one dividing k chunk, so there is no wider pick to offer"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 284,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 284 calls: no fused (q_chunk, k_chunk) pair ran on these calls, which fall through to the stock ladder the baseline was timed on; zero declines means the route is never offered at this size"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 284,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 284 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 284,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 284,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "mm_default_entry_k1a_only": 284
+                },
+                "reason": "declines all 284 calls on mm_default_entry_k1a_only x284: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 284,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 284 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 504,
+                "declined": 524,
+                "frac": 0.490272373540856,
+                "how": "wrap"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 1,
+                "frac": 0.0,
+                "how": "setlen",
+                "reason": "overflow set holds 1 shape(s): a query shape overflows its per-core circular-buffer budget and takes the slow SDPA path. Recorded, not blessed: the arm fails on any growth of this set, and shrinking it to zero is an open win"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 0,
+                "declined": 4,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "ratio-shrunk": 4
+                },
+                "reason": "declines all 4 calls on ratio-shrunk x4: served means a height above TRANSITION_H_CHUNK_SIZE=16; on Wormhole's 8x9 grid the small-grid rules (ratio-shrunk) keep these calls at the stock height, never below it"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            },
+            "1280": {
+              "SPLIT_SWIGLU": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "SPLIT_SWIGLU_SMALL_GRID": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: an ESMC lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_FC1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_LN": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_L1_SLICE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FUSED_RESIDUAL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "PAIR_FFN_FILL_ASSEMBLY": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: an ESMC pair-FFN lever; opendde-v2 does not run that module"
+              },
+              "TRIMUL_IN_PROJ_DUAL_NOC": {
+                "resolved": "True",
+                "served": 11073,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "ADALN_S_HOIST": {
+                "resolved": "True",
+                "served": 117,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "FP32_SOFTMAX_BIAS_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "FP32_SOFTMAX_L1_GRID": {
+                "resolved": "(9, 8)",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "declines all 0 calls: counted only on the fp32-softmax attention of the AF2 / OpenFold3 stack; opendde-v2 runs triangle attention in bf16"
+              },
+              "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
+                "resolved": "True",
+                "served": 21117,
+                "declined": 41920,
+                "frac": 0.33499373383885656,
+                "how": "wrap",
+                "rejects": {
+                  "l1_dest_is_faster:1280x32x512": 41920
+                }
+              },
+              "PAIR_PROJ_MINIMAL_MATMUL": {
+                "resolved": "True",
+                "served": 27776,
+                "declined": 21000,
+                "frac": 0.5694603903559128,
+                "how": "wrap",
+                "rejects": {
+                  "k_tiles=2:(2,2)": 40,
+                  "k_tiles=16:(16,1)": 20960
+                }
+              },
+              "TRIMUL_TAIL_F1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 1048,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "t1:key=2x4x2": 40,
+                  "t2:key=2x2": 40,
+                  "k_tiles=16": 1048
+                },
+                "reason": "declines all 1048 calls on k_tiles=16 x1048, t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8); opendde-v2's trimul tails resolve other K-tile keys, so F1 is inert for this model at every size"
+              },
+              "QKV_MM_CONFIG": {
+                "resolved": "True",
+                "served": 118216,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "wrap"
+              },
+              "DEVICE_LM_HANDOFF": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: the permute's L1 leg admits only a narrow size window and does not cover the other shapes here; recorded as the state at first measurement, with the baseline timed on the stock move"
+              },
+              "REBLOCK_PERMUTE_BACK": {
+                "resolved": "True",
+                "served": 8561,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "REBLOCK_PERMUTE_GATED": {
+                "resolved": "True",
+                "served": 17367,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIMUL_MASK_AFTER_MOVE": {
+                "resolved": "True",
+                "served": 17367,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats-shared"
+              },
+              "TRIATT_PERSISTENT_MASK": {
+                "resolved": "True",
+                "served": 23096,
+                "declined": 315,
+                "frac": 0.9865447866387596,
+                "how": "stats",
+                "rejects": {
+                  "l1_budget": 1,
+                  "fill_preconditions": 314
+                }
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 23096,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 23096,
+                "declined": 104,
+                "frac": 0.9955172413793103,
+                "how": "stats"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 104,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 104 calls: the kernel refused the padded pair, so the call takes the stock ladder the baseline was timed on; zero declines means it is never offered at this size"
+              },
+              "RFD3_SPARSE_BIAS": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FUSED_SCORES": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_QKV": {
+                "resolved": "True",
+                "served": 23160,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "TRIATT_HEAD_MAJOR_TAIL": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 23160,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "mm_default_entry_k1a_only": 23160
+                },
+                "reason": "declines all 23160 calls on mm_default_entry_k1a_only x23160: the tail declines because this output width has no swept minimal-matmul entry (triatt_qkv.py, mm_default_entry_k1a_only), so the stock projection runs; unreached where there are no declines"
+              },
+              "TRIATT_TAIL_OVER_L1": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 23160,
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 23160 calls: the over-L1 tail is not taken on these calls, which run the stock out projection because the head-major tail declines them; unreached where there are no declines"
+              },
+              "B2_BIAS_SLICE_HOIST": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_ADALN_S_MEMO": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "B2_TOKEN_DIT_SDPA": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: a Boltz-2 token-DiT lever; no call from an opendde-v2 fold reaches this counter at any rung"
+              },
+              "APB_CONCAT_HEADS": {
+                "resolved": "False",
+                "served": 0,
+                "declined": 484,
+                "frac": 0.0,
+                "how": "stats"
+              },
+              "ATOM_AXIS_BUCKET": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: counted only in tenstorrent.DiffusionModule, which Boltz-2 constructs; opendde-v2 runs its own diffusion module"
+              },
+              "TRANSPOSE_L1_RESIDENT": {
+                "resolved": "1.25",
+                "served": 41920,
+                "declined": 105,
+                "frac": 0.9975014872099941,
+                "how": "wrap"
+              },
+              "SDPA_Q_CHUNK_FITS": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 3,
+                "frac": 0.0,
+                "how": "setlen",
+                "reason": "overflow set holds 3 shape(s): a query shape overflows its per-core circular-buffer budget and takes the slow SDPA path. Recorded, not blessed: the arm fails on any growth of this set, and shrinking it to zero is an open win"
+              },
+              "RFD3_SOFTMAX_PV_FUSED": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "RFD3_FC1_SPLIT_SILU": {
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
+                "how": "stats"
+              },
+              "TRANSITION_H_CHUNK": {
+                "resolved": "16",
+                "served": 0,
+                "declined": 4,
+                "frac": 0.0,
+                "how": "stats",
+                "rejects": {
+                  "ratio-shrunk": 4
+                },
+                "reason": "declines all 4 calls on ratio-shrunk x4: served means a height above TRANSITION_H_CHUNK_SIZE=16; on Wormhole's 8x9 grid the small-grid rules (ratio-shrunk) keep these calls at the stock height, never below it"
+              },
+              "TRIATT_SDPA_HIFI": {
+                "resolved": "none",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats-dict"
+              }
+            }
+          },
+          "runtime_reps_s": {
+            "256": [
+              31.4,
+              31.2,
+              32.3,
+              32.8,
+              36.2
+            ],
+            "512": [
+              93.4,
+              90.1,
+              90.2,
+              91.5,
+              91.0
+            ],
+            "640": [
+              146.4
+            ],
+            "768": [
+              257.2
+            ],
+            "896": [
+              340.9
+            ],
+            "1024": [
+              475.8
+            ],
+            "1280": [
+              1500.3
+            ]
+          },
+          "aiclk": {
+            "256": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000,
+                989,
+                1000,
+                1000,
+                1000
+              ],
+              "n": 52
+            },
+            "512": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000,
+                1000,
+                1000,
+                1000,
+                1000
+              ],
+              "n": 110
+            },
+            "640": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 33
+            },
+            "768": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 55
+            },
+            "896": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 71
+            },
+            "1024": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 98
+            },
+            "1280": {
+              "card": "30",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 303
+            }
+          },
+          "load": {
+            "256": {
+              "max": 1.68,
+              "rep_median": [
+                1.13,
+                0.81,
+                0.64,
+                0.91,
+                0.97
+              ]
+            },
+            "512": {
+              "max": 1.84,
+              "rep_median": [
+                1.16,
+                0.89,
+                0.68,
+                0.95,
+                1.26
+              ]
+            },
+            "640": {
+              "max": 0.61,
+              "rep_median": [
+                0.41
+              ]
+            },
+            "768": {
+              "max": 0.36,
+              "rep_median": [
+                0.29
+              ]
+            },
+            "896": {
+              "max": 0.83,
+              "rep_median": [
+                0.35
+              ]
+            },
+            "1024": {
+              "max": 1.16,
+              "rep_median": [
+                0.2
+              ]
+            },
+            "1280": {
+              "max": 1.27,
+              "rep_median": [
+                0.54
+              ]
+            }
+          },
+          "structure": {
+            "256": {
+              "file": "cdk2x2_256_sample_0.cif",
+              "steps": 6,
+              "n_ca": 256,
+              "clash_frac": 0.0,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 125.6894,
+              "radius_of_gyration_A": 103.64,
+              "plddt_mean": 0.39287,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 125.689 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 103.6 A outside [9.0, 45.2]"
+              ]
+            },
+            "512": {
+              "file": "cdk2x2_512_sample_0.cif",
+              "steps": 6,
+              "n_ca": 512,
+              "clash_frac": 0.0,
+              "chain_break_frac": 0.998,
+              "ca_ca_median_A": 123.0028,
+              "radius_of_gyration_A": 101.561,
+              "plddt_mean": 0.401243,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 123.003 A outside [3.6, 4.0]",
+                "99.8% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 101.6 A outside [11.8, 58.9]"
+              ]
+            },
+            "640": {
+              "file": "cdk2x2_640_sample_0.cif",
+              "steps": 6,
+              "n_ca": 640,
+              "clash_frac": 0.0063,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 135.3642,
+              "radius_of_gyration_A": 107.12,
+              "plddt_mean": 0.393661,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 135.364 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 107.1 A outside [12.8, 64.1]"
+              ]
+            },
+            "768": {
+              "file": "cdk2x2_768_sample_0.cif",
+              "steps": 6,
+              "n_ca": 768,
+              "clash_frac": 0.0065,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 133.3587,
+              "radius_of_gyration_A": 103.706,
+              "plddt_mean": 0.380728,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 133.359 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 103.7 A outside [13.7, 68.7]"
+              ]
+            },
+            "896": {
+              "file": "cdk2x2_896_sample_0.cif",
+              "steps": 6,
+              "n_ca": 896,
+              "clash_frac": 0.0089,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 127.9228,
+              "radius_of_gyration_A": 103.096,
+              "plddt_mean": 0.384649,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 127.923 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 103.1 A outside [14.6, 72.8]"
+              ]
+            },
+            "1024": {
+              "file": "cdk2x2_1024_sample_0.cif",
+              "steps": 6,
+              "n_ca": 1024,
+              "clash_frac": 0.0215,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 129.7217,
+              "radius_of_gyration_A": 105.67,
+              "plddt_mean": 0.375697,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 129.722 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 105.7 A outside [15.3, 76.6]"
+              ]
+            },
+            "1280": {
+              "file": "cdk2x2_1280_sample_0.cif",
+              "steps": 6,
+              "n_ca": 1280,
+              "clash_frac": 0.0203,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 124.2724,
+              "radius_of_gyration_A": 102.107,
+              "plddt_mean": 0.381494,
+              "geometry_ok": false,
+              "geometry_fail": [
+                "median CA-CA 124.272 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "2.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 102.1 A outside [16.7, 83.4]"
+              ]
+            }
+          },
+          "refused": {
+            "1536": "'cdk2x2_1536.yaml' has 1536 residues, and opendde-v2 is measured to handle at most 1280 residues on wormhole_b0 -- the largest size below the first measured failure. Models with a measured ceiling above 1536 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, esmfold2.1, esmfold2.1-fast, openbind, opendde, opendde-abag, openfold3, protenix-v1, protenix-v2, pxdesign, r"
+          },
+          "exponents_skipped": "256 aa was timed at 1.7x nproc, above the 1.5x load ceiling: the runtimes are the host's, re-time on a quiet box",
+          "exponents_measured": {
+            "256->512": 1.494,
+            "512->640": 2.131,
+            "640->768": 3.091,
+            "768->896": 1.828,
+            "896->1024": 2.497,
+            "1024->1280": 5.147
+          }
+        }
+      }
+    }
+  }
+}
