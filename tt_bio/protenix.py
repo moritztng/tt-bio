@@ -318,8 +318,17 @@ WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_p
 # 2026-12-03, 11 complexes, 41 paired folds, PASS): same-seed top pose median 0.289 A vs 1.484 A A/A floor, docking
 # 36/41 -> 36/41 (87.8%), CA-lDDT +0.0000, pLDDT +0.0000, ipTM +0.0008. Paired warm fold median -1.77 s (-2.89%) across
 # set512 and -3.16 s (-2.14%, 147.49 -> 144.33 s) on c730 (protenix-v2-deep fast, AICLK 1000 MHz).
+# Trunk stack on top (OPM prologue/fused chunked, triatt_ln_w8, trimul T1 and T2 pack). Wormhole 512-token fast grade
+# (spd-m-protenix-12 wh_b_grade_fast + wh_b_grade_9pcq, tree bf50e2b21, AICLK 1000 MHz), 11 complexes, 44 paired folds,
+# PASS: same-seed top pose median 0.531 A vs the 1.419 A A/A floor, docking 36/44 -> 36/44, CA-lDDT -0.0003, pLDDT -0.0000.
+# Warm fold -1.6 to -4.1 % (median -3.4 %, -1.98 s); 512 ABBA -1.06 s. One fetch-queue hang (9PCQ, e arm, one host, two
+# seeds) did not recur in 2 reruns on another host, which is why 9PCQ is graded from the rerun.
 WH_V2_FAST = frozenset({"dit_gres", "atom_ws", "atom_gres", "atom_kvcat", "edm_device",
-                        "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast"})
+                        "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast",
+                        "opm_prologue", "opm_fused_chunked", "triatt_ln_w8",
+                        "trimul_t2_wmc", "trimul_t2fold", "trimul_t2_psig",
+                        "trimul_t1_hrr", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t1_wstream",
+                        "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_ln_fused", "trimul_skip_ones_mask"})
 # transition_b8 + ws_b8_plain stay out of Protenix-v2's Blackhole normal set. Its fold is the same on every shipped BH
 # grid (p150a and p300 native, forced 10x10; only a forced 8x8 moves it, spd-m-protenix gridclass2/3), and it saves ~1.2 s
 # at 512, but it lowers confidence: Blackhole 512-token normal grade (gtbbh, 2026-10-25, 44 paired folds) ipTM -0.019
