@@ -3683,13 +3683,10 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 4,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:256x256x128": 4
-                },
-                "reason": "declines all 4 calls on l1_dest_is_faster:256x256x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 0 calls: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -3760,10 +3757,11 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "0 served AND 0 declined at 256 and 512: this census fold replays the captured pairformer trace (OF3Trunk._pf_trace, 05c28d2774 captures after the first whole fold), and a trace replay does not re-enter the Python call site that counts this lever, so nothing is tallied. Recorded 2026-12-28 on p150a; the 2026-12-23 baseline counted 440 at 256 because every call ran eager. Cause inferred from the trace path, not re-measured with TT_BIO_OF3_PF_TRACE_AFTER set. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -3868,10 +3866,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 4,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "0 served AND 0 declined: the call site sits inside the pairformer, which this census fold replays from a captured trace, so the wrap counter is never reached. Same cause as TRIATT_PERSISTENT_MASK above; inferred, not re-measured eager. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -3904,10 +3903,11 @@
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "openfold3.confidence,openfold3.msa,openfold3.template,openfold3.trunk",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-dict"
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "0 served AND 0 declined: triangle attention runs inside the replayed pairformer trace, so the stats-dict counter is not incremented. Same cause as TRIATT_PERSISTENT_MASK above; inferred, not re-measured eager. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               }
             },
             "512": {
@@ -4000,13 +4000,10 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 4,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:512x512x128": 4
-                },
-                "reason": "declines all 4 calls on l1_dest_is_faster:512x512x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 0 calls: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -4072,10 +4069,11 @@
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "0 served AND 0 declined at 256 and 512: this census fold replays the captured pairformer trace (OF3Trunk._pf_trace, 05c28d2774 captures after the first whole fold), and a trace replay does not re-enter the Python call site that counts this lever, so nothing is tallied. Recorded 2026-12-28 on p150a; the 2026-12-23 baseline counted 440 at 256 because every call ran eager. Cause inferred from the trace path, not re-measured with TT_BIO_OF3_PF_TRACE_AFTER set. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
@@ -4180,10 +4178,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 4,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "0 served AND 0 declined: the call site sits inside the pairformer, which this census fold replays from a captured trace, so the wrap counter is never reached. Same cause as TRIATT_PERSISTENT_MASK above; inferred, not re-measured eager. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -4216,10 +4215,11 @@
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "openfold3.confidence,openfold3.msa,openfold3.template,openfold3.trunk",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-dict"
+                "frac": 0.0,
+                "how": "stats-dict",
+                "reason": "0 served AND 0 declined: triangle attention runs inside the replayed pairformer trace, so the stats-dict counter is not incremented. Same cause as TRIATT_PERSISTENT_MASK above; inferred, not re-measured eager. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               }
             },
             "640": {
@@ -4312,13 +4312,10 @@
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 4,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:640x640x128": 4
-                },
-                "reason": "declines all 4 calls on l1_dest_is_faster:640x640x128 x4: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded"
+                "reason": "declines all 0 calls: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
@@ -4495,10 +4492,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 4,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "0 served AND 0 declined: the call site sits inside the pairformer, which this census fold replays from a captured trace, so the wrap counter is never reached. Same cause as TRIATT_PERSISTENT_MASK above; inferred, not re-measured eager. [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -4626,21 +4624,19 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 4,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from rung 640] [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 8,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 8
-                },
-                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one"
+                "reason": "declines all 0 calls: it needs an 8-tile weight K dim AND an _MM_BLOCK entry for the shape; wrap-counted, so which of the two fails is not recorded. The call count rises from 440 to ~1288 at 640 and above, which is the pair track taking its row-blocked path [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@256-768.log]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4941,21 +4937,19 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 4,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from rung 640] [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@896-1024.log]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 8,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 8
-                },
-                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768]"
+                "reason": "declines all 0 calls: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c] [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@896-1024.log]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -5256,21 +5250,19 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 4,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: the row-major route needs a DRAM destination for a 3-D bf16 tiled pair tensor; wrap-counted, so the clause is not recorded [carried from rung 640] [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@896-1024.log]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 8,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 8
-                },
-                "reason": "declines all 8 calls on k_tiles=4:(4,4) x8: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768]"
+                "reason": "declines all 0 calls: the minimal matmul admits an 8-tile weight K dim and this checkpoint's pair projections resolve fewer, a property of c_z and not of N, so it is inert on this model at every size rather than dark at this one [carried from rung 768] [carried from p300c] [carried from p150a; p300c served 0 per gate rel-29b99eae8 ladder_openfold3@896-1024.log]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
