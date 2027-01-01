@@ -372,6 +372,12 @@ def _cb_tiles(cols, nw):
     return OUT_ROWS * lcm([q for _, q, _ in cols]), OUT_ROWS * lcm([nw - q for _, q, _ in cols if nw > q])
 
 
+def _ln_fast_on(mb, ws):
+    """Whether the kernel runs LN_TMP1. Only that form fits a one-tile c_17: every other one packs Kt tiles into it
+    and waits for ever, so the define and the buffer size must come from this one test."""
+    return bool(LN_FAST and mb == 1 and not ws and not LN_MMRED_FAST)
+
+
 def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0,
            mb=1, mcast=False, r_pace=0, bg_cpu=False, hb8=False, ws=False, ws_bufs=1):
     kt, nwf = int(x.shape[-1]) // TILE, int(w.padded_shape[-1]) // TILE
@@ -444,7 +450,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
         defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm) + [("HB8", "1")] * bool(hb8)
-        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_TMP1", "1")] if (LN_FAST and mb == 1 and not ws and not LN_MMRED_FAST) else [])
+        + ([("LN_FAST_MEAN", "1"), ("LN_FAST_VAR", "1"), ("LN_TMP1", "1")] if _ln_fast_on(mb, ws) else [])
         + ([("W_STREAM", "1"), ("WS_H", str(H)), ("WS_WC", str(H + 1))] if ws else [])
         + ([("CMP_BATCH", str(mb)), ("BBLK", str(BBLK))] if mb > 1 else [])
         + ([(k, f"MathFidelity::{LN_OP_FID}") for k in ("LN_RFID", "LN_QFID", "LN_CFID", "LN_GFID")] if LN_OP_FID else [])
@@ -464,7 +470,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         cbs += [_cb(15, core_grid, hm, ttnn.bfloat8_b if hb8 else ttnn.bfloat16), _cb(18, core_grid, mb)]
     if lns:
         cbs += [_cb(5, core_grid, 2 * kt), _cb(6, core_grid, 2)]   # the partner's xn, own-xn tokens
-    _c17 = 1 if (LN_FAST and mb == 1 and not ws) else mb * kt
+    _c17 = 1 if _ln_fast_on(mb, ws) else mb * kt
     cbs += [_cb(i, core_grid, t, ttnn.float32)
             for i, t in ((11, 1), (12, mb), (13, mb), (14, mb), (16, mb * kt), (17, _c17))]
     sems = mc_sems if mcast else ([ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0)] if lns else [])

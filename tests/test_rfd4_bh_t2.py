@@ -64,6 +64,8 @@ def test_bh_t2_rt_alias_kernel_invariants():
     assert ("#if defined(T2_RT_ALIAS) && T2_RT_ALIAS" in compute
             or "#elif defined(T2_RT_ALIAS) && T2_RT_ALIAS" in compute)
     assert "constexpr uint32_t cb_tz = tt::CBIndex::c_28;" in compute
+    # The RT alias wrap pads are Wormhole only: on Blackhole, OpenDDE v2 --fast (RT alias without XC_P alias) hangs.
+    assert "elif rt_alias and is_wormhole():" in (ROOT / "tt_bio/trimul_tail.py").read_text()
     # Inside layer_norm_block_batched under T2_LN_FUSED & 1, cb_var must not be used.
     start = compute.index("ALWI void layer_norm_block_batched()")
     fused_start = compute.index("#if defined(T2_LN_FUSED) && (T2_LN_FUSED & 1)", start)

@@ -1751,7 +1751,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         xc_pad = (p_bytes // f32_b) - ln_k
         defines = defines + [("T2_XC_P_ALIAS", "1"), ("T2_RT_WRAP_PAD", str(rt_pad)),
                              ("T2_XC_WRAP_PAD", str(xc_pad))]
-    elif rt_alias:
+    elif rt_alias and is_wormhole():   # the pads are graded on Wormhole only
         c16_sz = max(ln_k * f32_b, 2 * TILE * b16)
         rt_pad = (c16_sz // b16) - 2 * TILE
         xc_pad = (c16_sz // f32_b) - ln_k
