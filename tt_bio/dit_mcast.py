@@ -126,9 +126,10 @@ def _grid_8x8(dev):
     return phys_x, phys_y, all_crs
 
 
-def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False):
+def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, sig_gate=False, sig_bf16=False,
+                        m_valid_tiles=None):
     """Zero-RTA 3-kernel 64-core (8x8) Wormhole/Blackhole hardware-multicast `resid + gate * (x @ w)`.
-    Covers Nt=24 (CW=3 -> 2x3=6 tiles/core) and Mt % 16 == 0 (e.g. 512x768 o_proj / b_to_a).
+    Covers Nt=24 (CW=3 -> 2x3=6 tiles/core) and Mt % 16 == 0 (or arbitrary Mt when m_valid_tiles is set).
     Bit-exact with mm_gres (2, 4, 3, 1, 3) when CW=3, KB=4. Returns None if ineligible.
     """
     dev = x.device()
@@ -147,7 +148,12 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
     Kt = a_sh[-1] // TILE_HW
     Nt = b_sh[-1] // TILE_HW
     cw = Nt // 8
-    if (Nt % 8 != 0 or cw not in (2, 3) or Mt == 0 or Mt % 16 != 0
+    mvt = None if m_valid_tiles is None else int(m_valid_tiles)
+    if mvt is not None and (mvt <= 0 or mvt != Mt):
+        STATS_GRES[1] += 1
+        return None
+    Mt_eff = Mt if mvt is None else ((Mt + 15) // 16) * 16
+    if (Nt % 8 != 0 or cw not in (2, 3) or Mt == 0 or (mvt is None and Mt % 16 != 0)
             or x.layout != ttnn.TILE_LAYOUT or resid.layout != ttnn.TILE_LAYOUT
             or list(resid.padded_shape)[:-1] != a_sh[:-1] or int(resid.padded_shape[-1]) != Nt * TILE_HW
             or resid.dtype not in (ttnn.bfloat16, ttnn.float32)):
@@ -163,7 +169,7 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
         return None
     gate_t, g_page0, g_stride, g_shared = win
 
-    m_chunks = Mt // 16
+    m_chunks = Mt_eff // 16
     if kb is None:
         kb = 4 if Kt % 4 == 0 else (8 if Kt % 8 == 0 else 2)
     if Kt % kb != 0:
@@ -183,7 +189,7 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, Mt, Kt, Nt, cw, kb, g_stride, bool(sig_gate), bool(sig_bf16),
+        gen, id(dev), gx, gy, Mt, mvt, Kt, Nt, cw, kb, g_stride, bool(sig_gate), bool(sig_bf16),
         bool(_sig_poly_on()) if (sig_gate and sig_bf16) else False,
         x.dtype, w.dtype, gate_t.dtype, resid.dtype, out.dtype,
         x.memory_config().buffer_type, w.memory_config().buffer_type,
@@ -227,18 +233,20 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
         in1_ct = [Kt, kb, nb, Nt, m_chunks, cw] + phys_x + phys_y + ta_w + ta_o
         cmp_ct = [kb, nb, m_chunks, cw]
         sig_defs = [("MM_GRES_SIG", "1")] if sig_gate else []
+        mvt_defs = [("M_VALID_TILES", str(mvt))] if mvt is not None else []
         _sig_poly = _sig_poly_on() and sig_gate and sig_bf16
         cmp_defs = sig_defs + ([("MM_GRES_SIG_BF16", "1")] if (sig_gate and sig_bf16) else []) + ([("MM_GRES_SIG_POLY", "1")] if _sig_poly else [])
 
         k_in0 = ttnn.KernelDescriptor(
             kernel_source=K_IN0_8X8, core_ranges=all_crs, compile_time_args=in0_ct,
             common_runtime_args=[x.buffer_address(), gate_t.buffer_address(), resid.buffer_address(), g_page0, g_shared],
-            defines=sig_defs,
+            defines=sig_defs + mvt_defs,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         k_in1 = ttnn.KernelDescriptor(
             kernel_source=K_IN1_8X8, core_ranges=all_crs, compile_time_args=in1_ct,
             common_runtime_args=[w.buffer_address(), out.buffer_address()],
+            defines=mvt_defs,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
         )
         k_cmp = ttnn.KernelDescriptor(
@@ -1950,7 +1958,8 @@ def qkvg_8x8(
 
 
 def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
-                  exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False):
+                  exact_partials=True, sig_gate=False, mul_fpu=False, sig_bf16=False,
+                  m_valid_tiles=None):
     """Zero-RTA 64-core (8x8) Wormhole fused L1-resident transition (2-branch SwiGLU + 8-core Ring All-Gather + b_to_a + gres).
     Returns None if the shape/grid/window/dtype is not eligible.
     """
@@ -1969,7 +1978,14 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
     Kt1 = a_sh[-1] // TILE_HW
     Nt1_tot = int(w2_8.padded_shape[-1]) // TILE_HW
     Nt2 = int(w_ba.padded_shape[-1]) // TILE_HW
-    m_chunks = Mt // 16 if (Mt >= 16 and Mt % 16 == 0) else 0
+    mvt = None if m_valid_tiles is None else int(m_valid_tiles)
+    if mvt is not None and (mvt <= 0 or mvt != Mt):
+        STATS_FUSED[1] += 1
+        return None
+    if mvt is None:
+        m_chunks = Mt // 16 if (Mt >= 16 and Mt % 16 == 0) else 0
+    else:
+        m_chunks = (Mt + 15) // 16
     # On Wormhole, FC12G_EXACT_PARTIALS (mul_fpu=False) regressed both speed (+5.4..+7.8%)
     # and pLDDT (-0.18..-0.26) in wh_dit64_{f,n}_ab. Require mul_fpu=True (full FP32 DST
     # accumulation + FPU ELWMUL), which measured -3.07%/-3.87% at dp=-0.00020/-0.00254.
@@ -1985,7 +2001,7 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
     fid, approx, fp32, dst_full = ckc_args(ckc)
     if (win is None or win[3] != 0
             or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != 768
-            or not bool(fp32) or (sig_gate and win[0].dtype != ttnn.bfloat16)):
+            or not bool(fp32) or (sig_gate and win[0].dtype not in (ttnn.bfloat16, ttnn.bfloat8_b))):
         STATS_FUSED[1] += 1
         return None
     gate_t, g_page0, g_stride, _ = win
@@ -2002,7 +2018,7 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
     from tt_bio.tenstorrent import device_generation
     gen = device_generation()
     key = (
-        gen, id(dev), gx, gy, m_chunks, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
+        gen, id(dev), gx, gy, m_chunks, mvt, g_stride, bool(exact_partials), bool(sig_gate), bool(mul_fpu), bool(sig_bf16),
         bool(_sig_poly_on()) if (sig_gate and sig_bf16) else False, bool(_silu_poly_on()),
         a.dtype, w2_8.dtype, w_ba.dtype, gate_t.dtype, resid.dtype, out.dtype,
         a.memory_config().buffer_type, w2_8.memory_config().buffer_type, w_ba.memory_config().buffer_type,
@@ -2036,7 +2052,9 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
             _cb(10, all_crs, ttnn.bfloat16, 2048, 2048),        # cb_flags (24 x 16B = 2 KB)
         ]
         if sig_gate:
-            cbs.append(_cb(11, all_crs, gate_t.dtype, g_ts, 6 * g_ts))  # cb_sig2 (12 KB)
+            # bf16 even for a bfp8 gate, so the sigmoid keeps its mantissa (as mm_gres does)
+            sig_ts = tile_bytes(ttnn.bfloat16)
+            cbs.append(_cb(11, all_crs, ttnn.bfloat16, sig_ts, 6 * sig_ts))  # cb_sig2 (12 KB)
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(5)]
 
         ta_a = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
@@ -2057,6 +2075,10 @@ def fc12g_b2a_w2_8x8(a, w2_8, w_ba, gate, resid, ckc, *, memory_config=None,
             r_defs.append(mc_def)
             w_defs.append(mc_def)
             c_defs.append(mc_def)
+        if mvt is not None:
+            mvt_def = ("M_VALID_TILES", str(mvt))
+            r_defs.append(mvt_def)
+            w_defs.append(mvt_def)
         if exact_partials and not mul_fpu:
             c_defs.append(("FC12G_EXACT_PARTIALS", "1"))
         if sig_gate:

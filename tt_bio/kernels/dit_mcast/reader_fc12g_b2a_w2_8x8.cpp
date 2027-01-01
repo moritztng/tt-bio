@@ -105,8 +105,15 @@ void kernel_main() {
                 uint32_t p0 = ptr, p1 = ptr + KB1 * tb_a;
                 uint32_t base0 = row0 * KT1 + k0, base1 = row1 * KT1 + k0;
                 for (uint32_t k = 0; k < KB1; ++k) {
-                    noc_async_read_page(base0 + k, a_acc, p0); p0 += tb_a;
-                    noc_async_read_page(base1 + k, a_acc, p1); p1 += tb_a;
+#ifdef M_VALID_TILES
+                    if (row0 < M_VALID_TILES) noc_async_read_page(base0 + k, a_acc, p0);
+                    if (row1 < M_VALID_TILES) noc_async_read_page(base1 + k, a_acc, p1);
+#else
+                    noc_async_read_page(base0 + k, a_acc, p0);
+                    noc_async_read_page(base1 + k, a_acc, p1);
+#endif
+                    p0 += tb_a;
+                    p1 += tb_a;
                 }
                 noc_async_read_barrier();
                 noc_semaphore_wait(s1_ready, S1_ND);
@@ -126,15 +133,30 @@ void kernel_main() {
         cb_reserve_back(cb_resid, 6);
         {
             uint32_t gw = get_write_ptr(cb_gate2);
+            uint32_t rw = get_write_ptr(cb_resid);
+#ifdef M_VALID_TILES
+            if (row0 < M_VALID_TILES) {
+                for (uint32_t j = 0; j < 3; ++j)
+                    noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + j * tb_g);
+                for (uint32_t j = 0; j < 3; ++j)
+                    noc_async_read_page(row0 * NT2 + n_start + j, r_acc, rw + j * tb_r);
+            }
+            if (row1 < M_VALID_TILES) {
+                for (uint32_t j = 0; j < 3; ++j)
+                    noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + (3 + j) * tb_g);
+                for (uint32_t j = 0; j < 3; ++j)
+                    noc_async_read_page(row1 * NT2 + n_start + j, r_acc, rw + (3 + j) * tb_r);
+            }
+#else
             for (uint32_t j = 0; j < 3; ++j)
                 noc_async_read_page(row0 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + j * tb_g);
             for (uint32_t j = 0; j < 3; ++j)
                 noc_async_read_page(row1 * G_STRIDE + g_col_off + n_start + j, g_acc, gw + (3 + j) * tb_g);
-            uint32_t rw = get_write_ptr(cb_resid);
             for (uint32_t j = 0; j < 3; ++j)
                 noc_async_read_page(row0 * NT2 + n_start + j, r_acc, rw + j * tb_r);
             for (uint32_t j = 0; j < 3; ++j)
                 noc_async_read_page(row1 * NT2 + n_start + j, r_acc, rw + (3 + j) * tb_r);
+#endif
             noc_async_read_barrier();
         }
         cb_push_back(cb_gate2, 6);

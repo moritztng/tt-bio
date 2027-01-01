@@ -95,10 +95,21 @@ void kernel_main() {
             uint32_t gw = get_write_ptr(cb_gate);
             uint32_t g0 = gr0 * G_STRIDE + g_col_off + n_start;
             uint32_t g1 = gr1 * G_STRIDE + g_col_off + n_start;
+#ifdef M_VALID_TILES
+            if (row0 < M_VALID_TILES) {
+                for (uint32_t c = 0; c < CW; ++c)
+                    noc_async_read_page(g0 + c, g, gw + c * tb_g);
+            }
+            if (row1 < M_VALID_TILES) {
+                for (uint32_t c = 0; c < CW; ++c)
+                    noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
+            }
+#else
             for (uint32_t c = 0; c < CW; ++c) {
                 noc_async_read_page(g0 + c, g, gw + c * tb_g);
                 noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
             }
+#endif
             noc_async_read_barrier();
         }
         cb_push_back(cb_gate, out_tiles);
@@ -112,8 +123,15 @@ void kernel_main() {
                 uint32_t p0 = ptr, p1 = ptr + KB * tb_x;
                 uint32_t base0 = row0 * KT + k0, base1 = row1 * KT + k0;
                 for (uint32_t k = 0; k < KB; ++k) {
-                    noc_async_read_page(base0 + k, x, p0); p0 += tb_x;
-                    noc_async_read_page(base1 + k, x, p1); p1 += tb_x;
+#ifdef M_VALID_TILES
+                    if (row0 < M_VALID_TILES) noc_async_read_page(base0 + k, x, p0);
+                    if (row1 < M_VALID_TILES) noc_async_read_page(base1 + k, x, p1);
+#else
+                    noc_async_read_page(base0 + k, x, p0);
+                    noc_async_read_page(base1 + k, x, p1);
+#endif
+                    p0 += tb_x;
+                    p1 += tb_x;
                 }
                 noc_async_read_barrier();
                 noc_semaphore_wait(sem_ready, ND);
@@ -134,10 +152,21 @@ void kernel_main() {
                     uint32_t gw = get_write_ptr(cb_gate);
                     uint32_t g0 = gr0 * G_STRIDE + g_col_off + n_start;
                     uint32_t g1 = gr1 * G_STRIDE + g_col_off + n_start;
+#ifdef M_VALID_TILES
+                    if (row0 < M_VALID_TILES) {
+                        for (uint32_t c = 0; c < CW; ++c)
+                            noc_async_read_page(g0 + c, g, gw + c * tb_g);
+                    }
+                    if (row1 < M_VALID_TILES) {
+                        for (uint32_t c = 0; c < CW; ++c)
+                            noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
+                    }
+#else
                     for (uint32_t c = 0; c < CW; ++c) {
                         noc_async_read_page(g0 + c, g, gw + c * tb_g);
                         noc_async_read_page(g1 + c, g, gw + (CW + c) * tb_g);
                     }
+#endif
                 }
 #endif
                 cb_reserve_back(cb_resid, out_tiles);
@@ -145,10 +174,21 @@ void kernel_main() {
                     uint32_t rw = get_write_ptr(cb_resid);
                     uint32_t r0 = row0 * NT + n_start;
                     uint32_t r1 = row1 * NT + n_start;
+#ifdef M_VALID_TILES
+                    if (row0 < M_VALID_TILES) {
+                        for (uint32_t c = 0; c < CW; ++c)
+                            noc_async_read_page(r0 + c, r, rw + c * tb_r);
+                    }
+                    if (row1 < M_VALID_TILES) {
+                        for (uint32_t c = 0; c < CW; ++c)
+                            noc_async_read_page(r1 + c, r, rw + (CW + c) * tb_r);
+                    }
+#else
                     for (uint32_t c = 0; c < CW; ++c) {
                         noc_async_read_page(r0 + c, r, rw + c * tb_r);
                         noc_async_read_page(r1 + c, r, rw + (CW + c) * tb_r);
                     }
+#endif
                 }
                 noc_async_read_barrier();
 #ifndef MM_GRES_SIG
