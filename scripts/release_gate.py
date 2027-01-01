@@ -829,12 +829,11 @@ SIZE_LADDER_EXTRA_RUNGS = {"rf3": (1088,)}
 #: This release_gate checks one PART of a ladder (--size-ladder-part); gate_fanout.py splits a
 #: ladder into rung-group legs only when the tree under test sets it.
 SIZE_LADDER_PARTS = True
-# A model walked on SOME boards only. opendde-v2's weights are non-public (Aureka Research) and sit
-# on the serving Wormhole Galaxies (TT_BIO_OPENDDE_V2 in the rel-train hosts.json), not on the
-# p150a/p300c gate boxes, so the ladder walks it where users fold it: tt-galaxy-wh-l, whose
-# 4165 jobs above 512 tokens (buckets to 1280) nothing else sizes. On any other board its ladder
-# is empty and the leg is not scheduled there. Weights absent on a listed board are a loud
-# precondition failure, never a skip.
+# A model walked on SOME boards only. opendde-v2's ladder walks tt-galaxy-wh-l, the board users
+# fold it on (4165 jobs above 512 tokens, buckets to 1280, that nothing else sizes). On any other
+# board its ladder is empty and the leg is not scheduled there. This is a choice of this table, not
+# a missing-weights limit: qb1 has the weights and passes opendde-v2's other Blackhole legs.
+# Weights absent on a listed board are a loud precondition failure, never a skip.
 SIZE_LADDER_CARD_ONLY = {"opendde-v2": ("tt-galaxy-wh-l",)}
 SIZE_LADDER_CARD_RUNGS = {"p150a": (1152, 1280, 1408, 1536),
                           "tt-galaxy-wh-l": (1280, 1536)}
