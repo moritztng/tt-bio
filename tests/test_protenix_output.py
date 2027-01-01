@@ -4,8 +4,10 @@ The golden (tests/data/mol1_io/confidence_golden.pt) is Mol-1 e6e64866's compute
 synthetic logits, made by scripts/mol1_io/confidence_goldens.py. Floats to 1e-5 (float32 reductions in the same
 order), booleans and integers exact."""
 import json
+import re
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -68,8 +70,23 @@ def test_layout_and_ranking(tmp_path):
     full = json.loads((d / "job_full_data_sample_0.json").read_text())
     assert {"token_pair_pae", "token_pair_pde", "contact_probs", "atom_plddt", "atom_to_token_idx",
             "token_asym_id", "token_has_frame"} == set(full)
-    assert all(abs(v - round(v, 2)) < 1e-6 for v in full["atom_plddt"])   # float32 rounded, as upstream
+    assert all(v == round(v, 2) for v in full["atom_plddt"])
     assert sorted(n for _i, n, _b in seen) == [f"job_sample_{k}.cif" for k in range(3)]
+
+
+def test_full_data_prints_two_decimals_and_keeps_upstreams_values(tmp_path):
+    """Upstream rounds float32 and prints its 17 digits; a large fold's file then passed an upload limit."""
+    sm, fd = po.summarize(**_toy())
+    po.write(tmp_path, "job", 101, sm, fd, need_atom_confidence=True)
+    d = tmp_path / "job" / "seed_101" / "predictions"
+    ranks = po.rank_of(sm)
+    for i, k in enumerate(ranks):
+        text = (d / f"job_full_data_sample_{k}.json").read_text()
+        assert " " not in text and not re.search(r"\.\d{3}", text)
+        full = json.loads(text)
+        for key in ("token_pair_pae", "token_pair_pde", "contact_probs", "atom_plddt"):
+            upstream = np.round(fd[i][key].numpy(), 2)
+            assert np.array_equal(np.float32(full[key]), upstream), key
 
 
 class _LogitStub:

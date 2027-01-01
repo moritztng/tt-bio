@@ -310,6 +310,8 @@ def _jsonable(d, round2=False):
             v = v.float().cpu().numpy() if v.dtype == torch.bfloat16 else v.cpu().numpy()
         if round2 and isinstance(v, np.ndarray):
             v = np.round(v, 2)
+            if v.dtype.kind == "f":  # float32 3.14 prints as 3.140000104904175; the same 2 decimals as float64 print short
+                v = np.round(v.astype(np.float64), 2)
         out[k] = v.tolist() if isinstance(v, np.ndarray) else v
     return out
 
@@ -339,8 +341,9 @@ def land(struct_dir) -> None:
 def write(out_dir, job, seed, summaries, fulls, write_structure=None, need_atom_confidence=False):
     """Write one seed's confidence files (and structures via ``write_structure(sample_idx, path, b_factor)``,
     b_factor = atom pLDDT x 100 rounded to 2 decimals) under upstream's names. Summary values are written
-    unrounded and full-data arrays (only with need_atom_confidence) rounded to 2 decimals, both exactly as
-    upstream's ``DataDumper``. Returns the rank of each sample."""
+    unrounded, as upstream's ``DataDumper``. Full-data arrays (only with need_atom_confidence) hold upstream's
+    names, keys and 2-decimal values, printed short and without spaces: upstream prints float32 digits, three
+    times the bytes, on matrices that grow with N_tok squared. Returns the rank of each sample."""
     d = predictions_dir(out_dir, job, seed)
     d.mkdir(parents=True, exist_ok=True)
     ranks = rank_of(summaries)
@@ -352,7 +355,7 @@ def write(out_dir, job, seed, summaries, fulls, write_structure=None, need_atom_
             json.dump(_jsonable(summaries[i]), fh, indent=4)
         if need_atom_confidence:
             with open(d / f"{job}_full_data_sample_{k}.json", "w") as fh:
-                json.dump(_jsonable(fulls[i], round2=True), fh)
+                json.dump(_jsonable(fulls[i], round2=True), fh, separators=(",", ":"))
     return ranks
 
 
