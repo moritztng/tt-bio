@@ -23,10 +23,17 @@ from __future__ import annotations
 
 import json
 import logging
+import pickle
+import threading
+import typing
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
 import torch
+from omegaconf import DictConfig, ListConfig
+from omegaconf.base import ContainerMetadata, Metadata
+from omegaconf.nodes import AnyNode
 
 from tt_bio._vendor.rfd4_prep._cif.nn_feature_factory import (
     Feature,
@@ -106,6 +113,48 @@ def merge_adapter(state_dict: dict[str, torch.Tensor], adapter: str | Path, *,
     return out
 
 
+# A `.ckpt` is a pickle, and a private one comes from outside, so it is read with `weights_only=True`.
+# These are the classes the released and Lightning checkpoints pickle besides tensors: the omegaconf
+# config and what it is made of. None of them imports, calls or evaluates anything by name on load.
+# Do not add one that does.
+
+
+def _plain_dict(*_factory) -> dict:
+    """Stands in for `collections.defaultdict` (omegaconf's resolver cache): torch's safe unpickler
+    allocates one but will not fill it."""
+    return {}
+
+
+_CKPT_GLOBALS = [dict, int, list, typing.Any, (_plain_dict, "collections.defaultdict"),
+                 DictConfig, ListConfig, AnyNode, ContainerMetadata, Metadata]
+# `safe_globals` edits a process-wide list and drops its entries on exit.
+_CKPT_GLOBALS_LOCK = threading.Lock()
+
+
+def _load_pickle(path: str | Path) -> dict:
+    """A PyTorch checkpoint's top-level dict, refusing any file that could run code."""
+    # CVE-2026-24747: before 2.10 a crafted file gets code execution through `weights_only=True`.
+    if torch.__version__ < "2.10":
+        raise RuntimeError(f"loading {path} needs torch>=2.10, this is {torch.__version__}")
+    with _CKPT_GLOBALS_LOCK, torch.serialization.safe_globals(_CKPT_GLOBALS):
+        try:
+            blob = torch.load(str(path), map_location="cpu", weights_only=True,
+                              mmap=zipfile.is_zipfile(path))
+        except pickle.UnpicklingError:
+            try:
+                extra = sorted(torch.serialization.get_unsafe_globals_in_checkpoint(str(path)))
+            except Exception:
+                extra = []
+            raise ValueError(
+                f"refused to load {path}: it is not a plain checkpoint"
+                + (f", it needs {', '.join(extra[:8])}" if extra else "")
+            ) from None
+    # Indexing an omegaconf container would resolve its `${...}` interpolations.
+    if not isinstance(blob, dict):
+        raise ValueError(f"{path} is not a valid PyTorch Lightning checkpoint dict")
+    return blob
+
+
 def load_checkpoint(path: str | Path, adapter: str | Path | None = None
                     ) -> tuple[dict[str, torch.Tensor], dict]:
     """`(state_dict, config)` from the released bundle, with the trunk's LoRA already merged.
@@ -135,7 +184,10 @@ def load_checkpoint(path: str | Path, adapter: str | Path | None = None
     else:
         ckpt = path
         config = json.loads((path.parent.parent / "config.json").read_text())
-    state = merge_lora(torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"])
+    weights = _load_pickle(ckpt)["state_dict"]
+    if not isinstance(weights, dict):
+        raise ValueError(f"{ckpt} has no state_dict of weights")
+    state = merge_lora(weights)
     return (state if adapter is None else merge_adapter(state, adapter)), config["config"]
 
 
@@ -246,12 +298,9 @@ def _to_plain_container(obj: Any) -> Any:
     """Convert OmegaConf DictConfig/ListConfig (if present) to plain Python containers."""
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
-    try:
-        from omegaconf import OmegaConf
-        if OmegaConf.is_config(obj):
-            return OmegaConf.to_container(obj, resolve=False)
-    except Exception:
-        pass
+    from omegaconf import OmegaConf
+    if OmegaConf.is_config(obj):
+        return OmegaConf.to_container(obj, resolve=False)
     if isinstance(obj, dict):
         return {k: _to_plain_container(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -288,9 +337,7 @@ def _apply_pl_checkpoint(
     from tt_bio._vendor.rfd4_prep._cif.nn_feature_factory import FeatureFactory
     from tt_bio._vendor.rfd4_prep._cif.nn_modules_norm import set_norm_type
 
-    blob = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-    if not isinstance(blob, dict):
-        raise ValueError(f"{ckpt_path} is not a valid PyTorch Lightning checkpoint dict")
+    blob = _load_pickle(ckpt_path)
 
     ckpt_sd = None
     used_ema = False
