@@ -3742,7 +3742,9 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1, memory_config=None, in_gate=None, in
         _mga_fn = dit_mcast.matmul_gate_add_10x12 if lever("dit_10x12") else dit_mcast.matmul_gate_add_8x12v3
         _ig_kw = {"in_gate": in_gate, "in_gate_presig": in_gate_presig} if in_gate is not None else {}
         _gr_ckc = ckc
-        if env_flag("TT_BIO_DIT_GRES_LOFI", bool(_DIT_GRES_LOFI)) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
+        # Not `_DIT_GRES_LOFI`: OpenDDE v2's Blackhole --fast set turns it on for the 10x12 branch above and was graded
+        # with this one (512 tokens, one sample: mt 16) at the caller's fidelity. Reading it here moves that output.
+        if env_flag("TT_BIO_DIT_GRES_LOFI", False) and getattr(_gr_ckc, "math_fidelity", None) != ttnn.MathFidelity.LoFi:
             _gr_ckc = ttnn.init_device_compute_kernel_config(
                 x.device().arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                 math_approx_mode=bool(getattr(_gr_ckc, "math_approx_mode", False)),
