@@ -2241,8 +2241,10 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
                          f"[ -e {q(job)} ] && echo 0 || echo $(( $(date +%s) - $(stat -c %Y {q(rdir)}/leg.log 2>/dev/null || date +%s) )); "
                          # A job gone from the queue that never started: no boot, no rc, and no running/ entry of this
                          # queue write. running/ keeps every past attempt, so any entry at all hid the loss.
+                         # An entry the pool already closed (.end) is no start either: rel-fa07df96b (01-01) had three
+                         # WH legs marked `stale` with no boot written, and waited on them for 95+ min.
                          f"g=0; if [ ! -e {q(job)} ] && [ ! -s {boot_f} ] && [ ! -s {rc_f} ]; then g=1; "
-                         f"for e in {q(running_dir)}/*-{q(name)}.sh; do [ -e \"$e\" ] && ! [ {queued} -nt \"$e\" ] && g=0; done; "
+                         f"for e in {q(running_dir)}/*-{q(name)}.sh; do [ -e \"$e\" ] && [ ! -s \"$e.end\" ] && ! [ {queued} -nt \"$e\" ] && g=0; done; "
                          f"fi; echo $g; "
                          f"if [ -s {rc_f} ]; then sleep {REQUEUE_GRACE_S}; "
                          f"if [ -e {q(job)} ] && ! [ {rc_f} -nt {q(job)} ]; then rm -f {rc_f}; echo {REQUEUED}; else cat {rc_f}; fi; "

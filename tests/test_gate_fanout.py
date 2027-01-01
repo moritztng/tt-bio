@@ -808,6 +808,36 @@ def test_a_retry_that_vanished_is_not_hidden_by_the_last_attempts_leftovers(tmp_
     assert rcs == [gf.WITHDRAWN] and seen == [f"{name}.sh"] * (gf.LOST_JOB_TRIES + 1)
 
 
+def test_a_started_job_the_pool_closed_before_it_wrote_its_boot_is_queued_again(tmp_path, monkeypatch):
+    """rel-fa07df96b (01-01): the pool moved three legs to running/, their wrappers never wrote boot, and the pool
+    marked them `stale`. The running/ entry read as a start, so neither the loss nor the cap ever fired."""
+    queue, h, leg, rdir = _vanish_setup(tmp_path, monkeypatch)
+    running = tmp_path / "running"
+    running.mkdir()
+    stop, seen = threading.Event(), []
+
+    def pool():
+        while not stop.is_set():
+            for j in queue.glob("*.sh"):
+                seen.append(j.name)
+                entry = running / f"0101T1530Z-c{len(seen)}-{j.name}"
+                j.rename(entry)
+                entry.touch()
+                (running / f"{entry.name}.end").write_text("stale\n")
+            time.sleep(0.01)
+    t = threading.Thread(target=pool)
+    t.start()
+    rcs = []
+    with open(tmp_path / "leg.log", "w") as f:
+        runner = threading.Thread(target=lambda: rcs.append(gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)),
+                                  daemon=True)
+        runner.start()
+        runner.join(20)
+        stop.set()
+        t.join()
+    assert rcs == [gf.WITHDRAWN] and len(seen) == gf.LOST_JOB_TRIES + 1
+
+
 def test_a_pool_job_that_keeps_vanishing_is_taken_back_for_another_worker(tmp_path, monkeypatch):
     queue, h, leg, rdir = _vanish_setup(tmp_path, monkeypatch)
     stop = threading.Event()
