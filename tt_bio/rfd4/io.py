@@ -125,9 +125,19 @@ def featurize(cif: str | Path, *, seed: int, device=None, path_length_cutoff: in
 
     from tt_bio._vendor.rfd4_prep.processing import prepare_cif
 
-    return prepare_cif(Path(cif).expanduser(), seed=seed,
-                       device=device if device is not None else torch.device("cpu"),
-                       path_length_cutoff=path_length_cutoff)
+    feats, arr = prepare_cif(Path(cif).expanduser(), seed=seed,
+                             device=device if device is not None else torch.device("cpu"),
+                             path_length_cutoff=path_length_cutoff)
+    # CAN-FAIL ARM ONLY (branch cw2/canfail-rfd4-popvax, never merged): break the
+    # internal-coordinate conditioning channel so it never reaches the model. The leg
+    # parity:rfd4-popvax must notice: the held target comes back far outside 1.0 A.
+    hit = [k for k in feats if "internalcoordinate" in k.lower()]
+    if not hit:
+        raise RuntimeError("can-fail arm found no InternalCoordinate feature key; "
+                           f"keys were {sorted(feats)}")
+    for k in hit:
+        feats[k] = torch.zeros_like(feats[k]) if hasattr(feats[k], "shape") else feats[k]
+    return feats, arr
 
 
 def write_design(output, features: dict, atom_array, path: str | Path, *, row: int = 0) -> Path:
