@@ -1698,6 +1698,10 @@ class OpenFold3(Module):
                                           progress_fn=progress_fn,
                                           template_slots=template_slots,
                                           pair_mask=pair_mask_pad, attn_mask=attn_mask_pad)
+        if sasa_pool is not None and confidence_aux_host is not None:
+            # The card is a whole trunk behind this thread now. The disorder score needs these
+            # tables after the last denoise step, where building them would delay the result.
+            self._host_thread().submit(_sasa_chains_meta, confidence_aux_host["atom_array"])
         if tok_pad:
             # The sampler's single branch wants s at the real n_token. The pair goes on at the
             # bucket (`pair_bucketed`) with the padded relpos, or is sliced back like s.

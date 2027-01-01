@@ -40,3 +40,25 @@ def test_a_slot_differing_in_any_raw_key_is_kept():
         f[key][idx] = f[key][idx] + 1
         slot = idx[0]
         assert _check(f) == [1 if t == slot else 0 for t in range(4)], key
+
+
+def test_zero_views_derive_like_filled_zeros():
+    """A template-less query carries its pair features as views of one zero, not filled blocks."""
+    from tt_bio._vendor.openfold3.core.data.primitives.featurization.template import (
+        create_template_distogram, create_template_unit_vector)
+    n, nt = 9, 4
+    mask, chains = torch.zeros(nt, n), torch.ones(1, n, n, 1, dtype=torch.bool)
+    f = _raw(n, nt)
+    f["template_pseudo_beta_mask"] = f["template_backbone_frame_mask"] = mask
+    f["template_distogram"] = create_template_distogram(None, mask, chains)
+    f["template_unit_vector"] = create_template_unit_vector(None, mask, chains)
+    for differs in (False, True):        # True: a slot whose restype alone sets it apart
+        if differs:
+            f["template_restype"][2, 1, 7] += 1
+        filled = {k: v.contiguous() for k, v in f.items()}
+        assert filled["template_distogram"].shape == (nt, n, n, 39)
+        want, want_slots = derived_template_slots(filled)
+        got, slots = derived_template_slots(f)
+        assert slots == want_slots == ([0, 0, 1, 0] if differs else [0, 0, 0, 0])
+        for k in want:
+            assert got[k].dtype == want[k].dtype and torch.equal(got[k], want[k]), k

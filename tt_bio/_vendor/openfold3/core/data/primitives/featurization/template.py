@@ -229,14 +229,15 @@ def create_template_distogram(
     """
     # No template token has a pseudo beta (the dummy templates of a template-less fold),
     # so the mask below zeroes every entry: skip building and masking a [T, N, N, n_bins]
-    # float32 one-hot (163 MB at 4 x 512 tokens, ~0.1 s of host time per fold).
+    # float32 one-hot (163 MB at 4 x 512 tokens, ~0.1 s of host time per fold). The result is
+    # a read-only view of one zero, so nothing downstream has to fill or scan it either.
     mask = torch.as_tensor(pseudo_beta_mask)
     if not mask.any():
         pair = mask[..., None] * mask[..., None, :]
         return torch.zeros(
-            torch.broadcast_shapes(pair.shape + (n_bins,), multichain_pair_mask.shape),
-            dtype=torch.promote_types(torch.promote_types(torch.float, pair.dtype),
-                                      multichain_pair_mask.dtype))
+            (), dtype=torch.promote_types(torch.promote_types(torch.float, pair.dtype),
+                                          multichain_pair_mask.dtype)).expand(
+            torch.broadcast_shapes(pair.shape + (n_bins,), multichain_pair_mask.shape))
 
     diff = (
         pseudo_beta_atom_coords[..., None, :]
@@ -304,9 +305,9 @@ def create_template_unit_vector(
     if not mask.any():
         pair = mask[..., None] * mask[..., None, :]
         return torch.zeros(
-            torch.broadcast_shapes(pair.shape + (3,), multichain_pair_mask.shape),
-            dtype=torch.promote_types(torch.promote_types(torch.float, pair.dtype),
-                                      multichain_pair_mask.dtype))
+            (), dtype=torch.promote_types(torch.promote_types(torch.float, pair.dtype),
+                                          multichain_pair_mask.dtype)).expand(
+            torch.broadcast_shapes(pair.shape + (3,), multichain_pair_mask.shape))
 
     # Convert nans to 0s and tensors to Vec3Arrays
     frame_atom_coords = torch.nan_to_num(

@@ -67,7 +67,7 @@ def derive_template_feat(features: dict) -> dict:
     uv = features["template_unit_vector"].float()            # [N_t, N, N, 3]
     ux, uy, uz = uv.unbind(dim=-1)
     def _z0(t):
-        return torch.zeros(1, dtype=t.dtype).expand(t.shape) if not t.any() else t
+        return torch.zeros(1, dtype=t.dtype).expand(t.shape) if not _unexpanded(t).any() else t
     pbm_pair = (torch.zeros(1, dtype=pbm.dtype).expand(*pbm.shape[:-1], n_tok, n_tok, 1)
                 if not pbm.any() else (pbm[..., None] * pbm[..., None, :])[..., None] * mcm[..., None])
     bbfm_pair = (torch.zeros(1, dtype=bbfm.dtype).expand(*bbfm.shape[:-1], n_tok, n_tok, 1)
@@ -85,6 +85,14 @@ def derive_template_feat(features: dict) -> dict:
     }
 
 
+def _unexpanded(t: torch.Tensor) -> torch.Tensor:
+    """``t`` with every broadcast (stride-0) dimension cut to length 1: the same set of values."""
+    for d, (n, st) in enumerate(zip(t.shape, t.stride())):
+        if st == 0 and n > 1:
+            t = t.narrow(d, 0, 1)
+    return t
+
+
 def dedup_template_slots(feat: dict) -> tuple[dict, list[int]]:
     """Drop template slots that repeat an earlier one, and say where each slot went.
 
@@ -100,7 +108,8 @@ def dedup_template_slots(feat: dict) -> tuple[dict, list[int]]:
     slot_index: list[int] = []    # per original slot, its row in the returned dict
     for t in range(nt):
         for j, r in enumerate(reps):
-            if all(torch.equal(v[t], v[r]) for v in feat.values()):
+            # A stride-0 slot axis is one slot seen nt times.
+            if all(v.stride(0) == 0 or torch.equal(v[t], v[r]) for v in feat.values()):
                 slot_index.append(j)
                 break
         else:
@@ -108,7 +117,8 @@ def dedup_template_slots(feat: dict) -> tuple[dict, list[int]]:
             reps.append(t)
     if len(reps) == nt:
         return feat, slot_index
-    return {k: v[reps].contiguous() for k, v in feat.items()}, slot_index
+    return {k: v[:len(reps)] if v.stride(0) == 0 else v[reps].contiguous()
+            for k, v in feat.items()}, slot_index
 
 
 # The raw per-slot keys `derive_template_feat` reads. Each derived slot is an injective function
