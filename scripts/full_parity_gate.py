@@ -2108,9 +2108,16 @@ def _rfd4_popvax_verdict(report: dict) -> tuple[str, str]:
         return "ERROR", str(report.get("error") or "the design wrote no grade")
     held = report.get("held_rmsd_a")
     floor = report.get("seed_floor_ca_rmsd_a")
+    if held is None:
+        # grade_family.py applies its 1.0 A hold bar only to the chains it has already judged
+        # held, so a design that holds NOTHING -- the shape a broken condition actually takes --
+        # comes back verdict PASS with an empty held_chains. run_rfd4_popvax catches that and
+        # clears `gate`, so the leg does miss; but printing the grader's sub-verdict here put
+        # "graded PASS" in the detail of a FAIL row. Print the reason the row carries instead.
+        return "GAP", str(report.get("error") or "the design held no chain")
     detail = (f"conditioned binder design: held {held:.3f} A vs the 1.0 A bar, "
               f"seed floor {floor:.2f} A vs the 0.5 A bar, {report.get('designs')} designs"
-              if held is not None and floor is not None
+              if floor is not None
               else f"conditioned binder design graded {report['verdict']}")
     return ("PASS" if report.get("gate") else "GAP"), detail
 
