@@ -12,6 +12,8 @@ import time
 import torch
 import ttnn
 
+from tt_bio.tenstorrent import cleanup, get_device
+
 M, K, N = 704, 384, 27648
 # name: (cores_x, cores_y, in0_block_w, subblock_h, subblock_w, out_block_h, out_block_w, per_core_N)
 # fp32 DEST with half sync holds 4 tiles, so subblock_h * subblock_w <= 4.
@@ -45,7 +47,7 @@ def pc(c):
 
 def main():
     out, reps = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 200
-    dev = ttnn.open_device(device_id=0)
+    dev = get_device()      # sets the mesh descriptor a pinned chip needs
     res = {}
     try:
         torch.manual_seed(0)
@@ -86,7 +88,7 @@ def main():
             res[name] = row
             print(name, json.dumps(row), flush=True)
     finally:
-        ttnn.close_device(dev)
+        cleanup()
     json.dump(res, open(out, "w"), indent=1)
 
 
