@@ -782,6 +782,22 @@ while True:
     if payload is None:
         break
     msg = pickle.loads(payload)
+    if len(msg) == 4:
+        # One slice of each chain's atoms: float32 areas back to back, for the caller to join.
+        chains_meta, coords, sasa_pn, (part, n_parts) = msg
+        areas = []
+        for idxs, res_ids, res_names, vdw, maxima in chains_meta:
+            arr = struc.AtomArray(len(idxs))
+            arr.coord = coords[idxs]
+            arr.res_id = res_ids
+            arr.res_name = res_names
+            keep = np.zeros(len(idxs), dtype=bool)
+            keep[part::n_parts] = True
+            areas.append(struc.sasa(arr, vdw_radii=vdw, point_number=sasa_pn, atom_filter=keep)[keep])
+        out = np.concatenate(areas).astype(np.float32).tobytes()
+        stdout.write(struct.pack("<I", len(out)) + out)
+        stdout.flush()
+        continue
     if len(msg) == 3:
         chains_meta, coords, sasa_pn = msg
     else:
@@ -1009,6 +1025,48 @@ class _SasaWorkerPool:
                 raise RuntimeError("sasa worker EOF")
             return struct.unpack("<d", out)[0]
 
+    def atom_areas(self, chains_meta, coords_np, point_number: int):
+        """Per-atom SASA of every chain, the atoms dealt out over all the workers.
+
+        An atom's area depends on its neighbours' coordinates and on no other atom's area, so
+        the split returns the same bits as one call over the whole chain."""
+        import pickle, struct
+        import numpy as np
+        n = len(self._procs)
+        if not n:
+            raise RuntimeError("sasa workers are closed")
+        out = [np.empty(len(m[0]), dtype=np.float32) for m in chains_meta]
+        for lock in self._locks:      # always in index order; `run` holds one lock at a time
+            lock.acquire()
+        try:
+            for part, proc in enumerate(self._procs):
+                data = pickle.dumps((chains_meta, coords_np, point_number, (part, n)),
+                                    protocol=pickle.HIGHEST_PROTOCOL)
+                proc.stdin.write(struct.pack("<I", len(data)) + data)
+                proc.stdin.flush()
+            for part, proc in enumerate(self._procs):
+                (size,) = struct.unpack("<I", _read_exact(proc.stdout, 4))
+                areas = np.frombuffer(_read_exact(proc.stdout, size), dtype=np.float32)
+                at = 0
+                for o in out:
+                    k = len(o[part::n])
+                    o[part::n] = areas[at:at + k]
+                    at += k
+        finally:
+            for lock in self._locks:
+                lock.release()
+        return out
+
+
+def _read_exact(stream, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise RuntimeError("sasa worker EOF")
+        buf += chunk
+    return buf
+
 
 _SASA_META_CACHE: dict = {}
 
@@ -1058,6 +1116,42 @@ def _disorder_score_fast(sasa_pool, atom_array, coordinates) -> float:
     return _disorder_score(atom_array, coordinates)
 
 
+def _disorder_score_split(sasa_pool, atom_array, coordinates) -> float:
+    """`_disorder_score` at its own 1000 points, bit for bit, off this process's GIL.
+
+    biotite's `sasa` holds the GIL, so scoring in a thread stalled the dispatching thread for
+    all of it (~170 ms at 512 tokens) and the confidence head could not run beside it."""
+    if sasa_pool is not None:
+        try:
+            import numpy as np
+            import biotite.structure as struc
+            meta = _sasa_chains_meta(atom_array)
+            if not meta:
+                return 0.0
+            coords_np = coordinates.detach().cpu().numpy().astype("float32", copy=False)
+            values = []
+            for (_, res_id, res_name, _, maxima), area in zip(
+                    meta, sasa_pool.atom_areas(meta, coords_np, 1000)):
+                chain = struc.AtomArray(len(res_id))
+                chain.res_id, chain.res_name = res_id, res_name
+                values.extend(_smoothed_rasa(
+                    struc.apply_residue_wise(chain, area, np.sum), maxima))
+            return float(np.mean(np.asarray(values) > 0.581))
+        except Exception as exc:
+            # A half-read round leaves replies in the pipes, so the whole pool goes, not one worker.
+            sasa_pool.close()
+            print(f"[of3] split SASA failed ({type(exc).__name__}: {exc}); scoring in process", flush=True)
+    return _disorder_score(atom_array, coordinates)
+
+
+def _smoothed_rasa(residue_sasa, maximum):
+    import numpy as np
+    rasa = np.clip(residue_sasa / maximum, 0, 1)
+    half = 12
+    return np.convolve(
+        np.pad(rasa, (half, half), mode="reflect"), np.ones(25), mode="valid") / 25
+
+
 def _disorder_score(atom_array, coordinates) -> float:
     """OF3 sample-ranking disorder term from predicted protein RASA."""
     import numpy as np
@@ -1077,12 +1171,7 @@ def _disorder_score(atom_array, coordinates) -> float:
         residue_sasa = struc.apply_residue_wise(chain, atom_sasa, np.sum)
         _, names = struc.get_residues(chain)
         maximum = np.array([scale.get(name, 113.0) for name in names])
-        rasa = np.clip(residue_sasa / maximum, 0, 1)
-        half = 12
-        smoothed = np.convolve(
-            np.pad(rasa, (half, half), mode="reflect"), np.ones(25), mode="valid"
-        ) / 25
-        values.extend(smoothed)
+        values.extend(_smoothed_rasa(residue_sasa, maximum))
     return float(np.mean(np.asarray(values) > 0.581)) if values else 0.0
 
 
@@ -1391,6 +1480,25 @@ class OpenFold3(Module):
             t_l.append(t); c_tau_l.append(c_tau)
         return xl_init, rots_l, trans_l, noise_l, t_l, c_tau_l
 
+    def _host_thread(self):
+        pool = self.__dict__.get("_host_pool")
+        if pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = self._host_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-host")
+        return pool
+
+    def _sasa_workers(self):
+        """The SASA subprocesses `fold` splits the disorder score over, or None (scored in process).
+        TT_BIO_OF3_SASA_SPLIT sets how many; 0 turns the split off."""
+        n = int(os.environ.get("TT_BIO_OF3_SASA_SPLIT", "4"))
+        pool = self.__dict__.get("_sasa_split_pool")
+        if (pool is None or not pool._procs) and n > 0:
+            try:
+                pool = self._sasa_split_pool = _SasaWorkerPool(n)
+            except OSError as exc:
+                print(f"[of3] no SASA workers ({exc}); scoring in process", flush=True)
+        return pool if n > 0 else None
+
     def _confidence(self, sample, si_input, si_trunk, zij_trunk, aux, shared=None, disorder_fut=None, defer_disorder=False, defer_post=False):
         if self.confidence_head is None:
             self.confidence_head = OF3ConfidenceHead(
@@ -1416,12 +1524,7 @@ class OpenFold3(Module):
         pad = 0 if z_d is None else int(z_d.shape[1]) - n_tok
         rows = lambda t, k=1: torch.nn.functional.pad(t.float(), (0, 0) * (t.dim() - 1) + (0, pad * k))
         if disorder_fut is None and aux.get("atom_array") is not None:
-            from concurrent.futures import ThreadPoolExecutor
-            pool = self.__dict__.get("_host_pool")
-            if pool is None:
-                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="of3-host")
-                self._host_pool = pool
-            disorder_fut = pool.submit(_disorder_score, aux["atom_array"], sample)
+            disorder_fut = self._host_thread().submit(_disorder_score, aux["atom_array"], sample)
         atom_slots = aux["max_atom_per_token_mask"].float()
         out = self.confidence_head.forward(
             si_input=rows(si_input),
@@ -1546,6 +1649,9 @@ class OpenFold3(Module):
         # reuses the bucket's compiled kernels instead of building its own.
         pair_bucketed = bool(tok_pad) and n_tok_trunk == n_tok_pad
 
+        # Started here so that the workers have imported biotite by the time a sample is ready.
+        sasa_pool = (self._sasa_workers() if confidence_aux_host is not None
+                     and confidence_aux_host.get("atom_array") is not None else None)
         s_input_d = ft(s_input.unsqueeze(0))
         relpos_dev = None
         if isinstance(relpos, tuple):
@@ -1678,10 +1784,15 @@ class OpenFold3(Module):
             shared = {"zij_trunk_d": zij_trunk_d, "si_trunk_d": si_trunk_d, "si_input_d": si_input_dev}
             if not distogram:
                 shared["distogram"] = None
+            disorder = [None] * len(samples)
+            if sasa_pool is not None:
+                disorder = [self._host_thread().submit(
+                    _disorder_score_split, sasa_pool, confidence_aux_host["atom_array"], sample)
+                    for sample in samples]
             confidence = [
                 self._confidence(sample, s_input, si_trunk, None, confidence_aux_host,
-                                 shared)
-                for sample in samples
+                                 shared, disorder_fut=fut)
+                for sample, fut in zip(samples, disorder)
             ]
             if "z_ij_d" in shared:
                 li_d, lj_d, _tables_d = shared["z_ij_d"]
