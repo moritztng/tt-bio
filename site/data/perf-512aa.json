@@ -1107,12 +1107,12 @@
             "when": "2026-12-31T15:55:31Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_design": 17.913,
+              "s_per_design": 18.417,
               "n": 4,
-              "spread_pct": 2.14,
+              "spread_pct": 1.3,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main d8528cc44 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-12-30T07:11:14Z"
+              "versions": "tt-bio main b0142d4f1 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
+              "when": "2027-01-01T15:38:27Z"
             }
           },
           "h200": {
