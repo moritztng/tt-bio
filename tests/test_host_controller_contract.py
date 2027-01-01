@@ -271,8 +271,9 @@ def test_a_controller_that_does_not_hold_is_polled_no_faster_than_before(tmp_pat
         assert time.monotonic() - t0 >= 0.3
         _complete(server.store, run, "a", "x")
         t0 = time.monotonic()
-        assert client.events(run, 0, wait=0.3)["status"] == "ok"
-        assert time.monotonic() - t0 < 0.2
+        # a final status skips the sleep; the wait is long so a busy disk cannot pass for it
+        assert client.events(run, 0, wait=5)["status"] == "ok"
+        assert time.monotonic() - t0 < 2.5
     finally:
         server.shutdown()
 

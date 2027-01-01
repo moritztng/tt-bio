@@ -20,10 +20,13 @@ import tt_bio.weights as weights
 HOLD_S = 1.5
 
 
-def _hold(key, root, q):
+def _hold(key, root, q, stop=None):
     with weights._artifact_lock(key, root, quiet=True):
         q.put("held")
-        time.sleep(HOLD_S)
+        if stop is None:
+            time.sleep(HOLD_S)
+        else:
+            stop.wait(120)
 
 
 def _grab(key, root, q):
@@ -32,30 +35,41 @@ def _grab(key, root, q):
         q.put(time.time() - t0)
 
 
-def _contend(first, second, root):
-    # fork, not spawn: a spawned child re-imports tt_bio, which pulls in ttnn and costs
-    # more than this test is measuring.
+# fork, not spawn: a spawned child re-imports tt_bio, which pulls in ttnn and costs
+# more than these tests are measuring.
+
+
+def test_the_same_artifact_key_waits(tmp_path):
     ctx = mp.get_context("fork")
     q = ctx.Queue()
-    a = ctx.Process(target=_hold, args=(first, root, q), daemon=True)
+    a = ctx.Process(target=_hold, args=("rf3", tmp_path, q), daemon=True)
     a.start()
     assert q.get(timeout=30) == "held"
-    b = ctx.Process(target=_grab, args=(second, root, q), daemon=True)
+    b = ctx.Process(target=_grab, args=("rf3", tmp_path, q), daemon=True)
     b.start()
     waited = q.get(timeout=60)
     a.join(30)
     b.join(30)
-    return waited
+    assert waited > HOLD_S / 2, f"second process on the same key waited {waited:.2f}s"
 
 
-@pytest.mark.parametrize("second,serialised", [("rf3", True), ("boltz2-conf", False)])
-def test_one_lock_per_artifact_key(tmp_path, second, serialised):
-    """The same key waits; a different key is the negative control and must not."""
-    waited = _contend("rf3", second, tmp_path)
-    if serialised:
-        assert waited > HOLD_S / 2, f"second process on the same key waited {waited:.2f}s"
-    else:
-        assert waited < HOLD_S / 2, f"different keys blocked each other for {waited:.2f}s"
+def test_a_different_artifact_key_does_not_wait(tmp_path):
+    """The negative control. The holder keeps its lock until the other key has been taken,
+    so one shared lock fails here and a slow disk does not."""
+    ctx = mp.get_context("fork")
+    qa, qb, stop = ctx.Queue(), ctx.Queue(), ctx.Event()
+    a = ctx.Process(target=_hold, args=("rf3", tmp_path, qa, stop), daemon=True)
+    a.start()
+    assert qa.get(timeout=30) == "held"
+    b = ctx.Process(target=_grab, args=("boltz2-conf", tmp_path, qb), daemon=True)
+    b.start()
+    try:
+        qb.get(timeout=30)
+        assert a.is_alive(), "the holder let go first, so nothing was shown"
+    finally:
+        stop.set()
+        a.join(30)
+        b.join(30)
 
 
 def test_lock_is_released_when_the_holder_dies(tmp_path):
@@ -72,10 +86,8 @@ def test_lock_is_released_when_the_holder_dies(tmp_path):
     a.join(30)
     b = ctx.Process(target=_grab, args=("rf3", tmp_path, qb), daemon=True)
     b.start()
-    waited = qb.get(timeout=60)
+    qb.get(timeout=30)          # a lock that outlived its holder never gets here
     b.join(30)
-    assert waited < HOLD_S / 2, f"lock survived its holder ({waited:.2f}s)"
-
 
 
 def test_concurrent_fetchers_download_one_file_once(tmp_path, monkeypatch):
