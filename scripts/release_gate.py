@@ -2876,6 +2876,84 @@ def run_rfd4_wh(keep: bool) -> dict:
     return row
 
 
+# RFD4's popvax binder leg: the conditioned-design path that 96 percent of production
+# rfd4-popvax jobs take (rfd4-popvax-binder). It runs the committed `binder` condition family as a
+# real `tt-bio design --model rfd4` through perf/rfd4/cond/run_designs.py, the path a user has, and
+# grades it with perf/rfd4/cond/grade_family.py at that harness's own bars: what the spec pinned
+# comes back within HELD_RMSD_A = 1.0 A, and two seeds land more than 0.5 A apart. A conditioning
+# channel that never reaches the model reads here as a held RMSD far above the bar. Nothing else in
+# the gate walks a conditioned design on a card: rfd4-trunk and rfd4-wh grade trunk modules, and
+# tests/test_rfd4_cfg.py is CPU-only against a stub trunk.
+RFD4_POPVAX_FAMILY = "binder"
+RFD4_POPVAX_DESIGNS = 2
+RFD4_POPVAX_TIMEOUT_S = 1800
+
+
+def run_rfd4_popvax(keep: bool) -> dict:
+    """Design the popvax binder family on the pinned card and grade its conditioning. Returns a row."""
+    work = RUN_DIR / "perf" / "rfd4" / "cond" / "gate_popvax"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+    cond = REPO_ROOT / "perf" / "rfd4" / "cond"
+    row = {"model": "rfd4", "seconds": None, "s_per_design": None, "aiclk_mhz": None,
+           "designs": None, "held_rmsd_a": None, "seed_floor_ca_rmsd_a": None,
+           "verdict": None, "gate": False, "error": None}
+    cmd = [sys.executable, str(cond / "run_designs.py"), "--family", RFD4_POPVAX_FAMILY,
+           "--out", str(work), "--designs", str(RFD4_POPVAX_DESIGNS)]
+    print(f"\n{'='*70}\n[rfd4-popvax] conditioned {RFD4_POPVAX_FAMILY} design on the card "
+          f"({RFD4_POPVAX_DESIGNS} seeds, perf/rfd4/cond/run_designs.py)\n{'='*70}", flush=True)
+    t0 = time.monotonic()
+    rc, timed_out = _run_fold(cmd, RFD4_POPVAX_TIMEOUT_S, cwd=REPO_ROOT)
+    row["seconds"] = time.monotonic() - t0
+    if timed_out:
+        row["error"] = f"design timed out after {RFD4_POPVAX_TIMEOUT_S}s"
+        return row
+    run_json = work / RFD4_POPVAX_FAMILY / "run.json"
+    if not run_json.exists():
+        row["error"] = f"design exited {rc} and wrote no run.json"
+        return row
+    rec = json.loads(run_json.read_text())
+    row["s_per_design"] = rec.get("s_per_design")
+    row["aiclk_mhz"] = rec.get("aiclk_mhz")
+    cifs = sorted(rec.get("cifs") or [])
+    row["designs"] = len(cifs)
+    if rc != 0 or len(cifs) < RFD4_POPVAX_DESIGNS:
+        row["error"] = (f"design exited {rc} with {len(cifs)} of {RFD4_POPVAX_DESIGNS} "
+                        f"designs written (log above)")
+        return row
+
+    prepared = sorted((work / RFD4_POPVAX_FAMILY / "inputs").glob("*.cif"))
+    if not prepared:
+        row["error"] = "the condition spec prepared no input CIF"
+        return row
+    grade = work / "grade.json"
+    print(f"\n{'='*70}\n[rfd4-popvax] grading the conditioning "
+          f"(perf/rfd4/cond/grade_family.py, held bar 1.0 A)\n{'='*70}", flush=True)
+    g_cmd = [sys.executable, str(cond / "grade_family.py"), "--family", RFD4_POPVAX_FAMILY,
+             "--input", str(prepared[0]), "--designs", *cifs, "--out", str(grade)]
+    g_rc, g_timed_out = _run_fold(g_cmd, RFD4_POPVAX_TIMEOUT_S, cwd=REPO_ROOT)
+    row["seconds"] = time.monotonic() - t0
+    if g_timed_out or g_rc != 0 or not grade.exists():
+        row["error"] = f"grade_family exited {g_rc}" + (" (timed out)" if g_timed_out else "")
+        return row
+    g = json.loads(grade.read_text())
+    held = g.get("held_chains") or []
+    per_chain = g.get("per_chain_fitted_rmsd_to_input_a") or {}
+    if held:
+        row["held_rmsd_a"] = max(per_chain[c]["fitted_rmsd_a"] for c in held)
+    row["seed_floor_ca_rmsd_a"] = g.get("seed_floor_a")
+    row["verdict"] = g.get("verdict")
+    row["gate"] = bool(held) and row["verdict"] == "PASS"
+    if not row["gate"]:
+        row["error"] = ("the design held no chain: the condition spec selected nothing" if not held
+                        else f"grade {row['verdict']}: held {row['held_rmsd_a']} A (bar 1.0), "
+                             f"seed floor {row['seed_floor_ca_rmsd_a']} A (bar 0.5)")
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
 # CellGemma's parity leg: reuses tests/test_cellgemma_parity.py (CellGemmaTTNN vs
 # CellGemmaReference on non-multiple-of-32 prefill, per-layer intermediates, KV-cached
 # decode, and DEG parser; plus the Wormhole smoke test when running on WH). Requires no

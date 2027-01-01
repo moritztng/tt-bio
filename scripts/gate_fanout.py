@@ -501,6 +501,7 @@ TEMPLATE_CHECK = (
 PARITY_CARD_TYPES = {
     "rfd4-trunk": ("p150a", "p300c"),
     "rfd4-wh": ("tt-galaxy-wh-l",),
+    "rfd4-popvax": ("tt-galaxy-wh-l",),
     "bindcraft2-afgrad-stack": ("p150a",),
 }
 
