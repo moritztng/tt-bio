@@ -469,6 +469,28 @@ def test_a_waived_unrun_ladder_is_cut_without_a_record_run(tmp_path):
     assert rn.decide(tmp_path, gates, "main")["do"] == "CUT"
 
 
+def test_a_waived_owed_ladder_is_cut_without_a_record_run(tmp_path):
+    """Gate fa07df96b (01-01): four Blackhole ladders of a Wormhole-only model were filed OWED. Waiving
+    them must not order a record of a model Blackhole cannot walk; real drift beside them still is."""
+    git = _repo(tmp_path)
+    (tmp_path / "a.py").write_text("x = 2\n")
+    git("commit", "-qam", "staging1")
+    x = git("rev-parse", "HEAD")
+    gates = tmp_path / "gates"
+    g = _plan(gates, "gx", x, tmp_path)
+    (g / "drift.log").write_text("    FAIL n/1024 QKV: frac 0.000 -> 1.000 (started firing)\n"
+                                 "GATE FAIL — size-ladder drift vs the recorded baseline\n")
+    rows = [{"leg": "ladder:m@256-768", "arch": "bh", "verdict": "OWED", "owed": ["host-threads"]}]
+    (g / "verdict.json").write_text(json.dumps({"pass": False, "results": rows}))
+    assert rn.decide(tmp_path, gates, "main")["do"] == "FIX"
+    (g / "WAIVE").write_text("ladder:m@256-768 bh  # no board of this arch walks it\n")
+    assert rn.decide(tmp_path, gates, "main")["do"] == "CUT"
+    rows.append({"leg": "ladder:n@256-768", "arch": "wh", "verdict": "FAIL", "log": str(g / "drift.log")})
+    (g / "verdict.json").write_text(json.dumps({"pass": False, "results": rows}))
+    d = rn.decide(tmp_path, gates, "main")
+    assert (d["do"], d["models"]) == ("RECORD", ["n"])
+
+
 def test_a_waived_ladder_without_a_baseline_for_its_card_type_owes_no_record_run(tmp_path):
     """Gate e35f49f5b (12-29): g33's card type had no baseline, and its waived ladders made the train
     re-record ten models on other card types. Real drift beside it is still re-recorded."""

@@ -537,6 +537,16 @@ def rungs_fit(roster: dict, host, lg) -> bool:
     return bool(set(lg.rungs) & set(ladder_rungs(roster, host.cfg["card_type"], ladder_model(lg.name))))
 
 
+def arch_walks(roster: dict, card_types, lg) -> bool:
+    """Whether any of an arch's `card_types` walks one of a ladder group leg's rungs. A group no board
+    of the arch walks is not planned there: opendde-v2's ladder is Wormhole Galaxy only, and its
+    Blackhole legs blocked rel-fa07df96b as OWED host-threads (01-01). Asked of the card types
+    hosts.json lists, not of the live workers, so a dark p150a's rungs still read as not run."""
+    if lg.family != "ladder" or not lg.rungs:
+        return True
+    return any(set(lg.rungs) & set(ladder_rungs(roster, ct, ladder_model(lg.name))) for ct in card_types)
+
+
 def type_fits(host, lg) -> bool:
     """Whether `host`'s card type may run `lg` (Leg.card_types)."""
     return not lg.card_types or host.cfg["card_type"] in lg.card_types
@@ -2707,7 +2717,7 @@ def main() -> int:
         if not on:
             results.append({"leg": lg.name, "arch": "any", "verdict": "UNRUN", "rc": None,
                             "why": f"no worker on a {'/'.join(lg.card_types)} card"})
-        for a in on:
+        for a in (a for a in on if not lg.card or arch_walks(roster, reads[a], lg)):
             slot = a if lg.card else "any"
             env, ct, hleg = (envs[f"{a} {first[a].python(lg.family)}"], ctype[a] if lg.card else "cpu",
                              first[a].leg(lg))

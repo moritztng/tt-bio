@@ -211,7 +211,9 @@ def failures(d: Path, waived: dict | None = None) -> tuple[list[str], list[str]]
         # re-recording it would refold every model of the gate on the cards that did answer.
         # Nor has a waived ladder on a card type without a baseline: 17 such legs of the returned g33 made
         # rel-e35f49f5b (12-29) owe ten models' records on three other card types, which could not fix them.
-        unmeasured = r.get("verdict") == "UNRUN" or bool(lines) and all(map(NO_BASELINE.match, lines))
+        # Nor has an OWED one: the runner never started it (rel-fa07df96b, 01-01: four Blackhole
+        # opendde-v2 legs no board walks).
+        unmeasured = r.get("verdict") in ("UNRUN", "OWED") or bool(lines) and all(map(NO_BASELINE.match, lines))
         if r["leg"].startswith("ladder:") and (name in (waived or {}) and not unmeasured or (
                 "size-ladder drift vs the recorded baseline" in text and lines and all(map(is_drift, lines)))):
             drift.add(r["leg"].split(":", 1)[1].split("@", 1)[0])

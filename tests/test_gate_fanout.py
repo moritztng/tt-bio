@@ -323,6 +323,18 @@ def test_a_contended_card_is_not_a_leg_result():
     assert not gf.CONTENDED.search("GATE FAIL — regressed beyond ±15%: boltzgen\n")
 
 
+def test_a_ladder_group_no_board_of_an_arch_walks_is_not_planned_there():
+    roster = {"rungs": {"tt-galaxy-wh-l": {"v": [256, 1536], "m": [256, 1152]},
+                        "p150a": {"v": [], "m": [256, 1152]}, "*": {"v": [], "m": [256]}}}
+    wh_only = gf.Leg("ladder:v@256-768", [], "ladder", rungs=(256,))
+    p150a_only = gf.Leg("ladder:m@1152-1280", [], "ladder", rungs=(1152,))
+    assert gf.arch_walks(roster, {"tt-galaxy-wh-l"}, wh_only)
+    assert not gf.arch_walks(roster, {"p150a", "p300c"}, wh_only)
+    # qb2's p300c alone does not walk it, but hosts.json lists a p150a: still owed when that is dark.
+    assert gf.arch_walks(roster, {"p150a", "p300c"}, p150a_only)
+    assert gf.arch_walks({}, {"p150a"}, gf.Leg("ladder:v", [], "ladder"))
+
+
 def _host(name, arch, tmp_path):
     return gf.Host(name, {"arch": arch, "card_type": arch, "root": str(tmp_path)}, "f" * 40)
 
