@@ -3136,22 +3136,24 @@ def _hoist_1d_pc(dev, m, k, n, b8=False, fused_activation=None):
         return None
     gs = dev.compute_with_storage_grid_size()
     gx, gy = int(gs.x), int(gs.y)
-    cx, cy, pn, oh, ow = (11, 10, 8, 11, 8) if (gx >= 11 and gy >= 10) else (8, 9, 12, 11, 12)
-    sw = 4
+    # (cores_x, cores_y, per_core_N, out_block_h, out_block_w, out_subblock_w). 864 N tiles, so the
+    # config covers them when cores_x * cores_y * per_core_N >= 864. Under fp32 dest acc with half
+    # sync the dest holds 4 tiles, so out_subblock_h * out_subblock_w <= 4 (get_dest_reg_count);
+    # out_subblock_h is 1 here, so out_subblock_w <= 4 and it must divide out_block_w.
+    cx, cy, pn, oh, ow, sw = (11, 10, 8, 11, 8, 4) if (gx >= 11 and gy >= 10) else (8, 9, 12, 11, 12, 4)
     if gx < cx or gy < cy:
-        # Wormhole's 8x8 Tensix grid fits neither Blackhole winner (they want 11 columns or
-        # 9 rows), so WH -- where shb8 is default-on -- silently falls back to the generic
-        # program config for this 704x384x27648 matmul. Two WH-shaped 1D N-sharded candidates
-        # for the same 864 N tiles, keeping in0_block_w 6 and per_core_M 22 from the BH winners:
-        #   shpcw   8x8 = 64 cores, per_core_N 14 (896 >= 864, 3.7 % padded), subblock 1x7
-        #   shpcw2  8x6 = 48 cores, per_core_N 18 (864 exact, no padding),    subblock 1x6
+        # Wormhole's Tensix grid is narrower than either Blackhole winner (they want 11 columns or
+        # 9 rows), so on WH -- where shb8 is default-on and this is the widest matmul in the step --
+        # _hoist fell back to the generic program config. Two WH-shaped 1D N-sharded candidates for
+        # the same 864 N tiles, keeping in0_block_w 6 and per_core_M 22 from the Blackhole winners:
+        #   shpcw   8x7 = 56 cores, per_core_N 16 (54 cores carry work), out_block_w 8, subblock 1x4
+        #   shpcw2  8x8 = 64 cores, per_core_N 14 (62 carry work, 896 >= 864), out_block_w 14, 1x2
+        # shpcw needs only 7 rows, so it also covers a grid that has lost a row to dispatch.
         # Opt-in until graded on WH.
-        if gx < 8 or gy < 8:
-            return None
-        if _DIT_SHOIST_PCWH:
-            cx, cy, pn, oh, ow, sw = 8, 8, 14, 11, 14, 7
-        elif _DIT_SHOIST_PCWH2:
-            cx, cy, pn, oh, ow, sw = 8, 6, 18, 11, 18, 6
+        if _DIT_SHOIST_PCWH and gx >= 8 and gy >= 7:
+            cx, cy, pn, oh, ow, sw = 8, 7, 16, 11, 8, 4
+        elif _DIT_SHOIST_PCWH2 and gx >= 8 and gy >= 8:
+            cx, cy, pn, oh, ow, sw = 8, 8, 14, 11, 14, 2
         else:
             return None
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
