@@ -713,6 +713,10 @@ LEGS += [
         note="RFD4 Wormhole parity: trunk modules vs float64 transcription "
              "(tests/test_rfd4_trunk_parity.py) and rfd4_pair_init on-card vs float64 "
              "(perf/rfd4/pair_init/unit_test.py --quick)"),
+    Leg("rfd4-popvax", "rfd4", "rfd4_popvax", "", seeds=(0,),
+        note="RFD4 conditioned binder design on the card, the rfd4-popvax-binder path: the spec's "
+             "pinned target comes back within 1.0 A and two seeds land apart "
+             "(perf/rfd4/cond/run_designs.py + grade_family.py, family binder)"),
     Leg("bindcraft2-afgrad-stack", "bindcraft2", "bc2_grad", "", seeds=(0,),
         note="BindCraft 2 design-gradient round vs float64 autograd, torch bf16 as the envelope "
              "(perf/spd/bc2_stack_grade.py)"),
@@ -1704,6 +1708,7 @@ DELEGATED_KINDS = {
     "mol1_xtal": lambda rg: rg.run_model("mol1", rg._load_structure_harness(), keep=False),
     "rfd4_trunk": lambda rg: rg.run_rfd4_trunk(keep=False),
     "rfd4_wh": lambda rg: rg.run_rfd4_wh(keep=False),
+    "rfd4_popvax": lambda rg: rg.run_rfd4_popvax(keep=False),
     "bc2_grad": lambda rg: rg.run_bc2_stack(keep=False),
     "diffdock_pose": lambda rg: rg.run_diffdock_pose(keep=False),
     "cellgemma_parity": lambda rg: rg.run_cellgemma_parity(keep=False),
@@ -2098,6 +2103,18 @@ def _rfd4_wh_verdict(report: dict) -> tuple[str, str]:
     return ("PASS" if report.get("gate") else "GAP"), detail
 
 
+def _rfd4_popvax_verdict(report: dict) -> tuple[str, str]:
+    if report.get("verdict") is None:
+        return "ERROR", str(report.get("error") or "the design wrote no grade")
+    held = report.get("held_rmsd_a")
+    floor = report.get("seed_floor_ca_rmsd_a")
+    detail = (f"conditioned binder design: held {held:.3f} A vs the 1.0 A bar, "
+              f"seed floor {floor:.2f} A vs the 0.5 A bar, {report.get('designs')} designs"
+              if held is not None and floor is not None
+              else f"conditioned binder design graded {report['verdict']}")
+    return ("PASS" if report.get("gate") else "GAP"), detail
+
+
 def _cellgemma_parity_verdict(report: dict) -> tuple[str, str]:
     if report.get("tests") is None:
         return "ERROR", str(report.get("error") or "no test counts")
@@ -2390,6 +2407,8 @@ def extract_verdict(leg: Leg, report: dict | None) -> tuple[str, str]:
         return _rfd4_trunk_verdict(report)
     if leg.kind == "rfd4_wh":
         return _rfd4_wh_verdict(report)
+    if leg.kind == "rfd4_popvax":
+        return _rfd4_popvax_verdict(report)
     if leg.kind == "bc2_grad":
         return _bc2_grad_verdict(report)
     if leg.kind == "diffdock_pose":
