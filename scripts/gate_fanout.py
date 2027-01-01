@@ -2351,11 +2351,13 @@ def record_fragment(model_file: str, written: str, card_type: str, model: str):
     release_gate --size-ladder-record writes its card's entry into the top-level baseline file it
     was pointed at, not into size_ladder_baseline.d/. Until 2026-10-10 the runner returned the .d
     copy staged before the leg, so 14 record legs of gate 92d5924f5 "passed" with the old entry.
-    None when the record wrote no entry for this model, which fails the leg."""
-    entry = json.loads(written).get("cards", {}).get(card_type)
-    if not entry or model not in entry.get("models", {}):
+    `model_file` is empty for a model never recorded before; its file then starts from the written
+    baseline's header. None when the record wrote no entry for this model, which fails the leg."""
+    new = json.loads(written)
+    entry = new.get("cards", {}).get(card_type)
+    if not entry or not entry.get("models", {}).get(model):
         return None
-    base = json.loads(model_file)
+    base = json.loads(model_file) if model_file else {**new, "cards": {}}
     base["cards"][card_type] = entry
     return json.dumps(base, indent=2) + "\n"
 
@@ -2512,8 +2514,10 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
             m = ladder_model(leg.name)
             dst = out / "recorded" / host.cfg["card_type"] / f"{m}.json"
             dst.parent.mkdir(parents=True, exist_ok=True)
-            r = [host.ssh(f"cat {shlex.quote(f'{rdir}/{f}')}", capture_output=True, timeout=120)
-                 for f in (f"size_ladder_baseline.d/{m}.json", "size_ladder_baseline.json")]
+            old = shlex.quote(f"{rdir}/size_ladder_baseline.d/{m}.json")
+            r = [host.ssh(c, capture_output=True, timeout=120)
+                 for c in (f"if [ -e {old} ]; then cat {old}; fi",
+                           f"cat {shlex.quote(f'{rdir}/size_ladder_baseline.json')}")]
             frag = (record_fragment(r[0].stdout, r[1].stdout, host.cfg["card_type"], m)
                     if not any(x.returncode for x in r) else None)
             if frag:

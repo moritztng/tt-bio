@@ -306,6 +306,11 @@ def test_a_record_leg_returns_the_entry_it_recorded_not_the_staged_copy():
     assert frag["cards"]["p300c"] == written["cards"]["p300c"]
     assert frag["cards"]["p150a"] == staged["cards"]["p150a"]
     assert gf.record_fragment(json.dumps(staged), json.dumps(written), "p150a", "m") is None
+    # A model's first record has no old file; an empty or absent new entry still fails.
+    first = json.loads(gf.record_fragment("", json.dumps({"format": 1, **written}), "p300c", "m"))
+    assert first == {"format": 1, "cards": {"p300c": written["cards"]["p300c"]}}
+    assert gf.record_fragment("", json.dumps(written), "p150a", "m") is None
+    assert gf.record_fragment("", json.dumps({"cards": {}}), "p300c", "m") is None
 
 
 def test_a_contended_card_is_not_a_leg_result():
