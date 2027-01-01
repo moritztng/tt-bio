@@ -111,10 +111,10 @@ def test_a_pickle_that_would_run_code_is_refused(tmp_path, where, legacy):
 def test_a_class_outside_the_allowlist_is_named_and_the_allowlist_is_scoped(tmp_path):
     ckpt = _bundle(tmp_path)
     torch.save({"state_dict": {}, "hyper_parameters": {"dir": Path("/x")}}, ckpt)
-    before = torch.serialization.get_safe_globals()
+    before = set(torch.serialization.get_safe_globals())  # torch keeps a set: the list order varies
     with pytest.raises(ValueError, match="pathlib"):
         load_checkpoint(ckpt)
-    assert torch.serialization.get_safe_globals() == before
+    assert set(torch.serialization.get_safe_globals()) == before
 
 
 def test_an_omegaconf_root_is_refused_before_it_is_indexed(tmp_path):
