@@ -566,12 +566,12 @@
           "when": "2026-12-30T08:09:05Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 14.241,
+            "s_per_fold": 14.712,
             "n": 4,
-            "spread_pct": 0.74,
+            "spread_pct": 4.35,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main d8528cc44, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-30T08:10:58Z"
+            "versions": "tt-bio main cef622902, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2027-01-01T16:34:05Z"
           }
         },
         "h200": {
