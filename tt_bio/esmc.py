@@ -3160,6 +3160,10 @@ def write_npz_many(embeddings, out_dir, max_workers: int | None = None) -> None:
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    embeddings = list(embeddings)
+    for e in embeddings:
+        if any(c in str(e.id) for c in "/\\\0"):
+            raise ValueError(f"Invalid sequence id: {e.id!r} cannot be a file name")
     workers = max(1, min(32, os.cpu_count() or 8))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(lambda e: write_npz(e, out_dir / f"{e.id}.npz"), embeddings))

@@ -69,6 +69,12 @@ def load_molecules(moldir: str, molecules: List[str]) -> Dict[str, Mol]:
     """
     moldir = Path(moldir)
     loaded_mols: Dict[str, Mol] = {}
+    # A residue name read from an input file lands here, and what is loaded is a pickle:
+    # a name that is a path would unpickle a file outside the molecule library.
+    molecules = list(molecules)
+    for molecule in molecules:
+        if any(c in str(molecule) for c in "/\\\0"):
+            raise ValueError(f"Invalid molecule name: {molecule!r}")
 
     if moldir.is_file() and moldir.suffix == ".zip":
         zip_file = _get_zipfile(moldir)
