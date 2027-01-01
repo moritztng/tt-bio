@@ -153,10 +153,21 @@ void kernel_main() {
         const uint32_t row0 = mc * 16 + row0_base, row1 = row0 + 1;
         cb_wait_front(cb_out, 6);
         const uint32_t ro = get_read_ptr(cb_out);
+#ifdef M_VALID_TILES
+        if (row0 < M_VALID_TILES) {
+            for (uint32_t j = 0; j < 3; ++j)
+                noc_async_write_page(row0 * NT2 + n2_start + j, o_acc, ro + j * tb_o);
+        }
+        if (row1 < M_VALID_TILES) {
+            for (uint32_t j = 0; j < 3; ++j)
+                noc_async_write_page(row1 * NT2 + n2_start + j, o_acc, ro + (3 + j) * tb_o);
+        }
+#else
         for (uint32_t j = 0; j < 3; ++j)
             noc_async_write_page(row0 * NT2 + n2_start + j, o_acc, ro + j * tb_o);
         for (uint32_t j = 0; j < 3; ++j)
             noc_async_write_page(row1 * NT2 + n2_start + j, o_acc, ro + (3 + j) * tb_o);
+#endif
         noc_async_write_barrier();
         cb_pop_front(cb_out, 6);
     }

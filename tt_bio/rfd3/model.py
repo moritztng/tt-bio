@@ -543,6 +543,10 @@ _ATOM_PB_SCALE = env_flag("RFD3_ATOM_PB_SCALE", False) if os.environ.get("RFD3_A
 DIT_MMG_CALLS = [0, 0]
 _DIT_MCAST_T = env_flag("RFD3_DIT_MCAST_T", False)
 DIT_MCAST_T_CALLS = [0, 0]
+# Wormhole 8x8 form of the same fused DiT transition (dit_mcast.fc12g_b2a_w2_8x8), bfp8 weights, deferred-sigmoid gate.
+# Before shb8 (gate pre-sigmoided, bf16) it measured fast -1.42 %, normal -1.19 %, graded PASS in both modes.
+_DIT_MCAST_T8 = env_flag("RFD3_DIT_MCAST_T8", False)
+DIT_MCAST_T8_CALLS = [0, 0]
 _DIT_MCAST_O = env_flag("RFD3_DIT_MCAST_O", False)
 DIT_MCAST_O_CALLS = [0, 0]
 # Fused DiT output/transition matmul+gate+residual (tt_bio/mm_gres.py) for o_proj and t_fc3.
@@ -3243,6 +3247,17 @@ class RFD3AtomBlock(Module):
             )
         else:
             self.t_fc_mcast = None
+        self.t_fc_mcast8 = self.t_fc3_b8 = None
+        if _DIT_MCAST_T8 and dt == ttnn.bfloat16 and tuple(self.weights[t + "linear_1.weight"].shape) == (1536, 768):
+            from .. import dit_mcast as _DM
+            self.t_fc_mcast8 = self.torch_to_tt(
+                t + "linear_1.weight", dtype=ttnn.bfloat8_b,
+                transform=lambda w1: _DM.interleave_w2_8x8(
+                    w1.t().contiguous(),
+                    self.weights[t + "linear_2.weight"].t().contiguous(),
+                ),
+            )
+            self.t_fc3_b8 = self.torch_to_tt(t + "linear_3.weight", dtype=ttnn.bfloat8_b)
         if _dit_mmg_on() and dt == ttnn.bfloat16 and self.t_fc_mcast is None:
             from .. import mm_gate as _MG
             self.t_fc_mmg = self.torch_to_tt(
@@ -3517,6 +3532,19 @@ class RFD3AtomBlock(Module):
                     ttnn.deallocate(norm)
                     return q2
                 DIT_MCAST_T_CALLS[1] += 1
+            if self.t_fc_mcast8 is not None and length == n_key and not f32:
+                from .. import dit_mcast as _DM
+                mt = n_key // TILE
+                q2 = _DM.fc12g_b2a_w2_8x8(
+                    norm, self.t_fc_mcast8, self.t_fc3_b8, gate_win, q, ckc,
+                    exact_partials=True, sig_gate=defer, mul_fpu=True,
+                    m_valid_tiles=mt if mt % 16 else None,
+                )
+                if q2 is not None:
+                    DIT_MCAST_T8_CALLS[0] += 1
+                    ttnn.deallocate(norm)
+                    return q2
+                DIT_MCAST_T8_CALLS[1] += 1
             update = self._transition(
                 norm,
                 gate_win=gate_win if _dit_mmgres_on() and not f32 else None,

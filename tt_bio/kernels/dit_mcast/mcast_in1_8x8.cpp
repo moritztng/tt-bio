@@ -105,10 +105,21 @@ void kernel_main() {
         uint32_t ro = get_read_ptr(cb_out);
         uint32_t o0 = row0 * NT + n_start;
         uint32_t o1 = row1 * NT + n_start;
+#ifdef M_VALID_TILES
+        if (row0 < M_VALID_TILES) {
+            for (uint32_t c = 0; c < CW; ++c)
+                noc_async_write_page(o0 + c, out, ro + c * tb_o);
+        }
+        if (row1 < M_VALID_TILES) {
+            for (uint32_t c = 0; c < CW; ++c)
+                noc_async_write_page(o1 + c, out, ro + (CW + c) * tb_o);
+        }
+#else
         for (uint32_t c = 0; c < CW; ++c) {
             noc_async_write_page(o0 + c, out, ro + c * tb_o);
             noc_async_write_page(o1 + c, out, ro + (CW + c) * tb_o);
         }
+#endif
         noc_async_write_barrier();
         cb_pop_front(cb_out, out_tiles);
     }
