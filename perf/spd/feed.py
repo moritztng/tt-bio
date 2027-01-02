@@ -25,7 +25,8 @@ Each row declares what it wants measured in state/spd/grids/<row>.yaml:
 A cell is done once every `done` path exists and is non-empty on any pool of its arch, so cells already measured on
 the current tree (its paths name the tree) are skipped. Every pass (tick.d, ~10 min) feed tops each pool up to
 2 x healthy chips of queued prio 0-8 work (a cell whose runs take under a pass counts as that fraction of a job),
-cells in tier order, rows round-robin inside a tier.
+cells in tier order, rows round-robin inside a tier. On a lend box a cell counts only the chips that admit it: the
+probe asks the box's pool.sh lend_fits, as a reserved chip takes few cells (release legs, RESERVE_ALSO, the column).
 
 A cell whose job ended twice within 60 s without its done files, or three times in all, is quarantined in
 state/spd/QUARANTINE.md with its log tail, and its row is woken. The job name carries a hash of the rendered command,
@@ -145,11 +146,38 @@ def ended(sh, end, start_ref):
             q = max(logs, key=os.path.getmtime); t += "\n[" + q + "]\n" + tail(q)
     return {"state": "ended", "dur": int(os.path.getmtime(end) - os.path.getmtime(start_ref)), "rc": rc,
             "at": int(os.path.getmtime(end)), "tail": t}
+def pool_rule(cells, untils):
+    # which cells a plain ("-") or reserved lend admits, asked of the box's own pool.sh: its lend_fits and what it reads,
+    # lifted by name and run in bash, so the feed holds no second copy of the rule. No job file exists yet, so job_cap
+    # returns the cell's cap and basename the cell's name.
+    src = open(H + "/spd/galaxy/pool.sh").read().splitlines(); defs = []
+    for head in ("LEND_SKIP=", "RESERVE_ALSO=", "COLUMN=", "column_fits()", "runs_here()", "lend_fits()"):
+        i = next((i for i, l in enumerate(src) if l.startswith(head)), None)
+        if i is None: raise RuntimeError("pool.sh has no " + head)
+        j = i + 1
+        while j < len(src) and subprocess.run(["bash", "-n", "-c", "\n".join(src[i:j])], capture_output=True).returncode: j += 1
+        defs += src[i:j]
+    sh = "\n".join(['P=$HOME/spd/pool; LEND=$HOME/japanfold/state/agent/lend'] + defs + [
+        'job_cap() { echo "$CAP"; }', 'basename() { echo "$1"; }', 'printf "%s\\n" "$RESERVE_ALSO"',
+        'while read -r u CAP n; do r=$u; [ $u != - ] || r=; if lend_fits "$n" %d "$r"; then echo "$u $n"; fi; done' % now])
+    r = subprocess.run(["bash", "-c", sh], input="".join("%s %d %s\n" % (u, cap, n) for u in untils for n, cap in cells),
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode or r.stderr.strip(): raise RuntimeError("rc %d: %s" % (r.returncode, r.stderr.strip()[-200:]))
+    lines = r.stdout.split("\n"); fits = {u: [] for u in untils}
+    for l in filter(None, lines[1:]):
+        u, n = l.split(" ", 1); fits[u].append(n)
+    return lines[0], fits
 if A["kind"] == "galaxy":
     P = H + "/spd/pool"
     if A.get("lend"):  # a JapanFold box lending single chips: only the chips it lends now are ours
-        lent = [json.load(open(f)) for f in glob.glob(H + "/japanfold/state/agent/lend/*.lent")]
-        out["healthy"] = sum(1 for x in lent if x.get("recall_at") is None)
+        running = {os.path.basename(r).split("-", 2)[1] for r in glob.glob(P + "/running/*.sh") if not os.path.exists(r + ".end")}
+        out["chips"] = []
+        for f in sorted(glob.glob(H + "/japanfold/state/agent/lend/*.lent")):
+            x = json.load(open(f)); u = os.path.basename(f)[:-5]
+            if x.get("recall_at") is None:
+                r = x.get("reserved_until")
+                out["chips"].append({"until": str(int(r)) if r else "-", "idle": "c" + u not in running})
+        out["healthy"] = len(out["chips"])
     else:
         bad = len(glob.glob(H + "/spd/locks/chip*.BAD"))
         out["healthy"] = len([n for n in os.listdir("/dev/tenstorrent") if n.isdigit()]) - bad
@@ -164,6 +192,12 @@ if A["kind"] == "galaxy":
     if A.get("lend") and not out["healthy"] and not q and not out["paused"] \
             and not any(not os.path.exists(r + ".end") for r in glob.glob(P + "/running/*.sh")):
         out["healthy"] = out["seed"] = LEND_SEED
+        out["chips"] = [{"until": "-", "idle": True} for _ in range(LEND_SEED)]
+    if A.get("lend"):   # a reserved chip takes only some cells (pool.sh lend_fits): say which, per kind of chip here
+        try:
+            out["reserve_also"], out["fits"] = pool_rule(A.get("cells", []), sorted({c["until"] for c in out["chips"]}))
+        except Exception as e:   # the feed then counts every chip as taking every cell, and says so
+            out["rule_error"] = str(e)
     out["live"] = q + [os.path.basename(r).split("-", 2)[2] for r in glob.glob(P + "/running/*.sh")
                        if not os.path.exists(r + ".end")]
     for sh in sorted(glob.glob(P + "/running/*-f-*.sh"), key=os.path.getmtime):
@@ -713,6 +747,17 @@ def write_json(f, obj):
     os.replace(tmp, f)
 
 
+def admits(s, chip, c):
+    """Whether a lent `chip` of probed box `s` may run cell `c`: the box's own pool.sh said so (PROBE's `fits`)."""
+    return c["name"] in s["fits"].get(chip["until"], ())
+
+
+def takers(s, c):
+    """Chips of probed box `s` that may run cell `c`: every healthy one, except on a lend box, where a reserved chip
+    refuses most cells and a plain one some (2027-01-02 .112: 4 cells queued behind two reserved chips never started)."""
+    return s["healthy"] if "fits" not in s else sum(admits(s, x, c) for x in s["chips"])
+
+
 def steal(cs, ledger, st, P, stamp, dry, log):
     """Move BH jobs that waited STEAL_S on a busy card to a free card, oldest first, one per card. The free card may be
     on the job's own box: 10-14 two OF3 deadline A/Bs sat 2.5 h behind qb1's gapboard column and a release leg while
@@ -750,11 +795,15 @@ def steal(cs, ledger, st, P, stamp, dry, log):
             cand = [(int(name[0]), -j["age"], n, name) for n in st if P[n]["kind"] == "galaxy" and n != b
                     for name, j in st[n]["jobs"].items()
                     if j["state"] == "queued" and j.get("age", 0) >= STEAL_S and name in by and name[0].isdigit()
-                    and runs(P[b], by[name]) and all(st[b]["exists"].get(x) for x in by[name]["requires"])]
+                    and runs(P[b], by[name]) and all(st[b]["exists"].get(x) for x in by[name]["requires"])
+                    and ("fits" not in st[b] or any(x["idle"] and admits(st[b], x, by[name]) for x in st[b]["chips"]))]
             if not cand:
                 break
             _, age, n, name = min(cand); c = by[name]
             st[n]["jobs"][name]["state"] = "moving"; st[b]["free"] -= 1
+            if "fits" in st[b]:   # the chip it takes; a plain one first, keeping a reserve for what only it admits
+                min((x for x in st[b]["chips"] if x["idle"] and admits(st[b], x, c)),
+                    key=lambda x: x["until"] != "-")["idle"] = False
             log(f"steal {c['key']}: waited {-age // 60} min on {n} -> {b}")
             if dry:
                 continue
@@ -821,6 +870,7 @@ def main(argv=None):
     roots = {p: tree_root(p, a.repo) for c in cs for p in c["requires"]}
     paths = sorted({p for c in cs for p in c["done"] + c["requires"]} | {r[0] for r in roots.values() if r})
     outdirs = {c["name"]: outs(c) for c in cs}
+    lendable = [[c["name"], c["cap"]] for c in cs if c["arch"] == "wh"]
     st = {}
     now = time.time()
     concluded = [f.name for f in (R / "state/concluded").iterdir() if now - f.stat().st_mtime < 7 * 86400] \
@@ -828,7 +878,12 @@ def main(argv=None):
     for name, p in P.items():
         try:
             st[name] = remote(p["ssh"], PROBE, {"kind": p["kind"], "paths": [x for x in paths], "cards": p.get("cards", []), "book": BOOK,
-                                             "concluded": concluded, "lock": p.get("lock", ""), "lend": p.get("lend", False), "sweep": not a.dry_run, "outdirs": outdirs})
+                                             "concluded": concluded, "lock": p.get("lock", ""), "lend": p.get("lend", False), "sweep": not a.dry_run, "outdirs": outdirs,
+                                             "cells": lendable if p.get("lend") else []})
+            if "fits" in st[name]:
+                st[name]["fits"] = {u: set(v) for u, v in st[name]["fits"].items()}
+            if "rule_error" in st[name]:
+                log(f"{name}: pool.sh lend rule unread, counting every lent chip for every cell: {st[name]['rule_error']}")
         except Exception as e:  # an unreachable box is skipped, never fatal
             log(f"{name}: probe failed: {e}")
     # a box not probed this pass hides its done files, so its ledger `done` stands: 10-25 13:44Z a qb2 probe timeout turned
@@ -915,7 +970,7 @@ def main(argv=None):
         arc(R, st, P, log)
     live = {n for s in st.values() for n in s.get("live", [])}
     steal(cs, ledger, st, P, stamp, a.dry_run, log)
-    # 2. fill each pool up to depth x healthy, cells in priority order, the pool with most room first. A cell's room
+    # 2. fill each pool up to depth x the healthy chips that admit the cell (takers), cells in priority order, the pool with most room first. A cell's room
     # counts only queued work it does not jump: pool.sh starts the lowest prio digit first, so prio-6 jobs hand-queued
     # past the depth must not lock prio-3 cells out (10-15: 211 queued on .107, every grid cell refused for hours).
     # Depth counts expected chip time: a job whose experiment's median done run is under TICK_S weighs that fraction
@@ -936,23 +991,33 @@ def main(argv=None):
         for m, j in s.get("jobs", {}).items():
             if j["state"] == "queued" and m in key_of and m[0].isdigit():
                 qp[n][slot(n, int(m[0]))] -= 1 - weight(key_of[m])
-    room = lambda n, p: 0 if st[n].get("paused") else int(a.depth * st[n]["healthy"]) - sum(qp[n][:p + 1])
+    room = lambda n, p, c: 0 if st[n].get("paused") else int(a.depth * takers(st[n], c)) - sum(qp[n][:p + 1])
     place = {n: [] for n in st}
+    refused = {}
     for c in cs:
         L = ledger.get(c["key"], {})
         if c["is_done"] or L.get("quarantined") or L.get("state") in ("queued", "running") or live & set(c["also"]):
             continue
         p = int(c["name"][0])
-        ok = [n for n in st if runs(P[n], c) and room(n, p) > 0 and all(st[n]["exists"].get(x) for x in c["requires"])]
+        can = [n for n in st if runs(P[n], c) and all(st[n]["exists"].get(x) for x in c["requires"])]
+        ok = [n for n in can if room(n, p, c) > 0]
         if not ok:
+            up = [n for n in can if not st[n].get("paused")]
+            held = tuple(n for n in up if any(x["until"] != "-" and not admits(st[n], x, c)
+                                              for x in st[n].get("chips", []) if "fits" in st[n]))
+            if held and not any(takers(st[n], c) for n in up):
+                refused.setdefault((c["row"], held), []).append(c["name"])
             continue
-        n = max(ok, key=lambda n: room(n, p))
+        n = max(ok, key=lambda n: room(n, p, c))
         job = {"name": c["name"], "body": c["body"], "cap": c["cap"]}
         if P[n]["kind"] == "bh":
             job.update(cards=st[n]["cards"], lock=P[n]["lock"], outs=outs(c))
         place[n].append(job); qp[n][slot(n, p)] += weight(c["key"])
         ledger[c["key"]] = dict(L, host=n, name=c["name"], hash=c["hash"], state="queued", placed=stamp,
                                 fails=L.get("fails", []), quarantined=False, row=c["row"])
+    for (row, boxes), names in sorted(refused.items()):
+        also = ", ".join(f"{n} RESERVE_ALSO {st[n]['reserve_also'] or 'unset'}" for n in boxes)
+        log(f"reserved {row}: {len(names)} cell(s) ({min(names)}...) not placed, only reserved chips that refuse them ({also})")
     # 3. trees and small files a pending cell needs and a pool of its arch lacks: ship them so a later pass places there
     # a cell whose requires no pool of its arch has and feed cannot ship waits forever: say so every pass
     ship, copy, blocked = {n: {} for n in st}, {n: set() for n in st}, {}
