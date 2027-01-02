@@ -1461,13 +1461,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.05045,
+            "s_per_batch": 0.05524,
             "n": 7,
-            "spread_pct": 29.08,
+            "spread_pct": 81.1,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main b0142d4f1, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2027-01-01T07:28:10Z",
+            "versions": "tt-bio main 37e558bbd, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2027-01-02T11:22:18Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.05108,
@@ -1636,13 +1636,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.09397,
+            "s_per_batch": 0.10649,
             "n": 7,
-            "spread_pct": 55.91,
+            "spread_pct": 28.57,
             "batch": 1,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main c97bb7a53, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2027-01-01T01:10:46Z",
+            "versions": "tt-bio main 37e558bbd, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2027-01-02T11:26:45Z",
             "fast": {
               "s_per_batch": 0.10486,
               "n": 7,
