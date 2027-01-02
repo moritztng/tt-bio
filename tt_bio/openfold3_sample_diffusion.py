@@ -53,6 +53,7 @@ from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
 from .openfold3_diffusion import OF3DiffusionConditioning
 from .openfold3_diffusion_module import OF3DiffusionModule
 from .openfold3_weights import _sub
+from .eltwise_fusion import _taping
 from .edm_device import edm_step_scalars, matmul_f32 as _matmul_f32  # noqa: F401 (tests import them here)
 from .runtime import serial_host
 from .sample_chunks import denoise_in_chunks, resolve_sample_chunk_width
@@ -374,7 +375,7 @@ class OF3SampleDiffusion:
         """Whether this rollout is one sample that goes through `rollout_many` at B=1. That step
         needs the superset key window of both atom transformers and whole tiles of atoms."""
         return (S == 1 and many_host is not None and env_flag("TT_BIO_OF3_SINGLE_MANY", SINGLE_MANY)
-                and _T.lever("edm_device") and not _T._taping()
+                and _T.lever("edm_device") and not _taping()
                 and self.dm.enc_at._sdpa32 and self.dm.dec.at._sdpa32)
 
     def _rollout_single_many(self, xl_host, atom_mask_host, rots_list, trans_list, noise_list,
