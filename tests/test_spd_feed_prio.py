@@ -84,7 +84,7 @@ lend_fits() { local b; b=$(basename "$1")
 class Box:
     """A lend box under tmp_path: the real PROBE text runs against it, PLACE and WITHDRAW are recorded."""
 
-    def __init__(self, tmp_path, chips, reserve_also="", pool_sh=POOL_SH):
+    def __init__(self, tmp_path, chips, reserve_also="", pool_sh=POOL_SH, queued=(), running=()):
         self.home = tmp_path / "box"
         lend = self.home / "japanfold/state/agent/lend"
         for d in (lend, self.home / "spd/pool/queue", self.home / "spd/pool/running", self.home / "spd/galaxy"):
@@ -95,6 +95,10 @@ class Box:
         for umd, hours in enumerate(chips):   # hours left on the reserve, None for a plain lend
             until = None if hours is None else int(time.time() + hours * 3600)
             (lend / f"{umd}.lent").write_text(json.dumps({"lent_at": 1, "recall_at": None, "reserved_until": until}))
+        for n in queued:
+            (self.home / "spd/pool/queue" / n).write_text("")
+        for u, n in enumerate(running):
+            (self.home / "spd/pool/running" / f"1-c{u}-{n}").write_text("")
 
     def probe(self, payload):
         r = subprocess.run([sys.executable, "-c", feed.PROBE], input=json.dumps(payload) + "\n", capture_output=True,
@@ -103,24 +107,25 @@ class Box:
 
 
 def _feed(tmp_path, monkeypatch, box, name="x", cap=3600, n=4):
-    """One feed pass over one lend box and a grid of `n` prio-3 cells: (names placed, reserved log lines, all lines)."""
+    """One feed pass over one lend box (or a dict of boxes, then names placed per box) and a grid of `n` prio-3 cells: (names placed, reserved log lines, all lines)."""
     grids = tmp_path / "state/spd/grids"
     grids.mkdir(parents=True, exist_ok=True)
     exp = {"name": name, "prio": 3, "cap": cap, "axes": {"n": list(range(n))}, "done": ["/nonexistent/{n}"], "command": "echo {n}"}
     (grids / "r.yaml").write_text(yaml.safe_dump({"row": "spd-r", "experiments": [exp]}))
-    placed = []
+    boxes = box if isinstance(box, dict) else {"112": box}
+    placed = {b: [] for b in boxes}
 
     def remote(ssh, script, payload, timeout=120):
         if script == feed.PROBE:
-            return box.probe(payload)
-        placed.extend(j["name"] for j in payload.get("jobs", []))
+            return boxes[ssh].probe(payload)
+        placed[ssh].extend(j["name"] for j in payload.get("jobs", []))
 
     monkeypatch.setattr(feed, "remote", remote)
-    monkeypatch.setattr(feed, "pools", lambda root: {"112": {"name": "112", "ssh": "x", "kind": "galaxy", "arch": "wh", "lend": True}})
+    monkeypatch.setattr(feed, "pools", lambda root: {b: {"name": b, "ssh": b, "kind": "galaxy", "arch": "wh", "lend": True} for b in boxes})
     monkeypatch.setattr(feed, "donors", lambda root: [])
     feed.main(["--root", str(tmp_path)])
     log = (tmp_path / "state/spd/feed/feed.log").read_text().splitlines()
-    return placed, [m for m in log if " reserved " in m], log
+    return placed if isinstance(box, dict) else placed["112"], [m for m in log if " reserved " in m], log
 
 
 def test_reserved_chips_refusing_a_cell_give_it_no_room(tmp_path, monkeypatch):
@@ -159,6 +164,58 @@ def test_empty_lend_pool_still_seeds(tmp_path, monkeypatch):
 def test_unreadable_rule_keeps_the_old_count_and_says_so(tmp_path, monkeypatch):
     placed, _, log = _feed(tmp_path, monkeypatch, Box(tmp_path, [4, 4], pool_sh="# no rule here\n"))
     assert len(placed) == 4 and any("lend rule unread" in m and "LEND_SKIP" in m for m in log)
+
+
+# 2027-01-02 .107/.108: two reserved chips and 14 release legs queued leave no depth room, but pool.sh runs one
+# RESERVE_ALSO job ahead of the legs while none of that class runs, so the feed owes the box one such job.
+LEGS = [f"0-rel-leg{i}.sh" for i in range(14)]
+ALSO = "^3-spd-r-"
+ALT = "^3-spd-r-|^2-whx-jobA[.]sh$"
+
+
+def test_full_queue_still_takes_one_reserve_also_job(tmp_path, monkeypatch):
+    placed, said, _ = _feed(tmp_path, monkeypatch, Box(tmp_path, [4, 4], reserve_also=ALSO, queued=LEGS))
+    assert len(placed) == 1 and said == []
+
+
+@pytest.mark.parametrize("also,queued,running", [
+    (ALSO, ["3-spd-r-f-old.sh"], []),
+    (ALSO, [], ["3-spd-r-f-old.sh"]),
+    (ALT, ["2-whx-jobA.sh"], []),     # in no grid, queued by hand
+    (ALT, [], ["2-whx-jobA.sh"]),
+    ("", [], []),
+    ("^3-spd-other-", [], []),
+    ("^3-spd-r-(", [], []),           # no valid ERE: the pool matches nothing with it
+])
+def test_full_queue_takes_no_second_or_unmatched_job(tmp_path, monkeypatch, also, queued, running):
+    box = Box(tmp_path, [4, 4], reserve_also=also, queued=LEGS + queued, running=running)
+    placed, _, log = _feed(tmp_path, monkeypatch, box)
+    assert placed == [] and not any("lend rule unread" in m for m in log)
+
+
+def test_queued_release_leg_is_not_of_the_class(tmp_path, monkeypatch):
+    box = Box(tmp_path, [4, 4], reserve_also="^3-spd-r-|leg0", queued=LEGS)   # queue_by_turn files 0-* as a leg
+    assert len(_feed(tmp_path, monkeypatch, box)[0]) == 1
+
+
+def test_ended_class_job_does_not_count(tmp_path, monkeypatch):
+    box = Box(tmp_path, [4, 4], reserve_also=ALSO, queued=LEGS, running=["3-spd-r-f-old.sh"])
+    (box.home / "spd/pool/running/1-c0-3-spd-r-f-old.sh.end").write_text("0")
+    assert len(_feed(tmp_path, monkeypatch, box)[0]) == 1
+
+
+@pytest.mark.parametrize("chips,cap,paused", [([1, 1], 7200, False), ([4, 4], 3600, True), ([None, None], 3600, False)])
+def test_full_queue_owes_nothing_without_an_open_reserved_chip(tmp_path, monkeypatch, chips, cap, paused):
+    box = Box(tmp_path, chips, reserve_also=ALSO, queued=LEGS)
+    if paused:
+        (box.home / "spd/pool/PAUSE").write_text("")
+    assert _feed(tmp_path, monkeypatch, box, cap=cap)[0] == []
+
+
+def test_each_full_box_takes_one(tmp_path, monkeypatch):
+    boxes = {b: Box(tmp_path / b, [4, 4], reserve_also=ALSO, queued=LEGS) for b in ("107", "108")}
+    placed, _, _ = _feed(tmp_path, monkeypatch, boxes)
+    assert [len(placed["107"]), len(placed["108"])] == [1, 1]
 
 
 @pytest.mark.parametrize("also,moved", [("", False), ("^3-spd-r-", True)])

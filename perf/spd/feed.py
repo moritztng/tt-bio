@@ -27,6 +27,7 @@ the current tree (its paths name the tree) are skipped. Every pass (tick.d, ~10 
 2 x healthy chips of queued prio 0-8 work (a cell whose runs take under a pass counts as that fraction of a job),
 cells in tier order, rows round-robin inside a tier. On a lend box a cell counts only the chips that admit it: the
 probe asks the box's pool.sh lend_fits, as a reserved chip takes few cells (release legs, RESERVE_ALSO, the column).
+A lend box with an open reserved chip and no RESERVE_ALSO job takes one such cell even when its queue is past that depth.
 
 A cell whose job ended twice within 60 s without its done files, or three times in all, is quarantined in
 state/spd/QUARANTINE.md with its log tail, and its row is woken. The job name carries a hash of the rendered command,
@@ -159,14 +160,22 @@ def pool_rule(cells, untils):
         defs += src[i:j]
     sh = "\n".join(['P=$HOME/spd/pool; LEND=$HOME/japanfold/state/agent/lend'] + defs + [
         'job_cap() { echo "$CAP"; }', 'basename() { echo "$1"; }', 'printf "%s\\n" "$RESERVE_ALSO"',
-        'while read -r u CAP n; do r=$u; [ $u != - ] || r=; if lend_fits "$n" %d "$r"; then echo "$u $n"; fi; done' % now])
+        # queue_by_turn puts the RESERVE_ALSO class ahead of the release legs while none of it runs: say which cells are
+        # of that class, and whether a job of it (a grid cell or hand-queued) is here already
+        'if [ -n "$RESERVE_ALSO" ] && { runs_here "$RESERVE_ALSO" || ls $P/queue 2>/dev/null | grep "[.]sh$" | grep -v "^0-" | '
+        'grep -qE -- "$RESERVE_ALSO"; } 2>/dev/null; then echo live; fi',
+        'while read -r u CAP n; do r=$u; [ $u != - ] || r=; if [[ -n $RESERVE_ALSO && $n =~ $RESERVE_ALSO ]]; then echo "also $n"; fi; '
+        'if lend_fits "$n" %d "$r"; then echo "$u $n"; fi; done' % now])
     r = subprocess.run(["bash", "-c", sh], input="".join("%s %d %s\n" % (u, cap, n) for u in untils for n, cap in cells),
                        capture_output=True, text=True, timeout=60)
     if r.returncode or r.stderr.strip(): raise RuntimeError("rc %d: %s" % (r.returncode, r.stderr.strip()[-200:]))
-    lines = r.stdout.split("\n"); fits = {u: [] for u in untils}
+    lines = r.stdout.split("\n"); fits = {u: [] for u in untils}; also = set(); live = False
     for l in filter(None, lines[1:]):
-        u, n = l.split(" ", 1); fits[u].append(n)
-    return lines[0], fits
+        if l == "live": live = True; continue
+        u, n = l.split(" ", 1)
+        if u == "also": also.add(n)
+        else: fits[u].append(n)
+    return {"reserve_also": lines[0], "fits": fits, "also_class": sorted(also), "also_live": live}
 if A["kind"] == "galaxy":
     P = H + "/spd/pool"
     if A.get("lend"):  # a JapanFold box lending single chips: only the chips it lends now are ours
@@ -195,7 +204,7 @@ if A["kind"] == "galaxy":
         out["chips"] = [{"until": "-", "idle": True} for _ in range(LEND_SEED)]
     if A.get("lend"):   # a reserved chip takes only some cells (pool.sh lend_fits): say which, per kind of chip here
         try:
-            out["reserve_also"], out["fits"] = pool_rule(A.get("cells", []), sorted({c["until"] for c in out["chips"]}))
+            out.update(pool_rule(A.get("cells", []), sorted({c["until"] for c in out["chips"]})))
         except Exception as e:   # the feed then counts every chip as taking every cell, and says so
             out["rule_error"] = str(e)
     out["live"] = q + [os.path.basename(r).split("-", 2)[2] for r in glob.glob(P + "/running/*.sh")
@@ -882,6 +891,7 @@ def main(argv=None):
                                              "cells": lendable if p.get("lend") else []})
             if "fits" in st[name]:
                 st[name]["fits"] = {u: set(v) for u, v in st[name]["fits"].items()}
+                st[name]["also_class"] = set(st[name]["also_class"])
             if "rule_error" in st[name]:
                 log(f"{name}: pool.sh lend rule unread, counting every lent chip for every cell: {st[name]['rule_error']}")
         except Exception as e:  # an unreachable box is skipped, never fatal
@@ -977,6 +987,9 @@ def main(argv=None):
     # (at least 0.1), so the queue covers two passes of short cells too. A BH waiter leaves a card to a lower digit (hi()),
     # so a BH box counts its queue by digit too: counted at prio 0, five prio-4/8 waiters on qb2 locked out every
     # prio-3 Protenix BH cell (10-21).
+    # Release legs count against that room, yet pool.sh starts one RESERVE_ALSO job ahead of them while none of the class
+    # runs. So a box whose reserved chip admits the cell, with no job of the class queued or running, has room for one
+    # (2027-01-02 .107/.108: 14 legs queued on 2 chips, nine stk8 rfd3 cells never placed in 2 h).
     exp = lambda k: k.rsplit("/", 1)[0]
     durs = {}
     for k, L in ledger.items():
@@ -991,7 +1004,18 @@ def main(argv=None):
         for m, j in s.get("jobs", {}).items():
             if j["state"] == "queued" and m in key_of and m[0].isdigit():
                 qp[n][slot(n, int(m[0]))] -= 1 - weight(key_of[m])
-    room = lambda n, p, c: 0 if st[n].get("paused") else int(a.depth * takers(st[n], c)) - sum(qp[n][:p + 1])
+    def owed(n, c):   # the one RESERVE_ALSO job box n has room for whatever its depth says
+        s = st[n]
+        cls = s.get("also_class", ())
+        return (c["name"] in cls and not s["also_live"]
+                and any(x["until"] != "-" and admits(s, x, c) for x in s["chips"])
+                and not any(L.get("placed") == stamp and L.get("host") == n and L.get("name") in cls for L in ledger.values()))
+
+    def room(n, p, c):
+        if st[n].get("paused"):
+            return 0
+        r = int(a.depth * takers(st[n], c)) - sum(qp[n][:p + 1])
+        return 1 if r <= 0 and owed(n, c) else r
     place = {n: [] for n in st}
     refused = {}
     for c in cs:
