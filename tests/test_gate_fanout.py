@@ -2775,3 +2775,115 @@ def test_a_leg_with_nothing_to_measure_by_design_is_listed_not_passed(tmp_path):
     assert gf.not_gated(roster, "bh", leg) and not gf.not_gated(roster, "wh", leg)
     assert gf.write_verdict(tmp_path, "a" * 40, ["bh"], [], {"ceiling:mol1@bh": "no blackhole ceiling was walked"})
     assert "Not gated" in (tmp_path / "VERDICT.md").read_text()
+
+
+#: rel-c8d4fa46b parity:esmc-6b wh: the hang is in the scorer's own log, leg.log only has the summary
+_SCORER_HUNG = "TIMEOUT: device timeout, potential hang detected, the device is unrecoverable"
+_NO_REPORT = "##LEG-START 5\nscorer returned no report (see log)\n"
+
+
+def _attempt(rdir, verdict, log_line=_SCORER_HUNG, stale=False):
+    """What one attempt leaves in its work dir; `stale`: the log is an earlier attempt's."""
+    rdir = Path(rdir)
+    (rdir / "logs").mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for name, text, at in (("attempt.pid", "1\n", now - 100),
+                           ("logs/esmc-6b.log", log_line + "\n", now - 200 if stale else now - 50),
+                           ("report.json", json.dumps({"legs": [{"verdict": verdict}]}), now - 50)):
+        (rdir / name).write_text(text)
+        os.utime(rdir / name, (at, at))
+
+
+def _hung_host(tmp_path):
+    return gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "lock": str(tmp_path / "c{card}.lock"),
+                         "pool": {"queue": str(tmp_path / "pool" / "queue")}}, "c" * 40)
+
+
+def _parity_leg():
+    return gf.Leg("parity:esmc-6b", ["PY"], "parity", workdir=True)
+
+
+def _scorer_run(tmp_path, monkeypatch, attempts, card=gf.POOL, withdraw=()):
+    """execute() a parity leg whose attempts (chip, rc, verdict, log kwargs) run in turn on a local host.
+    Returns the host, the leg, each attempt's pool job and execute() itself."""
+    host = _hung_host(tmp_path)
+    leg, jobs, todo = _parity_leg(), [], list(attempts)
+
+    def fake_run(h, c, lg, rdir, f):
+        jobs.append(gf.pool_job(h, lg, rdir, "n"))
+        if len(jobs) - 1 in withdraw:
+            return gf.WITHDRAWN
+        chip, rc, verdict, kw = todo.pop(0)
+        _attempt(rdir, verdict, **kw)
+        f.write(f"##CHIP {chip}\n{_NO_REPORT}")
+        return rc
+    monkeypatch.setattr(gf, "run_in_pool", fake_run)
+    monkeypatch.setattr(gf, "run_over_ssh", fake_run)
+    ex = gf.make_executor("c" * 40, tmp_path / "out", gf.Ledger(tmp_path / "l"), {(leg.name, "wh"): "k"}, "o")
+    return host, leg, jobs, lambda: ex(host, card, leg)
+
+
+def _allowed_chips(job):
+    m = re.search(r"^# chips: (.*)$", job, re.M)
+    return None if m is None else [int(c) for c in m[1].split()]
+
+
+def test_a_pool_leg_whose_scorer_hung_runs_once_more_off_that_chip(tmp_path, monkeypatch, capsys):
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(10, 1, "ERROR", {}), (3, 0, "PASS", {})])
+    res = run()
+    assert res["verdict"] == "PASS" and res["worker"] == "g:pool/3"
+    assert [_allowed_chips(j) for j in jobs] == [None, [c for c in range(gf.POOL_CHIPS) if c != 10]]
+    assert "chip 10 of g hung" in capsys.readouterr().out
+    first = (tmp_path / "out" / "logs" / "wh" / "parity_esmc-6b.log").read_text()
+    assert "##CHIP 10" in first and _SCORER_HUNG in first
+
+
+def test_a_second_hang_on_another_chip_is_a_fail(tmp_path, monkeypatch):
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(10, 1, "ERROR", {}), (3, 1, "ERROR", {})])
+    assert run()["verdict"] == "FAIL" and len(jobs) == 2
+
+
+def test_a_rerun_that_was_withdrawn_is_still_the_only_rerun(tmp_path, monkeypatch):
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(10, 1, "ERROR", {}), (3, 1, "ERROR", {})],
+                                       withdraw={1})
+    assert run() is None
+    assert run()["verdict"] == "FAIL" and len(jobs) == 3
+    assert 10 not in _allowed_chips(jobs[2])
+
+
+@pytest.mark.parametrize("attempt", [(10, 1, "DRIFT", {}), (10, 1, "FAIL", {}),
+                                     (10, 1, "ERROR", {"stale": True}),
+                                     (10, 1, "ERROR", {"log_line": "ValueError: residue index out of range"})],
+                         ids=["drift", "fail", "an earlier attempt's log", "no hang"])
+def test_a_scored_or_unhung_pool_leg_is_not_run_again(tmp_path, monkeypatch, attempt):
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [attempt])
+    assert run()["verdict"] == "FAIL" and len(jobs) == 1
+
+
+def test_a_hang_only_in_the_scorer_log_retires_a_named_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(gf.Host, "card_dead", lambda self, card: None)
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(2, 1, "ERROR", {})], card=2)
+    with pytest.raises(gf.CardDead) as e:
+        run()
+    assert e.value.why == _SCORER_HUNG
+
+
+def test_a_bring_up_failure_in_the_scorer_log_keeps_the_bring_up_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(gf.Host, "card_dead", lambda self, card: None)
+    both = "device bring-up failed the local-dispatch check\n" + _SCORER_HUNG
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(2, 1, "ERROR", {"log_line": both})], card=2)
+    assert run()["verdict"] == "FAIL"      # no other card of the run opened: the tree may be what broke
+
+
+def test_a_rerun_no_other_chip_takes_is_given_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.01)
+    monkeypatch.setattr(gf, "RERUN_QUEUE_S", 0)
+    queue = tmp_path / "pool" / "queue"
+    queue.mkdir(parents=True)
+    host = _hung_host(tmp_path)
+    monkeypatch.setattr(host, "read_lend", lambda: None)
+    leg = _parity_leg()
+    leg.hung["wh"] = ("g", 10)
+    with open(tmp_path / "log", "w") as f:
+        assert gf.run_in_pool(host, gf.POOL, leg, str(tmp_path / "o" / "run1" / "wh" / "parity_x"), f) == 1
+    assert "hung chip 10" in (tmp_path / "log").read_text() and not list(queue.glob("*.sh"))

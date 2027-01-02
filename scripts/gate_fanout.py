@@ -252,6 +252,15 @@ BRINGUP_FAILED = re.compile(r"device bring-up failed the local-dispatch check")
 #: the probe could not look and read it healthy, and a soak that booked the card next hung on it for 2 h.
 #: Not read from a pytest leg, whose tracebacks quote this text from the tests that raise it; those are probed.
 CHIP_HUNG = re.compile(r"[^\n]*(?:chip stopped answering|TIMEOUT: device timeout)[^\n]*")
+#: A parity leg's scorer writes to <its work dir>/logs/*.log on the host, and leg.log only says "scorer returned no
+#: report": rel-c8d4fa46b parity:esmc-6b wh (01-02 04:28Z, .107 chip 10) was recorded FAIL with the timeout in
+#: logs/esmc-6b.log and never ran on another chip (unscored_log_lines). On a named card such a hang retires the
+#: card like any other. In a chip pool the leg runs once more, kept off that chip; a second hang is a FAIL. A job
+#: kept off a chip that no other chip starts within RERUN_QUEUE_S is taken back and stays a FAIL.
+HUNG_LOG_LINES = ("chip stopped answering|TIMEOUT: device timeout|" + INIT_FAILED.pattern + "|"
+                  + BRINGUP_FAILED.pattern)
+POOL_CHIPS = 32          # the UMD ids spd/galaxy/pool.sh walks, for a job's "# chips:" allow-list
+RERUN_QUEUE_S = 7200
 #: A pool job notes the host's boot id when it starts. g114 rebooted under five legs of two gates on
 #: 2026-10-11 19:30Z; they never wrote an exit code and their runners waited for one for over an
 #: hour. A different boot id and no exit code means the leg died with the host: run it once more.
@@ -1027,6 +1036,8 @@ class Leg:
     card_types: tuple = ()  # the card types that may run it, () for any
     known_s: int = 0       # the longest this leg is known to need: its last pass, or a run stopped at its budget
     stale: bool = False    # known_s was measured on different work (leg_work): a budget, never the cap
+    #: arch -> (host, chip) a pool chip hung under this leg; it reruns once, kept off that chip
+    hung: dict = dataclasses.field(default_factory=dict, compare=False)
 
     @property
     def budget(self) -> int:
@@ -2283,6 +2294,30 @@ def cardfree(workers: list, arch: str) -> list:
     return [(h, None) for h in hosts.values()]
 
 
+def hung_chip(host: Host, leg: Leg) -> int | None:
+    """The chip of `host`'s pool that `leg` must stay off, because it hung under it."""
+    name, chip = leg.hung.get(host.arch, (None, None))
+    return chip if name == host.name else None
+
+
+def unscored_log_lines(host: Host, rdir: str) -> str | None:
+    """The hang and bring-up lines in the logs this attempt wrote under rdir/logs. None unless this attempt's
+    report says nothing was scored (every leg verdict that is not PASS reads ERROR): an accuracy verdict is
+    never run again. rdir outlives an attempt, so only files newer than its attempt.pid count."""
+    q = shlex.quote
+    r = host.ssh(f"cd {q(rdir)} && [ -f attempt.pid ] || exit 1; [ report.json -nt attempt.pid ] && cat report.json; "
+                 f"echo; echo '##LOGS'; find logs -name '*.log' -newer attempt.pid -exec grep -ahE "
+                 f"{q(HUNG_LOG_LINES)} {{}} + 2>/dev/null | cut -c1-500 | head -n 20", capture_output=True, timeout=120)
+    report, sep, lines = r.stdout.partition("\n##LOGS\n")
+    if r.returncode or not sep:
+        return None
+    try:
+        verdicts = {x.get("verdict") for x in json.loads(report).get("legs", [])}
+    except ValueError:
+        return None
+    return lines if verdicts - {"PASS"} == {"ERROR"} else None
+
+
 def pool_job(host: Host, leg: Leg, rdir: str, name: str) -> str:
     """A job file for the host's chip pool (CHIPS.md "Chip pool"): the pool starts it as
     `CHIP=<umd> bash <job>` on an idle healthy chip, and it leaves its log and exit code in rdir.
@@ -2295,8 +2330,11 @@ def pool_job(host: Host, leg: Leg, rdir: str, name: str) -> str:
     cmd = host.command(leg, POOL_CARD, rdir)
     q = shlex.quote
     returned = q(str(Path(host.cfg["pool"]["queue"]).parent / "RETURNED"))
+    chips = ""
+    if off := hung_chip(host, leg):
+        chips = "# chips: " + " ".join(str(c) for c in range(POOL_CHIPS) if c != off) + "\n"
     return (f"#!/bin/bash\n# {name}: gate leg {leg.name} at {host.sha[:12]} (gate_fanout.py)\n# requeue: no\n"
-            f"# cap: {leg.expect_s}\n"
+            f"# cap: {leg.expect_s}\n{chips}"
             f"mkdir -p {q(rdir)}; rm -f {q(rdir)}/rc; cat {BOOT_ID} > {q(rdir)}/boot\ncmd={q(cmd)}\n"
             f": > {q(rdir)}/leg.log\n"
             f"{{ echo \"##CHIP $CHIP\"; eval \"${{cmd//{POOL_CARD}/$CHIP}}\"; }} >> {q(rdir)}/leg.log 2>&1\n"
@@ -2340,9 +2378,16 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
     QUEUED[job] = host
     RUNNING[rdir] = host
     gone_polls = losses = 0
+    queued_at = time.time()
     while True:
         time.sleep(POOL_POLL_S)
         host.read_lend()
+        if ((off := hung_chip(host, leg)) is not None and time.time() - queued_at >= RERUN_QUEUE_S
+                and host.ssh(f"mv {q(job)} {q(job)}.lent", capture_output=True, timeout=120).returncode == 0):
+            QUEUED.pop(job, None)
+            RUNNING.pop(rdir, None)
+            f.write(f"# no chip of {host.name} but the hung chip {off} took the job in {RERUN_QUEUE_S} s\n")
+            return 1
         if host.lent(leg) and host.ssh(f"mv {q(job)} {q(job)}.lent", capture_output=True,
                                               timeout=120).returncode == 0:
             # the pool had not started it (it moves a job out of the queue when it does)
@@ -2547,6 +2592,20 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
             if rc and card == POOL and CARD_STUCK.search(text) and not stuck:
                 stuck += 1
                 continue
+            if rc and card == POOL and leg.family == "parity" and leg.workdir and host.arch not in leg.hung:
+                chip = re.search(r"^##CHIP (\d+)", text, re.M)
+                lines = unscored_log_lines(host, rdir) if chip else None
+                hang = None if lines is None else CHIP_HUNG.search(f"{text}\n{lines}")
+                if hang:
+                    leg.hung[host.arch] = (host.name, int(chip[1]))
+                    note = (f"{leg.name} {host.arch}: chip {chip[1]} of {host.name} hung under it and nothing was "
+                            f"scored; it runs once more on another chip: {hang[0].strip()}")
+                    print(note, flush=True)
+                    with open(log, "a") as f:
+                        f.write(f"\n# {note}\n")
+                    while log.exists():
+                        log, n = log.with_name(f"{tag}.{n}.log"), n + 1
+                    continue
             if not (rc and LOAD_REFUSAL in text and time.time() - t0 < LOAD_WAIT_MAX_S):
                 break
             time.sleep(LOAD_RETRY_S)
@@ -2556,18 +2615,24 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
         # and ladder:boltz2, next on it, died at its first open with a sysmem TT_THROW.
         if not rc and leg.card:
             opened.setdefault(host.arch, set()).add((host.name, card))
-        proved = CARD_STUCK.search(text)
+        seen = text
+        if rc and card not in (None, POOL) and leg.family == "parity" and leg.workdir:
+            seen += "\n" + (unscored_log_lines(host, rdir) or "")
+        proved = CARD_STUCK.search(seen)
         # A card that fails bring-up often times out too, so the bring-up guard decides first.
-        if not proved and (BRINGUP_FAILED.search(text) or INIT_FAILED.search(text)):
+        if not proved and (BRINGUP_FAILED.search(seen) or INIT_FAILED.search(seen)):
             if opened.get(host.arch, set()) - {(host.name, card)}:
-                proved = BRINGUP_FAILED.search(text) or INIT_FAILED.search(text)
+                proved = BRINGUP_FAILED.search(seen) or INIT_FAILED.search(seen)
         elif not proved and leg.family not in PYTEST:
-            proved = CHIP_HUNG.search(text)
+            proved = CHIP_HUNG.search(seen)
         dead = None if not rc or card in (None, POOL) else (proved[0] if proved else host.card_dead(card))
         if dead:
             with open(log, "a") as f:
                 how = "is dead by this leg's own output" if proved else "failed the card probe after this leg"
                 f.write(f"\n# {host.name}:{card} {how}: {dead}\n")
+        if rc and card == POOL and host.arch in leg.hung:
+            with open(log, "a") as f:
+                f.write("\n# rerun after chip {1} of {0} hung under this leg\n".format(*leg.hung[host.arch]))
         m = re.search(r"^##LEG-START (\d+)", text, re.M)
         start = float(m.group(1)) if m else None
         m = re.search(r"^##CHIP (\d+)", text, re.M)
