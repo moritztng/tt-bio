@@ -1768,7 +1768,11 @@ class OpenFold3(Module):
             n_atom, NP, nb, n_token, n_tok_pad,
             noise_schedule, [r[1] for r in rollouts], [r[2] for r in rollouts],
             [r[3] for r in rollouts], t_l, c_tau_l,
-            self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples)
+            self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples,
+            many_host=dict(
+                token_mask=token_mask,
+                **{k: dm_aux_host[k] for k in (
+                    "atom_to_token_index", "atom_to_token_mean", "key_block_idxs")}))
         del rollouts
         ttnn.deallocate(relpos_dev)      # the sampler's pair branch was its last reader
         samples = []

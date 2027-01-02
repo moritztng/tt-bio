@@ -48,6 +48,7 @@ EDM_FUSED = False
 EDM_BULK = False
 NZ_BF16 = False
 STAGE_MODE = "h2d"
+SINGLE_MANY = False     # a one-sample rollout takes the cross-fold step at B=1 (`_rollout_single_many`)
 from .tenstorrent import _dtype, dram_peak, pad_dim, trace_region_size
 from .openfold3_diffusion import OF3DiffusionConditioning
 from .openfold3_diffusion_module import OF3DiffusionModule
@@ -217,7 +218,7 @@ class OF3SampleDiffusion:
                  token_mask_pad_tt, tok_mask_col_pad_tt,
                  n_atom, NP, nb, n_token, n_tok_pad,
                  noise_schedule, rots_list, trans_list, noise_list, t_list, c_tau_list,
-                 step_scale, progress_fn=None, max_parallel_samples=None):
+                 step_scale, progress_fn=None, max_parallel_samples=None, many_host=None):
         """Run the rollout. Per-step host artefacts (rots/trans/noise/t/c_tau) are
         python lists of host tensors/floats from the golden. Returns final xl [1, n_atom, 3] device.
 
@@ -227,7 +228,9 @@ class OF3SampleDiffusion:
         alone, so it is built once for all of them, and the samples go through the diffusion
         module ``max_parallel_samples`` at a time, one token-DiT call per chunk
         (``denoise_in_chunks``, which narrows the chunk if DRAM refuses it). Each sample keeps
-        its own draws, so the arithmetic of a sample does not depend on the chunk width."""
+        its own draws, so the arithmetic of a sample does not depend on the chunk width.
+
+        ``many_host`` holds the host copies `rollout_many` needs (`_rollout_single_many`)."""
         many = isinstance(xl_init_dev, (list, tuple))
         if not many:
             xl_init_dev, rots_list, trans_list, noise_list = (
@@ -282,7 +285,12 @@ class OF3SampleDiffusion:
                    enc_mask_bias, enc_pair_mask, atom_to_token_mean_tt,
                    token_mask_pad_tt, tok_mask_col_pad_tt,
                    n_atom, NP, nb, n_token, n_tok_pad)
-        if self._traceable(S, width):
+        if self._single_many(S, many_host) and self._traceable(S, width):
+            xl_host = self._rollout_single_many(
+                xl_host, atom_mask_host, rots_list, trans_list, noise_list, t_list, c_tau_list,
+                step_scale, progress_fn, dm_args, (si_trunk_dev, si_input_dev, tok_mask_dev),
+                n_atom, NP, nb, n_token, n_tok_pad, many_host)
+        elif self._traceable(S, width):
             xl_host = self._rollout_traced(
                 xl_host, atom_mask_host, rots_list, trans_list, noise_list, t_list, c_tau_list,
                 step_scale, progress_fn, dm_args, inv_cache,
@@ -361,6 +369,37 @@ class OF3SampleDiffusion:
         region reserved at device open and every sample in one call (a chunked step has a short
         tail). Both the fp32 and the bf16 (`diffusion_bf16`) module pad atoms on device."""
         return TRACE and trace_region_size() > 0 and width >= S
+
+    def _single_many(self, S, many_host) -> bool:
+        """Whether this rollout is one sample that goes through `rollout_many` at B=1. That step
+        needs the superset key window of both atom transformers and whole tiles of atoms."""
+        return (S == 1 and many_host is not None and env_flag("TT_BIO_OF3_SINGLE_MANY", SINGLE_MANY)
+                and _T.lever("edm_device") and not _T._taping()
+                and self.dm.enc_at._sdpa32 and self.dm.dec.at._sdpa32)
+
+    def _rollout_single_many(self, xl_host, atom_mask_host, rots_list, trans_list, noise_list,
+                             t_list, c_tau_list, step_scale, progress_fn, dm_args, single_args,
+                             n_atom, NP, nb, n_token, n_tok_pad, many_host):
+        """One fold through the cross-fold step: atoms stay padded to NP from end to end, where
+        `_rollout_edm_device` crops them to n_atom and pads them back four times a step, and the
+        sparse atom->token product, the precomputed noise projection and the fused EDM step apply."""
+        (si_trunk, _, zij_pad, cl0, plm0, _, _, amc, _, idx_tt, flat_tt, zij_mask, kidx_tt,
+         valid, mask_bias, pair_mask, _, tok_pad, tok_col_pad) = dm_args[:19]
+        _, si_input, tok_mask = single_args
+        cl_pad, plm = self.dm._invariants(cl0, plm0, si_trunk, zij_pad, amc, idx_tt, flat_tt,
+                                          zij_mask, kidx_tt, valid, pair_mask, NP, nb)
+        try:
+            out = self.rollout_many(
+                [xl_host[0]], [atom_mask_host], [si_trunk], [si_input], [zij_pad], [cl_pad], [plm],
+                [amc], [many_host["atom_to_token_index"]], [kidx_tt], [valid], [mask_bias],
+                [many_host["atom_to_token_mean"]], [tok_mask], [tok_pad], [tok_col_pad],
+                [n_atom], NP, nb, n_token, n_tok_pad, rots_list, trans_list, noise_list,
+                t_list, c_tau_list, step_scale, progress_fn=progress_fn,
+                kidx_host=[many_host["key_block_idxs"]], tok_masks_host=[many_host["token_mask"]])
+        finally:
+            ttnn.deallocate(cl_pad)
+            ttnn.deallocate(plm)
+        return torch.stack(out)
 
     def _rollout_traced(self, xl_host, atom_mask_host, rots_list, trans_list, noise_list,
                         t_list, c_tau_list, step_scale, progress_fn, dm_args, inv_cache,
