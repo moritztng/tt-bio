@@ -374,7 +374,8 @@ class OF3SampleDiffusion:
     def _single_many(self, S, many_host) -> bool:
         """Whether this rollout is one sample that goes through `rollout_many` at B=1. That step
         needs the superset key window of both atom transformers and whole tiles of atoms."""
-        return (S == 1 and many_host is not None and env_flag("TT_BIO_OF3_SINGLE_MANY", SINGLE_MANY)
+        return (S == 1 and many_host is not None
+                and env_flag("TT_BIO_OF3_SINGLE_MANY", SINGLE_MANY or _T.lever("of3_single_many"))
                 and _T.lever("edm_device") and not _taping()
                 and self.dm.enc_at._sdpa32 and self.dm.dec.at._sdpa32)
 
@@ -396,7 +397,8 @@ class OF3SampleDiffusion:
                 [many_host["atom_to_token_mean"]], [tok_mask], [tok_pad], [tok_col_pad],
                 [n_atom], NP, nb, n_token, n_tok_pad, rots_list, trans_list, noise_list,
                 t_list, c_tau_list, step_scale, progress_fn=progress_fn,
-                kidx_host=[many_host["key_block_idxs"]], tok_masks_host=[many_host["token_mask"]])
+                kidx_host=[many_host["key_block_idxs"]], tok_masks_host=[many_host["token_mask"]],
+                single_many=True)
         finally:
             ttnn.deallocate(cl_pad)
             ttnn.deallocate(plm)
@@ -737,7 +739,8 @@ class OF3SampleDiffusion:
                      means_host, tok_masks, tok_pads, tok_col_pads,
                      n_atoms, NP, nb, n_token, n_tok_pad,
                      rots_list, trans_list, noise_list, t_list, c_tau_list,
-                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None, tok_masks_host=None):
+                     step_scale, progress_fn=None, pre_smp=None, kidx_host=None, tok_masks_host=None,
+                     single_many=False):
         """Batched cross-fold rollout: B distinct folds in ONE traced [B, NP, 3] edm_device loop.
 
         All B folds share `(n_token, n_tok_pad, NP, nb)` and step schedule, while each fold keeps
@@ -750,7 +753,13 @@ class OF3SampleDiffusion:
             corruption on CALL 1+/2+ at B=4/B=6).
           - Block-sparse atom->token aggregation (`dit_sparse_a2t` via `tt_bio.sparse_bmm`).
           - Opt-in device-resident schedule scalars + precomputed `n_proj[0..T-1]` + bulk-uploaded RNG
-            draws (`TT_BIO_OF3_STAGE_MODE=dev|dev_sc|h2d`, default `h2d`)."""
+            draws (`TT_BIO_OF3_STAGE_MODE=dev|dev_sc|h2d`, default `h2d`).
+
+        `single_many`: this call is a one-sample fold taking the cross-fold step at B=1
+        (`_rollout_single_many`). Only there do the `edm_fused` / `edm_bulk` / `edm_stage_dev` /
+        `edm_compact_mean` levers raise the defaults below, because that is the shape their
+        11-complex Blackhole --fast grade covered (one sample, OpenBind-0); a multi-sample
+        rollout keeps the graded `h2d` path until it has a grade of its own."""
         B = len(xl_inits)
         T = len(t_list)
         dev, f32, act = self.device, ttnn.float32, self._act_dtype
@@ -799,7 +808,9 @@ class OF3SampleDiffusion:
         sp_buf_host = None
         sp_kspan = 0
         mean_upload = mean_stacked
-        _compact_mean = ((os.environ["TT_BIO_OF3_COMPACT_MEAN"] == "1" if "TT_BIO_OF3_COMPACT_MEAN" in os.environ else COMPACT_MEAN)
+        _lv = (lambda n: single_many and _T.lever(n))
+        _compact_mean = ((os.environ["TT_BIO_OF3_COMPACT_MEAN"] == "1" if "TT_BIO_OF3_COMPACT_MEAN" in os.environ
+                          else (COMPACT_MEAN or _lv("edm_compact_mean")))
                          or env_flag("TT_BIO_OF3_SKIP_DENSE_MEAN", False))
         if use_sparse:
             from . import sparse_bmm as _sbmm
@@ -838,15 +849,18 @@ class OF3SampleDiffusion:
             pre_sc, pre_emb = cached_sched
 
         use_edm_fused = (
-            (os.environ["TT_BIO_OF3_EDM_FUSED"] == "1" if "TT_BIO_OF3_EDM_FUSED" in os.environ else bool(EDM_FUSED))
+            (os.environ["TT_BIO_OF3_EDM_FUSED"] == "1" if "TT_BIO_OF3_EDM_FUSED" in os.environ
+             else bool(EDM_FUSED) or _lv("edm_fused"))
             and act == ttnn.bfloat16 and NP % 32 == 0 and B >= 1
         )
         use_edm_bulk = (
             use_edm_fused
-            and (env_flag("TT_BIO_OF3_EDM_BULK", False) if "TT_BIO_OF3_EDM_BULK" in os.environ else bool(EDM_BULK))
+            and (env_flag("TT_BIO_OF3_EDM_BULK", False) if "TT_BIO_OF3_EDM_BULK" in os.environ
+                 else bool(EDM_BULK) or _lv("edm_bulk"))
             and not _T.CAPTURING[0]
         )
-        stage_mode = os.environ["TT_BIO_OF3_STAGE_MODE"] if "TT_BIO_OF3_STAGE_MODE" in os.environ else STAGE_MODE
+        stage_mode = (os.environ["TT_BIO_OF3_STAGE_MODE"] if "TT_BIO_OF3_STAGE_MODE" in os.environ
+                      else ("dev" if _lv("edm_stage_dev") else STAGE_MODE))
         if stage_mode not in ("dev", "dev_sc", "h2d"):
             stage_mode = "dev"
         pre_sc_dev = pre_nproj_dev = None

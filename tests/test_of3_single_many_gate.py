@@ -67,3 +67,32 @@ def test_needs_the_superset_key_window_in_both_atom_transformers(sampler, monkey
     at = sampler.dm.enc_at if which == "enc" else sampler.dm.dec.at
     at._sdpa32 = False
     assert call(sampler) is False
+
+
+def test_on_by_default_when_the_model_set_names_the_lever(sampler, monkeypatch):
+    """Blackhole --fast serves it through the lever set, with no env flag set."""
+    monkeypatch.setattr(sd._T, "lever", lambda name: name in ("edm_device", "of3_single_many"))
+    assert call(sampler) is True
+
+
+def test_the_env_flag_still_turns_the_lever_off(sampler, monkeypatch):
+    monkeypatch.setattr(sd._T, "lever", lambda name: name in ("edm_device", "of3_single_many"))
+    monkeypatch.setenv("TT_BIO_OF3_SINGLE_MANY", "0")
+    assert call(sampler) is False
+
+
+def test_the_graded_sets_are_the_ones_that_ship():
+    """The Blackhole --fast sets carry exactly the arms that passed `bh_of3_many_fast_g512`."""
+    fold = pytest.importorskip("tt_bio.openfold3_fold",
+                               reason="ttnn is not installed on this host")
+    extras = {"edm_fused", "edm_bulk", "edm_stage_dev", "edm_compact_mean"}
+    for model in ("openfold3", "openbind"):
+        normal, fast = fold.BH_MODEL_LEVERS[model]
+        assert "of3_single_many" in fast, model
+        assert "of3_single_many" not in normal, model          # normal mode is ungraded
+        assert not (extras & normal), model
+        wh_normal, wh_fast = fold.WH_MODEL_LEVERS[model]       # Wormhole is ungraded
+        assert "of3_single_many" not in (wh_normal | wh_fast), model
+        assert not (extras & (wh_normal | wh_fast)), model
+    assert extras <= fold.BH_MODEL_LEVERS["openbind"][1]       # openbind graded the bundle
+    assert not (extras & fold.BH_MODEL_LEVERS["openfold3"][1])  # openfold3 graded the step alone

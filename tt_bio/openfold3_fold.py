@@ -701,14 +701,27 @@ _OF3_BH_FAST_OPM_FC = frozenset({"opm_fused_chunked"})
 # tm +0.0142, plddt +0.0013, iptm +0.0143, docking 29/44 -> 29/44 (65.9%), median speed -33.2% (page -38.2%).
 # S11 PASS (state/spd/grade-n25nk-g1-11of11.md): dockq -0.0434 [-0.1125, +0.0015], lddt_ca -0.0004,
 # tm +0.0015, plddt -0.0044, iptm -0.0268, docking 25/44 -> 28/44 (63.6%), repro med 0.543 A, median speed -29.3%.
+# One-sample folds take the cross-fold step at B=1 (`of3_single_many`), which keeps atoms padded to NP end to
+# end and moves the EDM work the per-fold path repeats; OpenBind-0 also takes that step's fused/bulk EDM, its
+# device-resident schedule and the packed atom->token mean. Blackhole --fast only.
+# A/B (spd-m-of3-11 `bh_of3_many_ab`, qb2 p300c card 0, 512 tokens, 1 sample, 8 pairs per model, AICLK >= 1262):
+#   openfold3 2.883 -> 2.730 s, median of pairs -5.28 %, 8/8 negative; openbind 3.107 -> 2.949 s, -5.12 %, 8/8.
+# Grade PASS, both models (`bh_of3_many_fast_g512`, 11 complexes, 44 paired folds each, 0 failed/non-finite):
+#   openfold3 lddt_ca -0.0050 [-0.0171, +0.0025], plddt -0.0011, dockq +0.0011, docking 12 -> 12/44,
+#     same-seed top pose median 0.489 A against an A/A seed floor of 9.292 A, 0 of 11 complexes above their own floor.
+#   openbind lddt_ca +0.0002 [-0.0002, +0.0005], plddt -0.0001, dockq +0.0006, docking 26 -> 26/44,
+#     pose median 0.111 A (A/A floor 2.083 A); on its 3 most reproducible complexes median 0.069 A, max 0.168 A,
+#     against the 0.6 A kill bar.
+_OF3_BH_FAST_SINGLE_MANY = frozenset({"of3_single_many"})
+_OB_BH_FAST_SINGLE_MANY = _OF3_BH_FAST_SINGLE_MANY | {"edm_fused", "edm_bulk", "edm_stage_dev", "edm_compact_mean"}
 BH_MODEL_LEVERS = {
     "openfold3": (
         NORMAL_LEVERS - {"trimul_t2cm"} | NORMAL_MODEL_LEVERS["openfold3"] | _OF3_BH_TRUNK
         | {"pair_trans_pb", "ws_resid", "transition_b8", "pair_ln"} | _OF3_BH_NORMAL_EXNOS_FC | _OF3_BH_NORMAL_DITOPT,
-        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X | _OF3_BH_FAST_OPM_FC),
+        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_3X | _OF3_BH_FAST_OPM_FC | _OF3_BH_FAST_SINGLE_MANY),
     "openbind": (
         NORMAL_LEVERS - {"trimul_t2cm"} | _OB_BH_NORMAL_PLNPB_EXNOS_FC | _OB_BH_NORMAL_WHNORM | _OB_BH_NORMAL_BHTRK | _OB_BH_NORMAL_DITOPT,
-        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_OPM_FC),
+        FAST_LEVERS - {"trimul_t2cm"} | _OF3_BH_TRUNK | {"ws_lut2", "dit_hifi2"} | _OF3_BH_FAST_2X | _OF3_BH_FAST_25X | _OF3_BH_FAST_OPM_FC | _OB_BH_FAST_SINGLE_MANY),
 }
 
 def kabsch_rmsd(pred_ca, gt_ca):

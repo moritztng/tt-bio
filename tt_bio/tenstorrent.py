@@ -1206,6 +1206,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
+          "of3_single_many", "edm_fused", "edm_bulk", "edm_stage_dev", "edm_compact_mean",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "ef2_zt_bg", "ef2_conf_flat", "ef2_keep_mul", "ef2_conf_rm", "dit_hifi2", "dit_qsplit", "dit_sdpa_rd", "dit_sdpa_gate", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_kv_res", "dit_mask_dest", "dit_bias8", "dit_adaln_m5",           "trimul_t1b8", "trimul_t1b8_il16", "trimul_t1_wstream", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_lut2", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_sig_lut2", "trimul_t1_lut2z", "trimul_t1_lut2z_c4", "trimul_t1_v3", "trimul_gin_fuse",
@@ -1244,6 +1245,10 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # designs; its Wormhole sets (rfd4.trunk.WH_NORMAL_LEVERS == WH_FAST_LEVERS) add trimul_t1_stats, trimul_t1_fgmask,
 # trimul_t2_psig, trimul_t1b8_near, pair_block_lofi, trimul_t2pk, trimul_ln_fused, mask_at_mix_z8, WH_TOKEN_LEVERS,
 # WH_T1_LEVERS, and WH_TOKBLOCK_LEVERS, all graded on RFD4's designs.
+# of3_single_many sends a one-sample rollout through the cross-fold step at B=1; edm_fused, edm_bulk,
+# edm_stage_dev and edm_compact_mean are that step's own knobs and are read ONLY on a single-sample fold
+# (openfold3_sample_diffusion.rollout_many `single_many`). All five are Blackhole --fast, OpenFold3 /
+# OpenBind-0 only (openfold3_fold.BH_MODEL_LEVERS); Wormhole and normal mode have no grade and stay off.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
