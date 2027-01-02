@@ -241,13 +241,18 @@ def main():
     folds, free, failed, free_failed = {}, {}, [], []
     for r in reps:
         key = (r["arch"], r["arm"], r["input"], r["seed"])
-        if r["err"] or not r["finite"] or not r.get("samples_conf"):
+        # A one-sample fold has nothing to rank, so the engine leaves metrics["all_runs"] (-> samples_conf) empty
+        # and reports that sample in conf. It is the fold's only pose, hence rank 0: read it from conf.
+        sc = r.get("samples_conf")
+        if not sc and r.get("samples") == 1 and len(r.get("conf") or []) == 1:
+            sc = [dict(r["conf"][0], rank=0)]
+        if r["err"] or not r["finite"] or not sc:
             (failed if r["input"] in SET else free_failed).append(key); continue
         sd = Path(r["struct_dir"])
         sd = sd if sd.exists() else r["_dir"] / sd.name  # a run copied off its box
         cifs = [sd / (f"{r['input']}.cif" if k == 0 else f"{r['input']}_model_{k}.cif")
-                for k in range(len(r["samples_conf"]))]
-        (folds if r["input"] in SET else free)[key] = dict(cifs=cifs, conf=r["samples_conf"])
+                for k in range(len(sc))]
+        (folds if r["input"] in SET else free)[key] = dict(cifs=cifs, conf=sc)
     failed = [k for k in failed if k not in folds]  # a rerun that finished supersedes a crashed attempt
 
     # Score every sample once; cache next to the data so a re-grade costs nothing.
