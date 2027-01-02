@@ -2828,14 +2828,15 @@ def _allowed_chips(job):
     return None if m is None else [int(c) for c in m[1].split()]
 
 
-def test_a_pool_leg_whose_scorer_hung_runs_once_more_off_that_chip(tmp_path, monkeypatch, capsys):
-    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(10, 1, "ERROR", {}), (3, 0, "PASS", {})])
+@pytest.mark.parametrize("hung", [0, 10])
+def test_a_pool_leg_whose_scorer_hung_runs_once_more_off_that_chip(tmp_path, monkeypatch, capsys, hung):
+    host, leg, jobs, run = _scorer_run(tmp_path, monkeypatch, [(hung, 1, "ERROR", {}), (3, 0, "PASS", {})])
     res = run()
     assert res["verdict"] == "PASS" and res["worker"] == "g:pool/3"
-    assert [_allowed_chips(j) for j in jobs] == [None, [c for c in range(gf.POOL_CHIPS) if c != 10]]
-    assert "chip 10 of g hung" in capsys.readouterr().out
+    assert [_allowed_chips(j) for j in jobs] == [None, [c for c in range(gf.POOL_CHIPS) if c != hung]]
+    assert f"chip {hung} of g hung" in capsys.readouterr().out
     first = (tmp_path / "out" / "logs" / "wh" / "parity_esmc-6b.log").read_text()
-    assert "##CHIP 10" in first and _SCORER_HUNG in first
+    assert f"##CHIP {hung}" in first and _SCORER_HUNG in first
 
 
 def test_a_second_hang_on_another_chip_is_a_fail(tmp_path, monkeypatch):

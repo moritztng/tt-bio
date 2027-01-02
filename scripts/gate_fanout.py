@@ -2331,7 +2331,7 @@ def pool_job(host: Host, leg: Leg, rdir: str, name: str) -> str:
     q = shlex.quote
     returned = q(str(Path(host.cfg["pool"]["queue"]).parent / "RETURNED"))
     chips = ""
-    if off := hung_chip(host, leg):
+    if (off := hung_chip(host, leg)) is not None:
         chips = "# chips: " + " ".join(str(c) for c in range(POOL_CHIPS) if c != off) + "\n"
     return (f"#!/bin/bash\n# {name}: gate leg {leg.name} at {host.sha[:12]} (gate_fanout.py)\n# requeue: no\n"
             f"# cap: {leg.expect_s}\n{chips}"
