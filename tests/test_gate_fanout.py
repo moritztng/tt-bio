@@ -2661,3 +2661,117 @@ def test_an_ordinary_fold_failure_does_not_mark_the_card(tmp_path, monkeypatch, 
 ])
 def test_a_quoted_or_bringup_timeout_is_left_to_the_probe(tmp_path, monkeypatch, output, leg):
     assert _leg_on_a_booked_card(tmp_path, monkeypatch, output, leg)["verdict"] == "FAIL"
+
+
+# A leg that exits 0 without measuring anything is UNRUN, never PASS.
+NO_WEIGHTS_SUMMARY = ("  0 pass, 0 fail, 0 inconclusive, 0 skipped, 0 no-weights, 0 unmeasured of 0 cells\n"
+                      "  0 pass, 0 fail, 0 inconclusive, 0 skipped, 1 no-weights, 0 unmeasured of 1 cells\n")
+
+
+def _report(verdict, **kw):
+    return {"results": [{"model": "opendde-v2", "verdict": verdict, **kw}]}
+
+
+def _run_leg(tmp_path, leg, output, report=None, ledger=None, rc=0):
+    """execute() on a fake host whose leg prints `output`, writes `report` and exits `rc`."""
+    host = _host("qb2", "bh", tmp_path)
+    host.ssh = lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0 if report and "report.json" in cmd else 1, json.dumps(report or {}), "")
+
+    def run(h, card, lg, rdir, f):
+        f.write(output)
+        return rc
+    ledger = ledger or gf.Ledger(tmp_path / "ledger")
+    ex = gf.make_executor("c" * 40, tmp_path, ledger, {(leg.name, "bh"): "k", (leg.name, "any"): "k"}, "o")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(gf, "run_over_ssh", run)
+        return ex(host, 0, leg)
+
+
+@pytest.mark.parametrize("name, family, output, report, why", [
+    ("capacity:opendde-v2", "capacity", NO_WEIGHTS_SUMMARY, _report("NO_WEIGHTS"), "NO_WEIGHTS"),
+    ("capacity:opendde-v2", "capacity", NO_WEIGHTS_SUMMARY, None, "1 no-weights"),
+    ("capacity:opendde-abag", "capacity", "", _report("CONTENDED"), "CONTENDED"),
+    ("capacity:protenix-v2", "capacity", "", _report("CARD_DIRTY"), "CARD_DIRTY"),
+    ("capacity:rfd3", "capacity", "", _report("SKIPPED", reason="design"), "SKIPPED: design"),
+    ("capacity:rfd3", "capacity", "", {"results": []}, "no cell"),
+    ("ux:opendde-v2", "ux", "\n[opendde-v2] SKIP \u2014 checkpoint absent at /x\n", None, "SKIP"),
+    ("rg:opendde-v2-dsdna", "rg", "opendde-v2-dsdna   -   -   SKIP (checkpoint absent)\n", None, "SKIP ("),
+    ("ceiling:mol1", "ceiling", "nothing to fold: no such ceiling was walked with an alignment on blackhole\n",
+     None, "nothing to fold"),
+    ("parity:af2ig", "parity", "", {"legs": [{"verdict": "GAP", "error": "no Tenstorrent card"}]},
+     "no Tenstorrent card"),
+    ("pytest_device:0/4", "pytest_device", "12 skipped, 3 warnings in 4.20s\n", None, "no test"),
+])
+def test_a_leg_that_measured_nothing_is_unrun_and_not_recorded(tmp_path, name, family, output, report, why):
+    ledger = gf.Ledger(tmp_path / "ledger")
+    res = _run_leg(tmp_path, gf.Leg(name, ["PY"], family, workdir=report is not None), output, report, ledger)
+    assert res["verdict"] == "UNRUN" and why in res["why"]
+    assert not list(ledger.path.glob("*.json"))
+    assert not gf.write_verdict(tmp_path, "c" * 40, ["bh"], [res])
+    assert res["why"] in (tmp_path / "VERDICT.md").read_text()
+
+
+@pytest.mark.parametrize("name, family, output, report, rc", [
+    ("capacity:boltz2", "capacity", "1 pass, 0 fail", _report("PASS"), 0),
+    # mol1 on Wormhole: the size guard refuses the bar on a row measured to fail there (measured_cap).
+    ("capacity:mol1", "capacity", "", _report("FAIL", mechanism="size_guard"), 0),
+    ("ux:boltz2", "ux", "[boltz2] PASS\n", None, 0),
+    ("rg:boltz2", "rg", "boltz2  1.2  0.9  PASS\n", None, 0),
+    ("ceiling:boltz2", "ceiling", "PASS boltz2 fast on blackhole: 1024 x 8 rows\n", None, 0),
+    ("parity:x", "parity", "", {"legs": [{"verdict": "PASS"}]}, 0),
+    ("pytest_device:0/4", "pytest_device", "5 passed, 12 skipped in 4.20s\n", None, 0),
+])
+def test_a_measured_leg_still_passes(tmp_path, name, family, output, report, rc):
+    res = _run_leg(tmp_path, gf.Leg(name, ["PY"], family, workdir=report is not None), output, report, rc=rc)
+    assert res["verdict"] == "PASS" and "why" not in res
+
+
+def test_a_ledger_row_whose_log_measured_nothing_is_never_reused(tmp_path):
+    (tmp_path / "bad.log").write_text(NO_WEIGHTS_SUMMARY)
+    ledger = gf.Ledger(tmp_path / "ledger")
+    leg = gf.Leg("capacity:opendde-v2", ["PY"], "capacity")
+    row = {"leg": leg.name, "arch": "bh", "verdict": "PASS", "log": str(tmp_path / "bad.log"), "sha": "a" * 40,
+           "worker": "qb2:0", "ended": "2027-01-01", "scope": "s", "reads": ["x.py"]}
+    ledger.put("k", row)
+    assert ledger.get("k") is None
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(gf, "reads_match", lambda *a: True)
+        assert ledger.read_hit("s", "b" * 40) is None
+    ran = []
+
+    def execute(host, card, lg):
+        ran.append(lg.name)
+        return {"leg": lg.name, "arch": "bh", "verdict": "UNRUN", "worker": "qb2:0"}
+    res = gf.Gate({"bh": [leg]}, [(_host("qb2", "bh", tmp_path), 0)], set(), execute, tmp_path, ledger,
+                  {(leg.name, "bh"): "k"}).run()
+    assert ran == [leg.name] and [r["verdict"] for r in res] == ["UNRUN"]
+    # a row whose log shows a fold is reused as before
+    (tmp_path / "bad.log").write_text("1 pass, 0 fail, 0 inconclusive, 0 skipped, 0 no-weights, "
+                                      "0 unmeasured of 1 cells\n")
+    assert ledger.get("k") == row
+
+
+def test_a_leg_goes_to_the_host_that_holds_its_weights_and_says_so_when_none_does(tmp_path):
+    qb1, qb2 = _host("qb1", "bh", tmp_path), _host("qb2", "bh", tmp_path)
+    roster = {"missing": {"qb2": {"opendde-v2": "/c/opendde_v2_rc_bf16.pt"}}}
+    legs = [gf.Leg(n, ["PY"], n.split(":")[0]) for n in
+            ("capacity:opendde-v2", "ux:opendde-v2", "rg:opendde-v2-dsdna", "capacity:opendde")]
+    where = {}
+
+    def execute(host, card, lg):
+        where[lg.name] = host.name
+        return {"leg": lg.name, "arch": "bh", "verdict": "PASS", "worker": host.name}
+    gf.Gate({"bh": legs[:3]}, [(qb2, 0), (qb1, 0)], set(), execute, tmp_path, roster=roster).run()
+    assert where == {lg.name: "qb1" for lg in legs[:3]}
+    assert gf.no_holder(roster, [(qb1, 0), (qb2, 0)], "bh", legs[0]) is None
+    assert "opendde-v2 weights are not on qb2" in gf.no_holder(roster, [(qb2, 0)], "bh", legs[0])
+    assert gf.no_holder(roster, [(qb2, 0)], "bh", legs[3]) is None      # opendde is not opendde-v2
+
+
+def test_a_leg_with_nothing_to_measure_by_design_is_listed_not_passed(tmp_path):
+    roster = {"not_gated": {"bh": {"ceiling:mol1": "no blackhole ceiling was walked"}}}
+    leg = gf.Leg("ceiling:mol1", ["PY"], "ceiling")
+    assert gf.not_gated(roster, "bh", leg) and not gf.not_gated(roster, "wh", leg)
+    assert gf.write_verdict(tmp_path, "a" * 40, ["bh"], [], {"ceiling:mol1@bh": "no blackhole ceiling was walked"})
+    assert "Not gated" in (tmp_path / "VERDICT.md").read_text()

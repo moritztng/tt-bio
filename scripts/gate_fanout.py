@@ -628,7 +628,14 @@ try:
     ceiling = ceiling_gate.roster()
 except (ImportError, AttributeError):       # a tree from before the ceiling legs
     ceiling = []
-print(json.dumps({"ceiling": ceiling, "parity": [l.id for l in f.LEGS if not l.opt_in], "rg": r.default_arms(),
+not_gated = {}
+for short, arch in (("wh", "wormhole_b0"), ("bh", "blackhole")):
+    rows = not_gated[short] = {f"capacity:{m}": why for m, why in getattr(c, "EXEMPT", {}).items()}
+    if ceiling:
+        walked = {leg[0] for leg in ceiling_gate.legs(arch)[0]}
+        rows.update({f"ceiling:{m}": f"no {arch} ceiling was walked with an alignment"
+                     for m in ceiling if m not in walked})
+print(json.dumps({"not_gated": not_gated, "ceiling": ceiling, "parity": [l.id for l in f.LEGS if not l.opt_in], "rg": r.default_arms(),
                   "ladder": list(r.SIZE_LADDER_MODELS), "capacity": c.roster(), "ux": u.ALL_LEGS,
                   "owed": owed_levers("docs", lever_census.LEVERS, r.SIZE_LADDER_MODELS),
                   "caps": ladder_caps("docs", r.SIZE_LADDER_MODELS),
@@ -636,12 +643,50 @@ print(json.dumps({"ceiling": ceiling, "parity": [l.id for l in f.LEGS if not l.o
                             for ct in [*r.SIZE_LADDER_CARD_RUNGS, "*"]}
                            if getattr(r, "SIZE_LADDER_PARTS", False) else {}}))
 """
+#: The checkpoints tt-bio does not download that this host does not hold, by model.
+MISSING_WEIGHTS = r"""
+import json
+from tt_bio import weights
+missing = {}
+for a in weights.ARTIFACTS.values():
+    if a.source == "manual":
+        p = weights.resolve(a.key)
+        if p is None or not p.is_file():
+            missing.update({m: str(p) for m in a.models})
+print(json.dumps(missing))
+"""
 ENV_PROBE = r"""
 import json, sys, importlib.metadata as m
 d = sorted({f"{x.metadata['Name'].lower()}=={x.version}" for x in m.distributions()
             if x.metadata['Name'] and x.metadata['Name'].lower() not in ("tt-bio", "tt_bio")})
 print(json.dumps({"python": sys.version.split()[0], "dists": d}))
 """
+
+
+def lacks(roster: dict, host_name: str, lg) -> str | None:
+    """What keeps `lg`'s model from loading on `host_name`: a checkpoint tt-bio does not download and
+    the host does not hold (roster["missing"], MISSING_WEIGHTS), else None."""
+    family, _, name = lg.name.partition(":")
+    if family not in ("capacity", "ux", "ladder", "ceiling", "rg"):
+        return None
+    name = name.split("@", 1)[0]
+    for model, path in roster.get("missing", {}).get(host_name, {}).items():
+        if name == model or (family == "rg" and name.startswith(model + "-")):
+            return f"{model} weights are not on {host_name} ({path})"
+    return None
+
+
+def no_holder(roster: dict, workers: list, arch: str, lg) -> str | None:
+    """Why no granted host of `arch` that could otherwise run `lg` holds its weights, else None."""
+    able = {h.name: h for h, _ in workers if h.arch == arch and type_fits(h, lg)
+            and rungs_fit(roster, h, lg) and cap_fits(roster, h, lg)}
+    why = [lacks(roster, n, lg) for n in able]
+    return "; ".join(why) if why and all(why) else None
+
+
+def not_gated(roster: dict, arch: str, lg) -> str | None:
+    """Why `arch` has nothing to measure for `lg` by design (ENUMERATE's "not_gated"), else None."""
+    return roster.get("not_gated", {}).get(arch, {}).get(lg.name)
 
 
 def now() -> str:
@@ -1409,9 +1454,12 @@ class Host:
     def seeding(self, leg: Leg) -> bool:
         return "--update-baseline" in self.cfg.get("args", {}).get(leg.family, [])
 
-    def run_py(self, code: str, python: str | None = None) -> dict:
+    def run_py(self, code: str, python: str | None = None, env: bool = False) -> dict:
+        """The JSON `code` prints in this host's tree; `env` adds the hosts.json env its legs run under."""
+        extra = "".join(f"{k}={shlex.quote(str(v).replace('{CARD}', ''))} "
+                        for k, v in (self.cfg.get("env", {}) if env else {}).items())
         cmd = (f"cd {self.tree} && TT_VISIBLE_DEVICES= PYTHONPATH={self.tree}:{self.tree}/scripts "
-               f"timeout 300 {python or self.python('')} -c {shlex.quote(code)}")
+               f"{extra}timeout 300 {python or self.python('')} -c {shlex.quote(code)}")
         r = self.ssh(cmd, capture_output=True, timeout=400)
         if r.returncode:
             raise SystemExit(f"{self.name}: probe failed: {r.stderr.strip()[-400:]}")
@@ -1588,6 +1636,54 @@ def classify(leg: Leg, rc: int, report: dict | None, baseline: dict | None = Non
     return "PASS" if rc == 0 else "FAIL"
 
 
+#: Capacity verdicts that say nothing about the model at the bar. capacity_gate.py exits 0 on each.
+CAPACITY_UNMEASURED = ("NO_WEIGHTS", "CONTENDED", "CARD_DIRTY", "INCONCLUSIVE", "SKIPPED")
+CAPACITY_SUMMARY = re.compile(r"(\d+) pass, (\d+) fail, (\d+) inconclusive, (\d+) skipped, (\d+) no-weights, "
+                              r"(\d+) unmeasured of (\d+) cells")
+UX_SKIP = re.compile(r"^\[[\w.-]+\] SKIP — .*$", re.M)                   # ux_regression.py, checkpoint "skip"
+RG_SKIP = re.compile(r"^.*\bSKIP \(.*$", re.M)                           # release_gate.py, row["skipped"]
+NOTHING_TO_FOLD = re.compile(r"^nothing to fold: .*$", re.M)             # ceiling_gate.py
+PARITY_ABSENT = re.compile(r"checkpoint absent|no Tenstorrent card")    # full_parity_gate.py, a GAP
+PYTEST_TAIL = re.compile(r"^=*\s*(\d+ \w+(?:, \d+ \w+)*) in [\d.]+s", re.M)
+
+
+def unmeasured(leg: str, text: str, report: dict | None = None) -> str | None:
+    """Why a leg that exited 0 measured nothing, from its log and report, else None. Every gate script
+    exits 0 when it skips, so the exit code alone booked a PASS for a fold that never ran: 29
+    capacity:opendde-v2 and protenix-v2 legs on hosts without the checkpoint (to 2027-01-02)."""
+    family = leg.split(":", 1)[0]
+    if family == "capacity":
+        if report is not None:
+            rows = report.get("results") or []
+            if not rows:
+                return "the capacity report holds no cell"
+            bad = [r for r in rows if r.get("verdict") in CAPACITY_UNMEASURED]
+            return "; ".join(f"{r.get('model')} {r['verdict']}"
+                             + (f": {r['reason'][:200]}" if r.get("reason") else "") for r in bad) or None
+        found = CAPACITY_SUMMARY.findall(text)
+        if not found:
+            return None
+        _, _, inconclusive, skipped, no_weights, unrun, cells = map(int, found[-1])
+        if inconclusive or skipped or no_weights or unrun or not cells:
+            return (f"{no_weights} no-weights, {unrun} contended or dirty card, {inconclusive} inconclusive, "
+                    f"{skipped} skipped of {cells} cells")
+        return None
+    pattern = {"ux": UX_SKIP, "rg": RG_SKIP, "ceiling": NOTHING_TO_FOLD}.get(family)
+    if pattern:
+        m = pattern.search(text)
+        return m[0].strip()[:300] if m else None
+    if family == "parity":
+        for r in (report or {}).get("legs", []):
+            if r.get("verdict") == "GAP" and (m := PARITY_ABSENT.search(json.dumps(r))):
+                return f"parity GAP: {m[0]}"
+        return None
+    if family in PYTEST:
+        tails = PYTEST_TAIL.findall(text)
+        if tails and "skipped" in tails[-1] and "passed" not in tails[-1]:
+            return f"pytest ran no test: {tails[-1]}"
+    return None
+
+
 PERF_TITLE = re.compile(r"^PERF REGRESSION GATE — card .+ — (.+?)  \| threshold", re.M)
 PERF_ROW = re.compile(r"\s*(n/a|[+-][\d.]+%)\s*(PASS|FAIL|NO BASELINE)(?:\s+\S+)?\s*$")
 
@@ -1644,8 +1740,20 @@ class Ledger:
         path.mkdir(parents=True, exist_ok=True)
 
     def get(self, key: str) -> dict | None:
+        """The row of `key`, or None. Every reuse path reads through here or `read_hit`."""
         p = self.path / f"{key}.json"
-        return json.loads(p.read_text()) if p.exists() else None
+        row = json.loads(p.read_text()) if p.exists() else None
+        return row if row is not None and self.measured(row) else None
+
+    def measured(self, row: dict) -> bool:
+        """Whether `row`'s own log shows it measured something. Rows booked PASS for a skipped leg are
+        still in the ledger; they are not reused (and not deleted). A log that cannot be read says
+        nothing either way, and the row stands."""
+        try:
+            text = Path(row["log"]).read_text(errors="replace")
+        except (KeyError, TypeError, OSError):
+            return True
+        return unmeasured(row.get("leg", ""), text) is None
 
     def shas(self) -> set:
         """Every commit a row was recorded at."""
@@ -1714,7 +1822,7 @@ class Ledger:
                     self._scopes.setdefault(r["scope"], []).append(r)
         for r in sorted(self._scopes.get(scope, []), key=lambda r: r.get("ended", ""), reverse=True):
             try:
-                if reads_match(r["sha"], sha, r["reads"], repo):
+                if reads_match(r["sha"], sha, r["reads"], repo) and self.measured(r):
                     return r
             except subprocess.CalledProcessError:
                 continue                       # a commit this clone does not have
@@ -1793,7 +1901,7 @@ def _alive(pid) -> bool:
     return True
 
 
-def write_verdict(out: Path, sha: str, archs: list, results: list) -> bool:
+def write_verdict(out: Path, sha: str, archs: list, results: list, skipped: dict | None = None) -> bool:
     by = {(r["leg"], r["arch"]): r for r in results}
     legs = sorted({r["leg"] for r in results})
     ok = all(r["verdict"] in OK for r in results)
@@ -1813,6 +1921,13 @@ def write_verdict(out: Path, sha: str, archs: list, results: list) -> bool:
             else:
                 cells.append(f"{r['verdict']} {r.get('wall_s', 0) / 60:.0f} min {r.get('worker', '')}")
         lines.append(f"| {lg} | " + " | ".join(cells) + " |")
+    unrun = [r for r in results if r["verdict"] == "UNRUN" and r.get("why")]
+    if unrun:
+        lines += ["", "UNRUN: nothing was measured:"]
+        lines += [f"- {r['leg']} {r['arch']}: {r['why']}" for r in unrun]
+    if skipped:
+        lines += ["", "Not gated (nothing to measure by design, so neither passed nor failed):"]
+        lines += [f"- {leg.replace('@', ' ')}: {why}" for leg, why in sorted(skipped.items())]
     seeded = [r for r in results if r["verdict"] == "SEEDED"]
     if seeded:
         lines += ["", "SEEDED: no baseline existed on these card types, so these legs recorded one "
@@ -1927,7 +2042,7 @@ class Gate:
     def _can_run(self, host: Host, lg: Leg) -> bool:
         """Whether this host's card could ever run `lg`, lend or no lend."""
         return cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
-            and type_fits(host, lg)
+            and type_fits(host, lg) and not lacks(self.roster, host.name, lg)
 
     def _rivals(self, host: Host, card) -> list:
         """The other hosts with a --timed worker on this card's queue."""
@@ -2472,6 +2587,9 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
             if r.returncode == 0:
                 baseline = (json.loads(r.stdout).get("cards", {}).get(host.cfg["card_type"]) or {}).get("cells", {})
         verdict = classify(leg, rc, report, baseline)
+        why = unmeasured(leg.name, text, report) if verdict == "PASS" else None
+        if why:
+            verdict = "UNRUN"           # not in OK: it fails the gate and never enters the ledger
         flapped = []
         if leg.timed and not dead:
             first = failed_once.pop((leg.name, host.arch), None)
@@ -2548,6 +2666,8 @@ def make_executor(sha: str, out: Path, ledger: Ledger, keys: dict, remote_out: s
             res["seeded"] = seeded
         if flapped:
             res["flapped"] = flapped
+        if why:
+            res["why"] = why
         if reads:
             res["reads"], res["scope"] = reads, scope
         if verdict in OK:
@@ -2660,6 +2780,10 @@ def main() -> int:
                   [p for p in args.legs.split(",") if p])
     content = content_hash(sha)
     legacy = content_hash(sha, baselines=True, tests=True, runner=RUNNER_FILES_0)
+    used = [h for h in hosts.values() if h.arch in archs]
+    with ThreadPoolExecutor() as ex:
+        roster["missing"] = dict(zip((h.name for h in used),
+                                     ex.map(lambda h: h.run_py(MISSING_WEIGHTS, env=True), used)))
     probes = {}
     for a in archs:
         for py in {first[a].python(lg.family) for lg in legs}:
@@ -2712,6 +2836,7 @@ def main() -> int:
     # commit whose current scope equals that of the row's own commit: what it keyed beyond the
     # current scope is read by no leg, and its recorded reads still decide.
     nonpy, nonpy_old = scopes_at(sha, ledger.shas())
+    skipped: dict = {}     # "<leg>@<arch>" -> why there is nothing to measure there
     for lg in legs:
         on = [a for a in archs if not lg.card_types
               or any(h.arch == a and type_fits(h, lg) for h, _ in workers)] if lg.card else [archs[0]]
@@ -2720,6 +2845,9 @@ def main() -> int:
                             "why": f"no worker on a {'/'.join(lg.card_types)} card"})
         for a in (a for a in on if not lg.card or arch_walks(roster, reads[a], lg)):
             slot = a if lg.card else "any"
+            if why := not_gated(roster, a, lg):
+                skipped[f"{lg.name}@{slot}"] = why
+                continue
             env, ct, hleg = (envs[f"{a} {first[a].python(lg.family)}"], ctype[a] if lg.card else "cpu",
                              first[a].leg(lg))
             model = ladder_model(lg.name) if lg.family == "ladder" else ""
@@ -2763,6 +2891,9 @@ def main() -> int:
                 results.append(_reused(lg.name, slot, k, hit))
             elif (lg.name, slot) in kept:
                 results.append(kept[lg.name, slot])
+            elif lg.card and (why := no_holder(roster, workers, a, lg)):
+                results.append({"leg": lg.name, "arch": slot, "verdict": "UNRUN", "rc": None, "why": why,
+                                "card_type": ctype[a]})
             elif lg.card:
                 todo[a].append(lg)
             else:
@@ -2777,6 +2908,8 @@ def main() -> int:
             "env_probe": probes, "run": {a: [lg.name for lg in q] for a, q in todo.items()},
             "reused": [r["leg"] + "@" + r["arch"] for r in results if r["verdict"] == "REUSED"],
             "owed": [r["leg"] + "@" + r["arch"] for r in results if r["verdict"] == "OWED"],
+            "not_gated": skipped,
+            "unrun": {f"{r['leg']}@{r['arch']}": r["why"] for r in results if r["verdict"] == "UNRUN"},
             # A dry run, or one limited by --legs or --arch, is not a release verdict.
             "partial": bool(args.legs or args.arch or args.dry_run or args.record_lever
                        or args.record_full),
@@ -2816,7 +2949,7 @@ def main() -> int:
         for name, c in cmds.items():
             hosts[name].ssh("; ".join(c), timeout=120)
         raise
-    ok = write_verdict(args.out, sha, archs, results)
+    ok = write_verdict(args.out, sha, archs, results, skipped)
     print(f"GATE {'PASS' if ok else 'FAIL'}: {args.out / 'VERDICT.md'}")
     return 0 if ok else 1
 

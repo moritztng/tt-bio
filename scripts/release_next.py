@@ -58,7 +58,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gate_fanout import REPO, content_hash  # noqa: E402
+from gate_fanout import REPO, Ledger, content_hash  # noqa: E402
 
 #: A staging merge names itself either way: "Merge wk/spd-int-next7 (staging7): ..." or
 #: "Merge staging11d (wk/spd-orch-s11d ...): ...".
@@ -201,7 +201,7 @@ def failures(d: Path, waived: dict | None = None) -> tuple[list[str], list[str]]
     drift, other = set(), []
     for r in res:
         r = latest.get((r["leg"], r.get("arch")), r)
-        if r.get("verdict") in OK or (r.get("key") and (LEDGER / f"{r['key']}.json").is_file()):
+        if r.get("verdict") in OK or (r.get("key") and Ledger(LEDGER).get(r["key"]) is not None):
             continue
         name = f"{r['leg']} {r.get('arch', '')}".strip()
         log = Path(r.get("log") or "")
