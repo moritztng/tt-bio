@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RFD3 per-step census on the page workload: where one design step's wall time goes.
 
-    gap_census.py OUT.json [STEPS] [--fixture=perf/dsfix/fixtures/rfd3_R4.json]
+    gap_census.py OUT.json [STEPS] [--fixture=perf/dsfix/fixtures/rfd3_R4.json] [--fast=1]
 
 Two folds of the page fixture (seed 42, 1 design, batch 1), after one discarded warmup:
 
@@ -41,6 +41,7 @@ opts = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and 
 OUT = pathlib.Path(args[0])
 STEPS = int(args[1]) if len(args) > 1 else 200
 FIXTURE = opts.get("fixture", "perf/dsfix/fixtures/rfd3_R4.json")
+FAST = opts.get("fast", "0") == "1"   # fold through run_design(fast=True), the fast set as a user gets it
 
 # (label, class, method, top-level?) -- top-level regions partition the step; nested ones split them.
 REGIONS = [
@@ -115,7 +116,7 @@ def fold(tag):
     shutil.rmtree(out_dir, ignore_errors=True)
     WALL.clear()
     rfd3_design.run_design(specs, out_dir, checkpoint_dir=str(WEIGHTS), from_pdb=True,
-                           num_timesteps=STEPS, seed=42, num_designs=1, batch_size=1, verbose=False)
+                           num_timesteps=STEPS, seed=42, num_designs=1, batch_size=1, fast=FAST, verbose=False)
     cifs = sorted(pathlib.Path(out_dir).glob("*.cif"))
     dig = "|".join(hashlib.sha256(c.read_bytes()).hexdigest()[:16] for c in cifs) or "NO CIF"
     return WALL[0], dig
@@ -148,7 +149,7 @@ for k, v in sorted(rows.items(), key=lambda kv: -kv[1]["ms_per_step"]):
                                                   "calls/step %.1f" % v["calls_per_step"]
                                                   if "calls_per_step" in v else ""))
 print("  sampler outside the module: %.2f ms/step" % (1e3 * (cen_s - step_total) / STEPS))
-rec = {"fixture": FIXTURE, "steps": STEPS, "warm_s": warm_s, "plain_s": plain_s, "census_s": cen_s,
+rec = {"fixture": FIXTURE, "steps": STEPS, "fast": FAST, "warm_s": warm_s, "plain_s": plain_s, "census_s": cen_s,
        "digests": {"warm": warm_d, "plain": plain_d, "census": cen_d},
        "sync_inflation_s": cen_s - plain_s, "regions": rows,
        "drain": {"fold_s": drain_s, "digest": drain_d, "steps": len(DRAIN[1]), "return_ms": ret_ms, "drain_ms": drn_ms},
