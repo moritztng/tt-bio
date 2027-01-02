@@ -172,7 +172,7 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
     fid, approx, fp32, dst_full = ckc_args(ckc)
     if (win is None
             or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != Nt * TILE_HW
-            or not bool(fp32) or (sig_gate and win[0].dtype not in (ttnn.bfloat16, ttnn.float32))):
+            or not bool(fp32) or (sig_gate and win[0].dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b))):
         STATS_GRES[1] += 1
         return None
     gate_t, g_page0, g_stride, g_shared = win
@@ -228,7 +228,9 @@ def matmul_gate_add_8x8(x, w, gate, resid, ckc, *, memory_config=None, kb=None, 
             _cb(5, all_crs, ttnn.float32, f32_ts, out_tiles * f32_ts),
         ]
         if sig_gate:
-            cbs.append(_cb(6, all_crs, gate_t.dtype, g_ts, out_tiles * g_ts))
+            # bfp8 logits (deferred sigmoid): the sigmoid itself stays bf16, a block exponent would cost it mantissa
+            s_dt, s_ts = (ttnn.bfloat16, 2048) if gate_t.dtype == ttnn.bfloat8_b else (gate_t.dtype, g_ts)
+            cbs.append(_cb(6, all_crs, s_dt, s_ts, out_tiles * s_ts))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(4)]
 
         ta_x = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
