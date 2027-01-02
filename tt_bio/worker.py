@@ -1449,6 +1449,24 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
         template_feat=template_feat, template_slots=template_slots, relpos=relpos, seed=seed)
 
 
+def _of3_compact_apc_default() -> bool:
+    """Is the compact on-card atom-pair path the default for THIS process's mode and card?
+
+    On for --fast on Blackhole: an 11-complex grade at 512 tokens, 44 paired folds per model,
+    passed for both OpenFold3 and OpenBind (spd-m-of3-11 `bh_of3_compact1_fast_g512`; lDDT_ca and
+    pLDDT move by 0.0001, docking success up a little, same-seed pose deviation under the 0.6 A
+    kill bar), and it cuts 5-8 % off a fold. Normal mode saves only 1-2 %, below the bar that
+    justifies a different numeric path, and Wormhole has no grade yet: both keep the host path.
+    `TT_BIO_OF3_COMPACT_APC_SINGLE` overrides either way, which is how the A/B measures it.
+
+    Read at fold time, not at import: `load_model` sets the mode from the job config first.
+    """
+    from tt_bio import openfold3_host_prep as _hp
+    from tt_bio.tenstorrent import arch_name, fast_mode
+
+    return bool(_hp.COMPACT_APC_SINGLE) or (fast_mode() and arch_name() == "blackhole")
+
+
 def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps: int,
                           diffusion_samples: int = 1, distogram: bool = False,
                           progress_fn=None, max_parallel_samples=None, after_draws=None):
@@ -1465,6 +1483,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     import numpy as np
     import torch as _torch
 
+    from tt_bio import openfold3_host_prep as _hp
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         DEVICE_REF_ATOM, ref_atom_embed, ref_atom_embed_device,
@@ -1483,14 +1502,31 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), dev)
     if getattr(model, "input_atom_transformer", None) is None:
         model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
-    ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
-                                model.input_atom_transformer)
+    rafe_sd = _sub(
+        model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
+    compact = None
+    if (env_flag("TT_BIO_OF3_COMPACT_APC_SINGLE", _of3_compact_apc_default())
+            and not env_flag(DEVICE_REF_ATOM, False)):
+        singles = _hp.ref_atom_single_inputs(host.features)
+        compact = _hp.prep_input_atom_encoder_compact(
+            model.sd, host.features, host.aux, precomputed_singles=singles)
+    dm_compact = {}
+    if compact is not None:
+        ais, dm_aux_list = _hp.exec_input_atom_encoder_many(
+            dev, model.ckc, model.sd, [compact], [host.aux],
+            model.input_atom_transformer, want_dm_aux=True)
+        ai = ais[0]
+        dm_compact = dict(dm_aux_list[0], cl0=_hp.ref_atom_embed_singles(rafe_sd, singles))
+    else:
+        ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
+                                    model.input_atom_transformer)
     s_input = _torch.cat(
         [ai, host.features["restype"], host.features["profile"],
          host.features["deletion_mean"].unsqueeze(-1)], dim=-1)
-    rafe_sd = _sub(
-        model.sd, "diffusion_module.atom_attn_enc.ref_atom_feature_embedder")
-    if env_flag(DEVICE_REF_ATOM, False):
+    if compact is not None:
+        cl0, plm0 = None, None
+        cl0_d, plm0_d = None, None
+    elif env_flag(DEVICE_REF_ATOM, False):
         cl0, plm0 = None, None
         cl0_d, plm0_d = ref_atom_embed_device(
             model.ckc, rafe_sd, host.features, host.aux["atom_mask"], n_pad=host.aux["NP"])
@@ -1504,6 +1540,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         zij_mask=host.aux["zij_mask"], key_block_idxs=host.aux["key_block_idxs"],
         invalid_mask=host.aux["invalid_mask"], mask_trunked=host.aux["mask_trunked"],
         atom_to_token_mean=host.aux["atom_to_token_mean"], nb=host.aux["nb"], NP=host.aux["NP"])
+    dm_aux_host.update(dm_compact)
     ca_mask = host.aux["ca_mask"]
     atom_to_token = host.aux["atom_to_token_index"].long()
     polymer_token = (host.features["is_protein"] | host.features["is_rna"]

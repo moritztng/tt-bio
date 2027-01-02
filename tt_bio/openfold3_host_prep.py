@@ -67,7 +67,7 @@ def derive_template_feat(features: dict) -> dict:
     uv = features["template_unit_vector"].float()            # [N_t, N, N, 3]
     ux, uy, uz = uv.unbind(dim=-1)
     def _z0(t):
-        return torch.zeros(1, dtype=t.dtype).expand(t.shape) if not t.any() else t
+        return torch.zeros(1, dtype=t.dtype).expand(t.shape) if not _unexpanded(t).any() else t
     pbm_pair = (torch.zeros(1, dtype=pbm.dtype).expand(*pbm.shape[:-1], n_tok, n_tok, 1)
                 if not pbm.any() else (pbm[..., None] * pbm[..., None, :])[..., None] * mcm[..., None])
     bbfm_pair = (torch.zeros(1, dtype=bbfm.dtype).expand(*bbfm.shape[:-1], n_tok, n_tok, 1)
@@ -85,6 +85,14 @@ def derive_template_feat(features: dict) -> dict:
     }
 
 
+def _unexpanded(t: torch.Tensor) -> torch.Tensor:
+    """``t`` with every broadcast (stride-0) dimension cut to length 1: the same set of values."""
+    for d, (n, st) in enumerate(zip(t.shape, t.stride())):
+        if st == 0 and n > 1:
+            t = t.narrow(d, 0, 1)
+    return t
+
+
 def dedup_template_slots(feat: dict) -> tuple[dict, list[int]]:
     """Drop template slots that repeat an earlier one, and say where each slot went.
 
@@ -100,7 +108,8 @@ def dedup_template_slots(feat: dict) -> tuple[dict, list[int]]:
     slot_index: list[int] = []    # per original slot, its row in the returned dict
     for t in range(nt):
         for j, r in enumerate(reps):
-            if all(torch.equal(v[t], v[r]) for v in feat.values()):
+            # A stride-0 slot axis is one slot seen nt times.
+            if all(v.stride(0) == 0 or torch.equal(v[t], v[r]) for v in feat.values()):
                 slot_index.append(j)
                 break
         else:
@@ -108,7 +117,8 @@ def dedup_template_slots(feat: dict) -> tuple[dict, list[int]]:
             reps.append(t)
     if len(reps) == nt:
         return feat, slot_index
-    return {k: v[reps].contiguous() for k, v in feat.items()}, slot_index
+    return {k: v[:len(reps)] if v.stride(0) == 0 else v[reps].contiguous()
+            for k, v in feat.items()}, slot_index
 
 
 # The raw per-slot keys `derive_template_feat` reads. Each derived slot is an injective function
@@ -256,6 +266,8 @@ def _lin(x: torch.Tensor, w: dict, name: str) -> torch.Tensor:
 # names in `perf/of3t_readable_mass/READABLE_MASS.json`.
 DEVICE_REF_ATOM = "TT_BIO_OF3_DEVICE_REFATOM"
 COMPACT_APC = False
+# Single folds take the compact device path too (builds both pair embeddings on the card).
+COMPACT_APC_SINGLE = False
 DEV_LQ = False
 
 
@@ -693,11 +705,11 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
             plm0_5d = ttnn.reshape(plm0_2d, (B, nb, N_QUERY, N_KEY, 16))
             dm_aux_list = []
             for k in range(B):
-                pm_k = ttnn.slice(pm_tr_4d, [k, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY])
+                pm_k = _fold_row(pm_tr_4d, k, B)
                 dm_aux_list.append(dict(
-                    plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
+                    plm0_d=_fold_row(plm0_5d, k, B),
                     pm_d=ttnn.unsqueeze(pm_k, -1),
-                    mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+                    mb_d=_fold_row(mb_B, k, B),
                 ))
             ttnn.deallocate(plm0_5d)
         ttnn.deallocate(pm_tr_4d)
@@ -719,9 +731,9 @@ def _exec_compact_dev_plm(dev, compute_kernel_config, sd: dict, preppeds: list,
         dm_aux_list = []
         for k in range(B):
             dm_aux_list.append(dict(
-                plm0_d=ttnn.slice(plm0_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 16]),
-                pm_d=ttnn.slice(pm_tr_5d, [k, 0, 0, 0, 0], [k + 1, nb, N_QUERY, N_KEY, 1]),
-                mb_d=ttnn.slice(mb_B, [k, 0, 0, 0, 0], [k + 1, nb, 1, N_QUERY, N_KEY]),
+                plm0_d=_fold_row(plm0_5d, k, B),
+                pm_d=_fold_row(pm_tr_5d, k, B),
+                mb_d=_fold_row(mb_B, k, B),
             ))
         ttnn.deallocate(plm0_5d)
     ttnn.deallocate(pm_tr_5d)
@@ -874,13 +886,23 @@ def exec_input_atom_encoder(dev, compute_kernel_config, sd: dict, prepped: dict,
     return ai
 
 
+def _fold_row(t, k: int, B: int):
+    """Fold ``k``'s own copy of a ``[B, ...]`` device tensor. A full-range ttnn.slice is the
+    input itself, so at B=1 freeing the source would free the row too: clone instead."""
+    if B == 1:
+        return ttnn.clone(t)
+    shape = list(t.shape)
+    return ttnn.slice(t, [k] + [0] * (len(shape) - 1), [k + 1] + shape[1:])
+
+
 def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds: list,
                                  auxs: list, at=None, want_dm_aux: bool = False):
     """Batched ``exec_input_atom_encoder`` across B folds sharing ``(NP, nb)``.
     Runs one ``[B, NP, 128]`` ``input_atom_transformer`` forward + one host readback
     instead of B sequential calls + B syncs. Falls back per-fold if shapes differ."""
     B = len(preppeds)
-    if B <= 1 or env_flag(DEVICE_REF_ATOM, False):
+    compact = bool(preppeds) and preppeds[0].get("compact_apc")
+    if (B <= 1 and not compact) or env_flag(DEVICE_REF_ATOM, False):
         return [exec_input_atom_encoder(dev, compute_kernel_config, sd, p, a, at=at)
                 for p, a in zip(preppeds, auxs)]
     NP, nb = auxs[0]["NP"], auxs[0]["nb"]
@@ -910,9 +932,15 @@ def exec_input_atom_encoder_many(dev, compute_kernel_config, sd: dict, preppeds:
     else:
         plm_B = ft(torch.stack([p["plm"] for p in preppeds], dim=0))
         mb_B = ft(torch.cat([p["mask_bias"] for p in preppeds], dim=0))
-    kidx_host = [p["kidx"] for p in preppeds]
+    if B == 1:
+        # The list form takes the batched superset build, whose full-range slice of the mask
+        # bias is the bias itself: freeing that slice frees the input.
+        kidx_host = preppeds[0]["kidx"]
+        kidx = ttnn.from_torch(kidx_host, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32)
+    else:
+        kidx = kidx_host = [p["kidx"] for p in preppeds]
     s_pad_B = ttnn.clone(a_pad_B)
-    ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx_host, valid_B,
+    ql_d = at(a_pad_B, s_pad_B, plm_B, amc_B, kidx, valid_B,
               mb_B, NP, NP, nb, kidx_host=kidx_host)
     n_tok0 = int(auxs[0]["atom_to_token_mean"].shape[0])
     use_dev_lq = (
