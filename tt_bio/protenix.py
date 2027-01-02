@@ -1995,41 +1995,51 @@ class AtomTransformer(_KeyedWeights, Module):
         return memo[ctb]
 
     def _adf_weights(self, b, w_dt):
-        """Device weights for `atom_dit_fuse` on block `b`, uploaded lazily (never during trace capture)."""
+        """Device weights for `atom_dit_fuse` on block `b`, uploaded lazily (never during trace capture).
+
+        The dict is built on every call and never kept: `settle_shape_keyed` re-uploads the
+        `LazyWeights` entries between folds and frees the old copies, so a kept handle to a
+        `_w_tt` tensor (bf16 `wo`, `wb2a`) is dead on the next fold.
+        """
         cache = self.__dict__.setdefault("_adf_w", _T.LazyWeights())
-        key = (b, str(w_dt))
-        wf = cache.get(key)
-        if wf is not None:
-            return wf
-        if _T.CAPTURING[0]:
-            return None
         apb, ctb = self._prefixes(b)
-        w = self._w
-        # Check expected AtomTransformer shapes (D=128, hidden=256).
-        if (tuple(w[ctb + "linear_nobias_a1.weight"].shape) != (256, 128)
-                or tuple(w[ctb + "linear_nobias_a2.weight"].shape) != (256, 128)
-                or tuple(w[ctb + "linear_nobias_b.weight"].shape) != (128, 256)):
-            return None
-        dev = self.device
-        up = lambda t, dt=w_dt: ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, device=dev, dtype=dt)
-        wf = cache[key] = {
-            "w_qkvg": up(torch.cat([
+        keys = {n: (b, str(w_dt), n) for n in ("w_qkvg", "qb_rep", "w12")}
+        out = {"wo": apb + "attention.linear_o.weight", "wb2a": ctb + "linear_nobias_b.weight"}
+        if w_dt == ttnn.bfloat8_b:   # its own copies: `_w_tt` holds these two in bf16
+            keys.update({n: (b, str(w_dt), n) for n in out})
+        if any(k not in cache for k in keys.values()):
+            if _T.CAPTURING[0]:
+                return None
+            w = self._w
+            # Check expected AtomTransformer shapes (D=128, hidden=256).
+            if (tuple(w[ctb + "linear_nobias_a1.weight"].shape) != (256, 128)
+                    or tuple(w[ctb + "linear_nobias_a2.weight"].shape) != (256, 128)
+                    or tuple(w[ctb + "linear_nobias_b.weight"].shape) != (128, 256)):
+                return None
+            dev = self.device
+            up = lambda t, dt=w_dt: ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, device=dev, dtype=dt)
+            cache[keys["w_qkvg"]] = up(torch.cat([
                 w[apb + "attention.linear_q.weight"],
                 w[apb + "attention.linear_k.weight"],
                 w[apb + "attention.linear_v.weight"],
                 w[apb + "attention.linear_g.weight"],
-            ], dim=0).t()),
-            "qb_rep": up(w[apb + "attention.linear_q.bias"].unsqueeze(0).expand(32, -1), ttnn.bfloat16),
+            ], dim=0).t())
+            cache[keys["qb_rep"]] = up(w[apb + "attention.linear_q.bias"].unsqueeze(0).expand(32, -1),
+                                       ttnn.bfloat16)
             # post_trans_compute.cpp TWO_PROD computes DST0 * silu(DST1): pack [a2, a1] so a1 gets silu.
-            "w12": up(torch.cat([
+            cache[keys["w12"]] = up(torch.cat([
                 w[ctb + "linear_nobias_a2.weight"],
                 w[ctb + "linear_nobias_a1.weight"],
-            ], dim=0).t()),
-            "wo": (up(w[apb + "attention.linear_o.weight"].t())
-                   if w_dt == ttnn.bfloat8_b else self._w_tt(apb + "attention.linear_o.weight")),
-            "wb2a": (up(w[ctb + "linear_nobias_b.weight"].t())
-                     if w_dt == ttnn.bfloat8_b else self._w_tt(ctb + "linear_nobias_b.weight")),
-        }
+            ], dim=0).t())
+            for n, key in out.items():
+                if n in keys:
+                    cache[keys[n]] = up(w[key].t())
+        if w_dt != ttnn.bfloat8_b and _T.CAPTURING[0] and any((k, True) not in self.__dict__.get("_wc", ()) for k in out.values()):
+            return None
+        wf = {n: cache[k] for n, k in keys.items()}
+        for n, key in out.items():
+            if n not in wf:
+                wf[n] = self._w_tt(key)
         return wf
 
     def _adf_terms(self, terms, N, NP):
