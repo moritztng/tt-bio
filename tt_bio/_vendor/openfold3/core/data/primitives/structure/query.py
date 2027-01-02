@@ -439,9 +439,9 @@ class _PooledReferenceMolecules:
 
     CHUNK = 8
 
-    def __init__(self):
+    def __init__(self, threads_only: bool = False):
         self.jobs, self.seeds, self.futures, self.pending = [], [], [], []
-        self.procs = (not building_in_background()
+        self.procs = (not threads_only and not building_in_background()
                       and CONFORMER_PROCS > 1 and start_conformer_processes())
 
     def add(self, residue_type, chain_id, res_id, leaving, key):
@@ -524,17 +524,19 @@ _REF_MOL_CACHE: dict = {}
 
 
 def _memo_processed_reference_molecule(res_array, leaving_atoms, key):
-    """``processed_reference_molecule_from_atom_array`` memoised on the residue type.
-
-    Returns a copy every time: the caller owns the molecule and the pipeline sets
-    atom-wise annotations on it downstream.
-    """
-    import copy as _copy
+    """``processed_reference_molecule_from_atom_array`` memoised on the residue type."""
     hit = _REF_MOL_CACHE.get(key)
     if hit is None:
         hit = processed_reference_molecule_from_atom_array(
             res_array, atoms_to_mask=leaving_atoms)
         _REF_MOL_CACHE[key] = hit
+    return _memo_copy(hit)
+
+
+def _memo_copy(hit):
+    """A copy of a memoised molecule for one residue: the caller owns the molecule and the
+    pipeline sets atom-wise annotations on it downstream."""
+    import copy as _copy
     return dataclasses.replace(
         hit, mol=Chem.Mol(hit.mol),
         in_crop_mask=np.array(hit.in_crop_mask, copy=True),
@@ -754,7 +756,13 @@ def structure_with_ref_mols_from_sequence(
     types: dict[tuple, int] = {}   # (CCD code, leaving atoms) -> index of the residue type
     which = []                     # each residue's type
     processed_reference_mols = []
-    pool_jobs = _PooledReferenceMolecules() if CONFORMER_THREADS > 0 and not REF_MOL_MEMO else None
+    # Memoised, only the first residue of each type is a job. About 20 embeds are not worth a
+    # trip to the worker processes, so they stay on threads. Seeds are drawn in the order the
+    # sequential memo draws them, so the conformers are the same.
+    pool_jobs = (_PooledReferenceMolecules(threads_only=REF_MOL_MEMO)
+                 if CONFORMER_THREADS > 0 else None)
+    memo_keys = []                 # each residue's _REF_MOL_CACHE key (pooled memo only)
+    memo_new: dict[tuple, None] = {}   # the keys this chain adds, in job order
 
     for res_id, resname_1 in enumerate(sequence, start=1):
         # Swap to non-standard residue if necessary
@@ -791,12 +799,19 @@ def structure_with_ref_mols_from_sequence(
         residue_type = _residue_type(resname_3, leaving_atoms, poly_type)
 
         # Parse into RDKit mol and compute conformer
-        if pool_jobs is not None:
+        fresh = pool_jobs is not None
+        if fresh and REF_MOL_MEMO:
+            key = (resname_3, leaving_atoms, poly_type)
+            memo_keys.append(key)
+            fresh = key not in _REF_MOL_CACHE and key not in memo_new
+            if fresh:
+                memo_new[key] = None
+        if fresh:
             # The type's template is built where the job runs (and cached there), so a
             # process job ships its key, not a Mol.
             pool_jobs.add(residue_type, chain_id, res_id, leaving_atoms,
                           (resname_3, poly_type) if REF_MOL_TEMPLATES else None)
-        else:
+        elif pool_jobs is None:
             res_array = _residue_array(residue_type.heavy, chain_id, res_id)
             if REF_MOL_MEMO:
                 processed_ref_mol = _memo_processed_reference_molecule(
@@ -821,7 +836,10 @@ def structure_with_ref_mols_from_sequence(
 
     # Process jobs already run beside the loop; thread jobs start only now, because threads
     # overlapping the loop fought it for the GIL and made the build 0.1 s slower on pc.
-    if pool_jobs is not None:
+    if pool_jobs is not None and REF_MOL_MEMO:
+        _REF_MOL_CACHE.update(zip(memo_new, pool_jobs.results(), strict=True))
+        processed_reference_mols = [_memo_copy(_REF_MOL_CACHE[k]) for k in memo_keys]
+    elif pool_jobs is not None:
         processed_reference_mols = (
             [pool_jobs] if defer and pool_jobs.running() else pool_jobs.results())
     return StructureWithReferenceMolecules(

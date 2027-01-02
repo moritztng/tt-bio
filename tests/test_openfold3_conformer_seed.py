@@ -176,3 +176,40 @@ def test_pooled_template_path_is_the_sequential_path(procs):
         assert np.array_equal(m0, m1) and a0 == a1, f"residue {i + 1} {seq[i]}"
     # Residues of one type still carry their own seeds' geometry.
     assert not np.array_equal(ref[11 - 1][0], ref[13 - 1][0])
+
+
+def test_pooled_memo_is_the_sequential_memo(monkeypatch):
+    """One conformer per residue type (``ref_memo``): embedding the types on the thread pool gives
+    the sequential memo's features bit for bit, leaves the global seed stream where it was, and
+    a second chain reuses the first one's types."""
+    import numpy as np
+    import torch
+
+    from tt_bio._vendor.openfold3.core.data.pipelines.featurization.conformer import (
+        featurize_reference_conformers_of3)
+    from tt_bio._vendor.openfold3.core.data.primitives.structure import query as Q
+    from tt_bio._vendor.openfold3.core.data.resources.residues import MoleculeType
+
+    monkeypatch.setattr(Q, "REF_MOL_MEMO", True)
+    seqs = ("MKTAYIAKQRGAGAWKKX", "GGHWKCDEFPM")
+
+    def build(threads):
+        monkeypatch.setattr(Q, "CONFORMER_THREADS", threads)
+        Q._REF_MOL_CACHE.clear()
+        random.seed(5)
+        mols = [m for c, s in zip("AB", seqs) for m in Q.structure_with_ref_mols_from_sequence(
+            s, MoleculeType.PROTEIN, c).processed_reference_mols]
+        tail = random.random()
+        Q._REF_MOL_CACHE.clear()
+        torch.manual_seed(0)
+        return mols, tail, featurize_reference_conformers_of3(mols, add_ref_space_uid_to_perm=False)
+
+    m0, tail0, f0 = build(0)
+    m1, tail1, f1 = build(4)
+    assert len(m0) == len(m1) == sum(map(len, seqs)) and tail0 == tail1
+    assert f0.keys() == f1.keys()
+    for k in f0:
+        assert f0[k].dtype == f1[k].dtype and torch.equal(f0[k], f1[k]), k
+    for a, b in zip(m0, m1):
+        assert np.array_equal(a.mol.GetConformer().GetPositions(), b.mol.GetConformer().GetPositions())
+    assert len({id(m.mol) for m in m1}) == len(m1)   # each residue owns its molecule
